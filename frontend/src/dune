@@ -1,0 +1,4 @@
+(rule
+ (targets main.js)
+ (deps Main.elm)
+ (action (run elm make %{deps} --output=%{targets})))

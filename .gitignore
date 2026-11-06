@@ -1,0 +1,17 @@
+# Dune build output
+_build/
+
+# Elm compiler cache
+elm-stuff/
+frontend/elm-stuff/
+
+# JavaScript dependencies and package-manager logs
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Local environment files
+.env
+.env.*
+!.env.example
