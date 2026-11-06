@@ -1,0 +1,101 @@
+# `io/` Box
+
+## Purpose
+Owns socket activity, connection lifetime, timeouts, buffers, and the event loop, shuttling bytes between peers and the HTTP/core interfaces.
+
+## Owns
+Listening and accepting, socket reads/writes, connection state, event-loop scheduling, buffer management, timeout enforcement, and TLS boundary/lifecycle integration when implemented.
+
+## Does not do
+HTTP parsing or serialization, HTTP-semantic decisions, routing, middleware, or user handler logic.
+
+## Inputs and outputs
+Socket byte streams → incremental `http1/` parse entry; serialized response bytes from the `http1/` serialize entry → socket writes. A completed `Request` → exactly one direct-style `core/` entry point (`Request -> Response`), with the resulting `Response` passed to the `http1/` serialize entry.
+
+## Depends on / Depended on by
+Depends on: `http1/` (one incremental parse entry and one response serialize entry), `core/` (one direct-style request-to-response entry point), and the platform/runtime socket and event facilities. Depended on by: `myframework/`, which wires `io/` to `core/`.
+
+## Invariants
+- `io/` interprets no HTTP semantics; it drives byte transfer, parser progress, and connection state only.
+- `Need_more_bytes` is treated as a parser signal; `io/` supplies more bytes without deciding what the request means.
+- `core/` never references `io/`, the event loop, or promises; `io/` owns suspension/resumption support for handlers.
+- Each connection is still processed sequentially (keep-alive supported); concurrency comes from a fixed pool of worker domains, never per-connection `Domain.spawn`.
+- Connection resources are eventually released and configured timeouts are enforced.
+
+## Children
+- `listener/` - Listening sockets and accepted connections.
+- `connection/` - Per-connection lifecycle and sequential request/response state.
+- `buffers/` - Byte buffers used for socket and parser transfer.
+- `event_loop/` - Scheduling, readiness, and suspension/resumption of work.
+- `timeouts/` - Connection and operation deadlines.
+- `tls/` - TLS integration boundary; placeholder, unimplemented in Phase 1.
+
+```ocaml
+open Ax_types
+open Core
+
+let headers l =
+  match Headers.of_list l with Ok h -> h | Error e -> failwith e
+
+let () =
+  (* Buffers: fixed-capacity FIFO *)
+  let b = Io.Buffers.create 16 in
+  let w = Bytes.of_string "hello" in
+  assert (Io.Buffers.write b w ~off:0 ~len:5 = 5);
+  assert (Io.Buffers.length b = 5);
+  assert (Io.Buffers.writable b = 11);
+  let tmp = Bytes.create 8 in
+  assert (Io.Buffers.read b tmp ~off:0 ~len:8 = 5);
+  Io.Buffers.consume b 5;
+  assert (Io.Buffers.length b = 0);
+
+  (* Connection: simulated request/response over byte streams *)
+  let app =
+    App.create ()
+    |> fun a -> App.get a "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "pong"))
+  in
+  let conn = Io.Connection.create app in
+  let req = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
+  assert (Io.Connection.state conn = Io.Connection.Writing);
+  let out = Bytes.create 4096 in
+  let n = Io.Connection.read_out conn out ~off:0 ~len:4096 in
+  assert (n > 0);
+  Io.Connection.close conn
+```
+
+## Decisions
+- `core/` exposes exactly one direct-style entry point, `Request -> Response`; `io/` owns the event loop and installs the effect handler that suspends and resumes handlers.
+- `io/` drives one incremental parse entry and one serialize entry from `http1/`; it passes bytes and parser results through without making HTTP-semantic decisions.
+- `Io.Server.serve` runs a fixed N-domain worker pool (`config.workers`, default `Domain.recommended_domain_count`): each worker binds its own non-blocking listener socket via `SO_REUSEPORT`/`SO_REUSEADDR` and multiplexes listener + active connections through `poll(2)` (C stub in `poll_stub.c`, since OCaml's `Unix` exposes no `poll`), eliminating `Unix.select`'s FD ceiling.
+- Per-connection `read_timeout_ms`/`write_timeout_ms` are enforced as deadlines in the poll loop; `?shutdown:(unit -> bool)` stops accepts, closes connections through `Connection.Closed` (no fd leaks), and joins all worker domains before `serve` returns `Ok`.
+
+## Open questions
+- What are the exact signatures and error outcomes of the single parse entry, serialize entry, and core entry point? Their parent specs identify the boundaries but do not define these details.
+- Is pipelining supported after Phase 1, and what ordering/backpressure rules would it require?
+- ~~Which runtime/socket readiness mechanism~~ Resolved: `poll(2)` per worker domain via `poll_stub.c`; shutdown is the `?shutdown` flag polled each iteration (max ~250 ms latency).
+- Which timeout categories and defaults are configurable, and what shared error represents timeout?
+- What listener socket options are required, and how are accept failures retried or surfaced?
+- What buffer sizes, growth/pooling strategy, and backpressure contract are used?
+- Which keep-alive conditions and orderly-shutdown behavior govern connection closure, given only the parent specs?
+- What TLS behavior and configuration are required beyond the Phase 1 placeholder?
+
+## Alternative async runtimes
+
+`eio` is not installed in this switch, so no `ax-eio` package is shipped.
+`Io.Connection`'s interface is deliberately runtime-agnostic: `feed` accepts
+arbitrary byte slices and `read_out` drains serialized responses into a
+caller buffer, so any readiness-based runtime can drive the same state
+machine without `io/` knowing about it:
+
+- **Eio**: wrap each accepted `Eio.Flow.two_way` in a small adapter —
+  `Eio.Flow.read` into a `bytes`, `Io.Connection.feed`, then loop
+  `Io.Connection.read_out` + `Eio.Flow.write` until `readable = 0`.
+  Cancellation via `Eio.Fiber` instead of the `?shutdown` flag.
+- **Miou / Picos**: identical shape — their `IO.timeout`/deadline APIs map
+  directly onto `last_read`/`last_write` deadline checks already enforced
+  in the `poll(2)` worker loop.
+
+A future `ax-eio` package would only need to depend on `ax` + `eio` and
+reuse `Io.Connection` verbatim; core `ax.opam` stays dependency-free either
+way.

@@ -1,0 +1,86 @@
+# `types/` Box
+
+**Purpose:** Defines the data types that cross box boundaries so no other box redefines them.
+
+**Owns:**
+Method, Status, Version, Headers, Request (head and body), Response (head and body), Body, Error.
+
+**Does not do:**
+Parsing, serialization, I/O, routing, or running user code. No handler or context types (those live in `core`).
+
+**Types (what each represents, not code yet):**
+- **Method**: the standard HTTP methods; extensible for unknown ones.
+- **Status**: a status code with its reason phrase.
+- **Version**: HTTP/1.0 or HTTP/1.1.
+- **Headers**: ordered, case-insensitive names, possibly repeated values.
+- **Body**: how bytes reach or leave a handler (fully buffered, or streamed in chunks).
+- **Request**: method, target (path and query), version, headers, body.
+- **Response**: status, headers, body.
+- **Error**: the failures that can cross a boundary (malformed request, timeout, body too large).
+
+**Depends on:** Nothing (stdlib only)
+
+**Depended on by:** `io/`, `http1/`, `core/`, `router/`, `middleware/`, `extract/`
+
+**Invariants:**
+- Header names compare case-insensitively.
+- A Request always has a method and a target.
+- A Response always has a status.
+- A Body is consumed at most once.
+
+**Children:**
+- `method/` - HTTP method representation
+- `status/` - HTTP status codes and reason phrases
+- `version/` - HTTP version (1.0 or 1.1)
+- `headers/` - Header collection with case-insensitive lookup
+- `body/` - Request/response body representation
+- `request/` - Request type (method, target, version, headers, body)
+- `response/` - Response type (status, headers, body)
+- `error/` - Error types that cross boundaries
+
+## Example
+
+```ocaml
+open Ax_types
+
+let () =
+  assert (Method.to_string Method.Get = "GET");
+  assert (Status.to_int Status.ok = 200);
+  let headers =
+    match Headers.of_list [("content-type", "application/json")] with
+    | Ok h -> h
+    | Error e -> failwith e
+  in
+  assert (Headers.get headers "Content-Type" = Some "application/json");
+  let target = Request.Target.make ~path:"/users" ~query:"id=1" in
+  let req = Request.make Method.Get target Version.Http11 headers Body.empty in
+  assert (Request.method_ req = Method.Get);
+  let resp = Response.make Status.ok headers Body.empty in
+  assert (Status.to_int (Response.status resp) = 200);
+  (* Ergonomic builders for handler responses *)
+  let j = Response.json ~status:Status.created "{\"id\":1}" in
+  assert (Status.to_int (Response.status j) = 201);
+  assert (Headers.get (Response.headers j) "content-type"
+          = Some "application/json; charset=utf-8");
+  let r =
+    Response.text "missing id"
+    |> Response.with_header "x-request-id" "abc-123"
+  in
+  assert (Headers.get (Response.headers r) "x-request-id" = Some "abc-123");
+  let redir = Response.redirect "/login" in
+  assert (Status.to_int (Response.status redir) = 302);
+  assert (Headers.get (Response.headers redir) "location" = Some "/login")
+```
+
+**Open questions:**
+1. **Buffered body only in Phase 1, or streaming from the start?**
+   - Decision: Start with fully buffered bodies for Phase 1, but design the Body type to support streaming as an extension.
+   - Rationale: Easier to implement initially, can optimize later without breaking the API.
+
+2. **Are header names stored as strings or as a known-header variant plus a fallback?**
+   - Decision: Use a known-header ADT for common headers plus a string fallback for unknown headers.
+   - Rationale: Enables efficient handling of common headers while remaining extensible.
+
+3. **Which of these types need OxCaml modes or unboxed layouts?**
+   - Decision: Defer to child level specs where concrete types are designed.
+   - Rationale: Performance constraints should be addressed when designing actual implementations, not at the boundary type level.

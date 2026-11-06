@@ -1,0 +1,9 @@
+(library
+ (package ax)
+ (name io)
+ (libraries ax_types http1 core unix)
+ (foreign_stubs (language c) (names poll_stub)))
+
+(mdx
+ (files README.md)
+ (libraries ax_types http1 core io))

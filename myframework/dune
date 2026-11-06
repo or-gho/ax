@@ -1,0 +1,8 @@
+(library
+ (package ax)
+ (name myframework)
+ (libraries io core router middleware extract ax_types))
+
+(mdx
+ (files README.md)
+ (libraries ax myframework core ax_types router extract middleware io http1 unix))

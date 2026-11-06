@@ -1,0 +1,7 @@
+(executable
+ (name bench_ax)
+ (libraries ax http1 unix))
+
+(rule
+ (alias bench)
+ (action (run ./bench_ax.exe)))

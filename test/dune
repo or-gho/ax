@@ -1,3 +1,5 @@
-(test
- (name test_demo)
- (libraries demo))
+(library
+ (name test_ax)
+ (inline_tests)
+ (preprocess (pps ppx_expect))
+ (libraries qcheck-core ax_types router http1 core extract middleware compress io myframework ax ax_yojson ax_crypto ax_tls unix mirage-crypto-rng.unix zip yojson tls x509))

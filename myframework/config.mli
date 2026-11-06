@@ -1,0 +1,16 @@
+type t = {
+  host : string;
+  port : int;
+  max_header_bytes : int;
+  max_body_bytes : int;
+  read_timeout_ms : int;
+  write_timeout_ms : int;
+  tls : Io.Tls.config option;
+  workers : int;
+}
+
+val default : t
+val validate : t -> (t, string) result
+(** Contract: asserts [0 <= port <= 65535] ([0] requests an ephemeral
+    OS-assigned port), positive byte limits, positive timeouts, and [workers >= 1] before
+    server startup. *)

@@ -1,0 +1,8 @@
+(library
+ (name ax_yojson)
+ (public_name ax-yojson)
+ (libraries ax yojson))
+
+(mdx
+ (files README.md)
+ (libraries ax ax_yojson yojson myframework core ax_types router extract middleware io http1 unix))

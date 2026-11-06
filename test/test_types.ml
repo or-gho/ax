@@ -1,0 +1,213 @@
+open Ax_types
+
+let%expect_test _ =
+  print_endline (Format.asprintf "%a" Method.pp Method.Get);
+  print_endline (Method.to_debug_string (Method.Custom "PURGE"));
+  print_endline (Format.asprintf "%a" Status.pp Status.ok);
+  print_endline (Status.to_debug_string Status.not_found);
+  let headers =
+    match Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] with
+    | Ok h -> h
+    | Error e -> failwith e
+  in
+  print_endline (Headers.to_debug_string headers);
+  print_endline (Headers.to_debug_string Headers.empty);
+  let target = Request.Target.make ~path:"/users" ~query:"id=1" in
+  let req = Request.make Method.Get target Version.Http11 headers Body.empty in
+  print_endline (Request.to_debug_string req);
+  let resp = Response.make Status.ok headers Body.empty in
+  print_endline (Response.to_debug_string resp);
+  print_endline
+    (Error.to_debug_string
+       (Error.Body_too_large { limit = 10; declared = Some 20 }));
+  [%expect {|
+    GET
+    Method.Custom "PURGE"
+    200 OK
+    Status.make 404 "Not Found"
+    Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")]
+    Headers.of_list []
+    Request.make Method.GET Target.make "/users" "id=1" Version.Http11 Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] Body.of_bytes (len=0)
+    Response.make ~version:Version.Http11 Status.make 200 "OK" Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] Body.of_bytes (len=0)
+    Body_too_large { limit = 10; declared = 20 }
+    |}]
+
+let%expect_test _ =
+  let h =
+    match Headers.of_list [("X-Custom-Header", "value")] with
+    | Ok h -> h
+    | Error e -> failwith e
+  in
+  print_endline (string_of_bool (Headers.get h "x-custom-header" = Some "value"));
+  print_endline (string_of_bool (Headers.get h "X-CUSTOM-HEADER" = Some "value"));
+  print_endline (string_of_bool (Headers.mem h "X-CuStOm-HeAdEr"));
+  print_endline (string_of_int (Headers.length h));
+  [%expect {|
+    true
+    true
+    true
+    1
+    |}]
+
+let%expect_test _ =
+  print_endline (string_of_int (Status.code Status.ok));
+  print_endline (Status.reason Status.ok);
+  List.iter
+    (fun n ->
+      print_endline
+        (Printf.sprintf "%d -> %s" n
+           (match Status.of_int n with
+            | Some s -> string_of_int (Status.to_int s)
+            | None -> "none")))
+    [ 99; 100; 599; 600 ];
+  [%expect {|
+    200
+    OK
+    99 -> none
+    100 -> 100
+    599 -> 599
+    600 -> none
+    |}]
+
+let token_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+
+let token_char =
+  QCheck.map
+    (fun i -> token_chars.[i])
+    (QCheck.int_range 0 (String.length token_chars - 1))
+
+let token_string =
+  QCheck.map
+    (fun cs ->
+      match cs with
+      | [] -> "A"
+      | _ -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list token_char)
+
+let%expect_test _ =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"status_of_int_bounds" QCheck.int (fun n ->
+       match Status.of_int n with
+       | Some s -> n >= 100 && n <= 599 && Status.to_int s = n
+       | None -> n < 100 || n > 599));
+  [%expect {||}]
+
+let%expect_test _ =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"method_string_roundtrip" token_string (fun s ->
+       Method.to_string (Method.of_string s) = s));
+  [%expect {||}]
+
+let%expect_test _ =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"headers_case_insensitive"
+       (QCheck.map (fun s -> (s, s)) token_string)
+       (fun (name, value) ->
+         match Headers.of_list [(name, value)] with
+         | Ok h ->
+           Headers.get h name = Some value
+           && Headers.get h (String.uppercase_ascii name) = Some value
+           && Headers.get h (String.lowercase_ascii name) = Some value
+         | Error _ -> false));
+  [%expect {||}]
+
+(* ---------- response builders ---------- *)
+
+let show_hdr resp name =
+  match Headers.get (Response.headers resp) name with
+  | Some s -> s
+  | None -> "<none>"
+
+let show_body resp =
+  match Body.take (Response.body resp) with
+  | Some s -> s
+  | None -> "<taken>"
+
+let%expect_test "response builders: text/html/json/redirect" =
+  let t = Response.text "hi" in
+  Printf.printf "text: %d ct=%S body=%S\n" (Status.code (Response.status t))
+    (show_hdr t "content-type") (show_body t);
+  let t = Response.text ~status:Status.bad_request "bad" in
+  Printf.printf "text400: %d ct=%S\n" (Status.code (Response.status t))
+    (show_hdr t "content-type");
+  let custom =
+    match Headers.of_list [ ("content-type", "application/vnd.custom") ] with
+    | Ok h -> h
+    | Error e -> failwith e
+  in
+  let t = Response.json ~headers:custom "{}" in
+  Printf.printf "json-custom-ct: ct=%S body=%S\n" (show_hdr t "content-type")
+    (show_body t);
+  let t = Response.html "<p>x</p>" in
+  Printf.printf "html: ct=%S\n" (show_hdr t "content-type");
+  let t = Response.redirect "/login" in
+  Printf.printf "redir: %d loc=%S body=%S\n" (Status.code (Response.status t))
+    (show_hdr t "location") (show_body t);
+  let moved =
+    match Status.make 301 "Moved Permanently" with
+    | Some s -> s
+    | None -> Status.found
+  in
+  let t = Response.redirect ~status:moved "/old" in
+  Printf.printf "redir301: %d loc=%S\n" (Status.code (Response.status t))
+    (show_hdr t "location");
+  let t = Response.with_header "x-request-id" "abc" (Response.text "hi") in
+  Printf.printf "with_header: rid=%S ct=%S\n" (show_hdr t "x-request-id")
+    (show_hdr t "content-type");
+  let t = Response.with_status Status.created (Response.text "hi") in
+  Printf.printf "with_status: %d\n" (Status.code (Response.status t));
+  (try
+     ignore (Response.with_header "bad name" "v" (Response.text "x"));
+     print_endline "with_header-invalid: no raise"
+   with Invalid_argument _ -> print_endline "with_header-invalid: invalid_arg");
+  [%expect {|
+    text: 200 ct="text/plain; charset=utf-8" body="hi"
+    text400: 400 ct="text/plain; charset=utf-8"
+    json-custom-ct: ct="application/vnd.custom" body="{}"
+    html: ct="text/html; charset=utf-8"
+    redir: 302 loc="/login" body=""
+    redir301: 301 loc="/old"
+    with_header: rid="abc" ct="text/plain; charset=utf-8"
+    with_status: 201
+    with_header-invalid: invalid_arg
+    |}]
+
+let%expect_test "redirect status range property" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"redirect status range"
+       (QCheck.pair
+          (QCheck.map (fun i -> 300 + (i land 0x63)) (QCheck.map (fun i -> i land max_int) QCheck.int))
+          (QCheck.map
+             (fun i -> "/r" ^ string_of_int (i land 0xFFFF))
+             (QCheck.map (fun i -> i land max_int) QCheck.int)))
+       (fun (code, loc) ->
+         let status =
+           match Status.make code "R" with Some s -> s | None -> Status.found
+         in
+         let resp = Response.redirect ~status loc in
+         Status.code (Response.status resp) = code
+         && show_hdr resp "location" = loc
+         && show_body resp = ""));
+  [%expect {||}]
+
+let%expect_test "content-type preservation and with_header round-trip" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"builder headers"
+       (QCheck.pair
+          (QCheck.map (fun i -> 200 + (i land 0x63)) (QCheck.map (fun i -> i land max_int) QCheck.int))
+          (QCheck.map (fun i -> i land max_int) QCheck.int))
+       (fun (code, i) ->
+         let ct = "application/x-test-" ^ string_of_int (i land 0xFFFF) in
+         let h =
+           match Headers.of_list [ ("content-type", ct) ] with
+           | Ok h -> h
+           | Error _ -> Headers.empty
+         in
+         let status =
+           match Status.make code "S" with Some s -> s | None -> Status.ok
+         in
+         let resp = Response.json ~status ~headers:h "{}" in
+         show_hdr resp "content-type" = ct
+         && Status.code (Response.status resp) = code
+         && show_body resp = "{}"));
+  [%expect {||}]

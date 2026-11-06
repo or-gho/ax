@@ -1,0 +1,7 @@
+(library
+ (package ax)
+ (name ax_types))
+
+(mdx
+ (files README.md)
+ (libraries ax_types))

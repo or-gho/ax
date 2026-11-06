@@ -1,4 +1,47 @@
-(lang dune 3.24)
+(lang dune 3.25)
+(using mdx 0.4)
 
-(name demo)
+(name ax)
 
+(generate_opam_files true)
+
+(source
+ (github username/reponame))
+
+(authors "Author Name <author@example.com>")
+
+(maintainers "Maintainer Name <maintainer@example.com>")
+
+(license LICENSE)
+
+(documentation https://url/to/documentation)
+
+(package
+ (name ax)
+ (synopsis "A short synopsis")
+ (description "A longer description")
+ (depends ocaml (mdx :with-test) (ppx_expect :with-test) (qcheck-core :with-test))
+ (tags
+  ("add topics" "to describe" your project)))
+
+(package
+ (name ax-compress)
+ (synopsis "Optional compression middleware for ax (camlzip)")
+ (description "Deflate response-compression middleware for ax, isolated so the core ax package has zero third-party runtime dependencies.")
+ (depends ocaml zip)
+ (tags
+  ("web" "framework" "middleware")))
+
+; See the complete stanza docs at https://dune.readthedocs.io/en/stable/reference/dune-project/index.html
+
+(package
+ (name ax-yojson)
+ (depends ocaml yojson))
+
+(package
+ (name ax-crypto)
+ (depends ocaml digestif mirage-crypto-rng))
+
+(package
+ (name ax-tls)
+ (depends ocaml tls x509 mirage-crypto-rng unix))

@@ -1,0 +1,525 @@
+open Core
+open Ax_types
+
+(* ---------- helpers ---------- *)
+
+let mk_app () =
+  let app = App.create () in
+  let app =
+    App.get app "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "pong"))
+  in
+  let app =
+    App.get app "/users/:id"
+      (fun ctx ->
+        let id =
+          match Context.param ctx "id" with Some s -> s | None -> "?"
+        in
+        Response.make Status.ok Headers.empty (Body.of_bytes ("user=" ^ id)))
+  in
+  app
+
+let drain_all conn =
+  let buf = Bytes.create 65536 in
+  let acc = Buffer.create 4096 in
+  let rec loop () =
+    if Io.Connection.readable conn > 0 then begin
+      let n = Io.Connection.read_out conn buf ~off:0 ~len:(Bytes.length buf) in
+      Buffer.add_subbytes acc buf 0 n;
+      loop ()
+    end
+  in
+  loop ();
+  Buffer.contents acc
+
+(* ---------- snapshot tests ---------- *)
+
+let%expect_test "buffers read/consume/compact lifecycle" =
+  let b = Io.Buffers.create 8 in
+  let w = Bytes.of_string "abcdef" in
+  Printf.printf "w1=%d len=%d writable=%d cap=%d\n"
+    (Io.Buffers.write b w ~off:0 ~len:6) (Io.Buffers.length b)
+    (Io.Buffers.writable b) (Io.Buffers.capacity b);
+  let tmp = Bytes.create 4 in
+  Printf.printf "peek=%d\n" (Io.Buffers.read b tmp ~off:0 ~len:4);
+  Io.Buffers.consume b 4;
+  Printf.printf "after consume len=%d writable=%d\n"
+    (Io.Buffers.length b) (Io.Buffers.writable b);
+  ignore (Io.Buffers.write b w ~off:0 ~len:6);
+  Printf.printf "refill len=%d writable=%d\n"
+    (Io.Buffers.length b) (Io.Buffers.writable b);
+  Io.Buffers.compact b;
+  Printf.printf "compact len=%d writable=%d\n"
+    (Io.Buffers.length b) (Io.Buffers.writable b);
+  Printf.printf "snapshot=%S\n" (Bytes.to_string (Io.Buffers.to_bytes b));
+  Io.Buffers.clear b;
+  Printf.printf "clear len=%d writable=%d\n"
+    (Io.Buffers.length b) (Io.Buffers.writable b);
+  [%expect {|
+    w1=6 len=0 writable=8 cap=8
+    peek=4
+    after consume len=2 writable=6
+    refill len=8 writable=0
+    compact len=8 writable=0
+    snapshot="efabcdef"
+    clear len=0 writable=8
+    |}]
+
+let%expect_test "connection keep-alive sequential requests" =
+  let conn = Io.Connection.create (mk_app ()) in
+  let r1 = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string r1) ~off:0 ~len:(String.length r1);
+  Printf.printf "after r1 state=%s readable=%d\n"
+    (match Io.Connection.state conn with
+     | Io.Connection.Reading_head -> "Reading_head"
+     | Io.Connection.Reading_body -> "Reading_body"
+     | Io.Connection.Handling -> "Handling"
+     | Io.Connection.Writing -> "Writing"
+     | Io.Connection.Keep_alive -> "Keep_alive"
+     | Io.Connection.Closing -> "Closing"
+     | Io.Connection.Closed -> "Closed")
+    (Io.Connection.readable conn);
+  let out1 = drain_all conn in
+  Printf.printf "resp1 head=%S state=%s\n"
+    (String.sub out1 0 15)
+    (match Io.Connection.state conn with Io.Connection.Keep_alive -> "Keep_alive" | _ -> "other");
+  let r2 = "GET /users/7 HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string r2) ~off:0 ~len:(String.length r2);
+  let out2 = drain_all conn in
+  Printf.printf "resp2 head=%S body=%S\n"
+    (String.sub out2 0 15)
+    (try
+       let i = String.rindex out2 '\n' in
+       String.trim (String.sub out2 (i + 1) (String.length out2 - i - 1))
+     with _ -> "?");
+  [%expect {|
+    after r1 state=Writing readable=42
+    resp1 head="HTTP/1.1 200 OK" state=other
+    resp2 head="HTTP/1.1 200 OK" body="user=7"
+    |}]
+
+let%expect_test "connection pipelined requests answered in order" =
+  let conn = Io.Connection.create (mk_app ()) in
+  let r1 = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let r2 = "GET /users/9 HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let both = r1 ^ r2 in
+  Io.Connection.feed conn (Bytes.of_string both) ~off:0 ~len:(String.length both);
+  let out = drain_all conn in
+  let count = ref 0 in
+  let pos = ref 0 in
+  while !pos + 8 <= String.length out do
+    if String.sub out !pos 8 = "HTTP/1.1" then incr count;
+    incr pos
+  done;
+  Printf.printf "responses=%d order_ok=%b\n" !count
+    (String.length out > 0
+     && String.sub out 0 8 = "HTTP/1.1"
+     && (let i = String.index_from_opt out 8 'H' in
+         match i with
+         | Some j -> String.sub out j 8 = "HTTP/1.1"
+         | None -> false));
+  [%expect {| responses=2 order_ok=true |}]
+
+let%expect_test "malformed bytes produce 400 and close" =
+  let conn = Io.Connection.create (mk_app ()) in
+  let bad = "GARBAGE\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string bad) ~off:0 ~len:(String.length bad);
+  Printf.printf "state=%s error=%s\n"
+    (match Io.Connection.state conn with Io.Connection.Closing -> "Closing" | _ -> "other")
+    (match Io.Connection.error conn with
+     | Some e -> Ax_types.Error.kind e
+     | None -> "none");
+  let out = drain_all conn in
+  Printf.printf "status_line=%S final_state=%s\n"
+    (String.sub out 0 15)
+    (match Io.Connection.state conn with Io.Connection.Closed -> "Closed" | _ -> "other");
+  [%expect {|
+    state=Closing error=malformed_request
+    status_line="HTTP/1.1 400 Ba" final_state=Closed
+    |}]
+
+(* ---------- QCheck properties ---------- *)
+
+let gen_natural = QCheck.map (fun i -> i land max_int) QCheck.int
+
+let gen_chunk =
+  let chars = "abcdefghijklmnopqrstuvwxyz0123456789" in
+  QCheck.map
+    (fun n ->
+      String.init n (fun i -> chars.[(i * 7 + n) mod String.length chars]))
+    (QCheck.int_bound 12)
+
+let gen_op =
+  QCheck.map
+    (fun (kind, (s, n)) ->
+      match kind with
+      | 0 -> `Write s
+      | 1 -> `Consume n
+      | _ -> `Peek)
+    (QCheck.pair (QCheck.int_bound 2) (QCheck.pair gen_chunk gen_natural))
+
+let gen_ops = QCheck.list_size (QCheck.Gen.int_range 0 25) gen_op
+
+let%expect_test "buffer conservation and FIFO order" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"buffer conservation"
+       (QCheck.pair (QCheck.map (fun i -> 16 + (i land 0x3F)) gen_natural) gen_ops)
+       (fun (cap, ops) ->
+         let b = Io.Buffers.create cap in
+         let model = Buffer.create 128 in
+         let model_len = ref 0 in
+         List.iter
+           (fun op ->
+             match op with
+             | `Write s ->
+               let avail = Io.Buffers.writable b in
+               let written = Io.Buffers.write b (Bytes.of_string s) ~off:0 ~len:(String.length s) in
+               assert (written = min (String.length s) avail);
+               Buffer.add_subbytes model (Bytes.of_string s) 0 written;
+               model_len := !model_len + written
+             | `Consume n ->
+               let n = min n !model_len in
+               assert (n <= Io.Buffers.length b);
+               Io.Buffers.consume b n;
+               (* drop n bytes from model front *)
+               let s = Buffer.contents model in
+               Buffer.clear model;
+               Buffer.add_string model (String.sub s n (String.length s - n));
+               model_len := !model_len - n
+             | `Peek ->
+               let tmp = Bytes.create (max 1 !model_len) in
+               let got = Io.Buffers.read b tmp ~off:0 ~len:(Bytes.length tmp) in
+               assert (got = min (Bytes.length tmp) !model_len);
+               assert (Io.Buffers.length b + Io.Buffers.writable b = Io.Buffers.capacity b);
+               assert (!model_len = Io.Buffers.length b))
+           ops;
+         (* drain and compare FIFO *)
+         let tmp = Bytes.create (max 1 !model_len) in
+         let got = Io.Buffers.read b tmp ~off:0 ~len:(Bytes.length tmp) in
+         Io.Buffers.consume b got;
+         assert (Bytes.sub_string tmp 0 got
+                 = String.sub (Buffer.contents model) 0 got);
+         true));
+  [%expect {| |}]
+
+let gen_request =
+  QCheck.map
+    (fun (m, p) ->
+      let meth = if m land 1 = 0 then "GET" else "POST" in
+      Printf.sprintf "%s %s HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+        meth p)
+    (QCheck.pair gen_natural
+       (QCheck.map
+          (fun i -> "/r" ^ string_of_int (i land 0xFF))
+          gen_natural))
+
+let count_status_lines s =
+  let n = ref 0 in
+  let needle = "HTTP/1.1 " in
+  let ln = String.length needle in
+  let rec go i =
+    if i + ln > String.length s then !n
+    else if String.sub s i ln = needle then begin
+      incr n; go (i + ln)
+    end else go (i + 1)
+  in
+  go 0
+
+let%expect_test "connection framing: pipelined requests never dropped" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"connection framing"
+       (QCheck.list_size (QCheck.Gen.int_range 0 15) gen_request)
+       (fun reqs ->
+         let app = mk_app () in
+         let conn = Io.Connection.create app in
+         let wire = String.concat "" reqs in
+         Io.Connection.feed conn (Bytes.of_string wire) ~off:0 ~len:(String.length wire);
+         let out = drain_all conn in
+         let expected = List.length reqs in
+         (* every generated request is either answered (200/404/405) or the
+            whole stream errors once; count status lines == requests answered *)
+         let answered = count_status_lines out in
+         assert (answered <= expected);
+         assert (answered = expected || Io.Connection.error conn <> None);
+         Io.Connection.close conn;
+         true));
+  [%expect {| |}]
+
+(* ---------- stateful command-sequence models ---------- *)
+
+let gen_chunk64 =
+  QCheck.map
+    (fun cs -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list_size (QCheck.Gen.int_range 0 64) QCheck.char)
+
+let gen_buf_cmd =
+  QCheck.map
+    (fun (k, s, n) ->
+      match k mod 5 with
+      | 0 -> `Write s
+      | 1 -> `Consume n
+      | 2 -> `Read_out n
+      | 3 -> `Compact
+      | _ -> `Clear)
+    (QCheck.triple (QCheck.int_bound 4) gen_chunk64 (QCheck.int_bound 512))
+
+let gen_buf_cmds =
+  QCheck.list_size (QCheck.Gen.int_range 0 15) gen_buf_cmd
+
+let%expect_test "buffers stateful command model" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"buffers command model" ~count:100
+       (QCheck.pair (QCheck.map (fun n -> 1 + (n land 0xFF)) QCheck.nat) gen_buf_cmds)
+       (fun (cap, cmds) ->
+         let b = Io.Buffers.create cap in
+         let model = Buffer.create 256 in
+         let mlen = ref 0 in
+         let check () =
+           assert (Io.Buffers.length b + Io.Buffers.writable b
+                   = Io.Buffers.capacity b);
+           assert (Io.Buffers.length b = !mlen)
+         in
+         let drop_front n =
+           let s = Buffer.contents model in
+           Buffer.clear model;
+           Buffer.add_string model (String.sub s n (String.length s - n))
+         in
+         List.iter
+           (fun cmd ->
+             (match cmd with
+             | `Write s ->
+               let avail = Io.Buffers.writable b in
+               let written =
+                 Io.Buffers.write b (Bytes.of_string s) ~off:0 ~len:(String.length s)
+               in
+               assert (written = min (String.length s) avail);
+               Buffer.add_substring model s 0 written;
+               mlen := !mlen + written
+             | `Consume n ->
+               let n = min n !mlen in
+               assert (n <= Io.Buffers.length b);
+               Io.Buffers.consume b n;
+               drop_front n;
+               mlen := !mlen - n
+             | `Read_out n ->
+               let n = min n !mlen in
+               let tmp = Bytes.create (max 1 n) in
+               let got = Io.Buffers.read b tmp ~off:0 ~len:n in
+               assert (got = n);
+               Io.Buffers.consume b got;
+               assert (Bytes.sub_string tmp 0 got
+                       = String.sub (Buffer.contents model) 0 got);
+               drop_front got;
+               mlen := !mlen - got
+             | `Compact ->
+               let before = Io.Buffers.length b in
+               Io.Buffers.compact b;
+               assert (Io.Buffers.length b = before)
+             | `Clear ->
+               Io.Buffers.clear b;
+               Buffer.clear model;
+               mlen := 0);
+             check ())
+           cmds;
+         (* final FIFO drain must equal the model exactly *)
+         let tmp = Bytes.create (max 1 !mlen) in
+         let got = Io.Buffers.read b tmp ~off:0 ~len:(Bytes.length tmp) in
+         assert (got = !mlen);
+         assert (Bytes.sub_string tmp 0 got
+                 = String.sub (Buffer.contents model) 0 got);
+         true));
+  [%expect {||}]
+
+let req_pool =
+  [| "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n";
+     "GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n";
+     "GET /missing HTTP/1.1\r\nHost: x\r\n\r\n";
+     "POST /ping HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" |]
+
+let bad_pool = [| "GARBAGE\r\n\r\n"; "BAD\r\n\r\n"; "!!\r\n\r\n" |]
+
+let pick_str pool i = pool.(i mod Array.length pool)
+
+let gen_conn_cmd =
+  QCheck.map
+    (fun (k, i, n) ->
+      match k mod 6 with
+      | 0 | 1 -> `Feed_req (pick_str req_pool i)
+      | 2 -> `Feed_bad (pick_str bad_pool i)
+      | 3 | 4 -> `Read n
+      | _ -> `Close)
+    (QCheck.triple (QCheck.int_bound 5) QCheck.nat (QCheck.int_bound 4096))
+
+let gen_conn_cmds =
+  QCheck.list_size (QCheck.Gen.int_range 0 15) gen_conn_cmd
+
+let%expect_test "connection stateful command model" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"connection command model" ~count:100
+       gen_conn_cmds
+       (fun cmds ->
+         let conn = Io.Connection.create (mk_app ()) in
+         let drained = Buffer.create 512 in
+         let scratch = Bytes.create 4096 in
+         let fed = ref [] in
+         let dead = ref false in
+         let status_at_close = ref None in
+         let check_alive () =
+           assert (Io.Connection.readable conn >= 0);
+           (match Io.Connection.state conn with
+            | Io.Connection.Closed ->
+              assert (Io.Connection.readable conn = 0)
+            | _ -> ());
+           assert
+             (count_status_lines (Buffer.contents drained) <= List.length !fed)
+         in
+         List.iter
+           (fun cmd ->
+             (* mirror feed acceptance: Closing/Closed connections ignore input *)
+             (match Io.Connection.state conn with
+              | Io.Connection.Closing | Io.Connection.Closed -> dead := true
+              | _ -> ());
+             (match cmd with
+             | `Feed_req s ->
+               Io.Connection.feed conn (Bytes.of_string s) ~off:0 ~len:(String.length s);
+               if not !dead then fed := `Ok :: !fed
+             | `Feed_bad s ->
+               Io.Connection.feed conn (Bytes.of_string s) ~off:0 ~len:(String.length s);
+               if not !dead then fed := `Bad :: !fed
+             | `Read n ->
+               let got =
+                 Io.Connection.read_out conn scratch ~off:0 ~len:(min n 4096)
+               in
+               Buffer.add_subbytes drained scratch 0 got
+             | `Close ->
+               Io.Connection.close conn;
+               if !status_at_close = None then
+                 status_at_close :=
+                   Some (count_status_lines (Buffer.contents drained)));
+             check_alive ())
+           cmds;
+         (* drain everything still pending; keep-alive pipelining must not
+            lose a single response *)
+         let out = drain_all conn in
+         Buffer.add_string drained out;
+         let total = count_status_lines (Buffer.contents drained) in
+         (match !status_at_close with
+          | Some n -> assert (total = n)
+          | None ->
+            (* inputs after the first Bad are dropped with the connection *)
+            let rec count_until_bad acc = function
+              | [] -> acc
+              | `Bad :: _ -> acc + 1
+              | `Ok :: rest -> count_until_bad (acc + 1) rest
+            in
+            assert (total = count_until_bad 0 (List.rev !fed)));
+         true));
+  [%expect {||}]
+
+(* ---------- worker pool: N domains + SO_REUSEPORT + poll ---------- *)
+
+let count_fds () =
+  let dir = Unix.opendir "/proc/self/fd" in
+  let n = ref 0 in
+  (try
+     while true do
+       ignore (Unix.readdir dir);
+       incr n
+     done
+   with End_of_file -> ());
+  Unix.closedir dir;
+  !n
+
+let find_sub s sub =
+  let n = String.length s and m = String.length sub in
+  let rec go i =
+    if i + m > n then -1
+    else if String.sub s i m = sub then i
+    else go (i + 1)
+  in
+  go 0
+
+let read_response fd =
+  let acc = Buffer.create 512 in
+  let tmp = Bytes.create 4096 in
+  let rec loop () =
+    let s = Buffer.contents acc in
+    let he = find_sub s "\r\n\r\n" in
+    if he >= 0 then begin
+      let headers = String.sub s 0 he in
+      let cl = ref 0 in
+      String.iteri
+        (fun i c ->
+          if i + 15 <= String.length headers
+             && String.sub headers i 15 = "content-length:"
+          then
+            cl :=
+              int_of_string
+                (String.trim (String.sub headers (i + 15)
+                                (he - i - 15 |> min (String.length headers - i - 15)))))
+        headers;
+      let want = he + 4 + !cl in
+      if Buffer.length acc >= want then s
+      else begin
+        let n = Unix.read fd tmp 0 4096 in
+        if n <= 0 then s else (Buffer.add_subbytes acc tmp 0 n; loop ())
+      end
+    end else begin
+      let n = Unix.read fd tmp 0 4096 in
+      if n <= 0 then s else (Buffer.add_subbytes acc tmp 0 n; loop ())
+    end
+  in
+  loop ()
+
+let client_run port =
+  let rec connect retry =
+    let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    match
+      (try Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port)); true
+       with _ -> false)
+    with
+    | true -> Some fd
+    | false ->
+      Unix.close fd;
+      if retry <= 0 then None
+      else (Unix.sleepf 0.02; connect (retry - 1))
+  in
+  match connect 250 with
+  | None -> 0
+  | Some fd -> begin
+    let req = "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+    let ok = ref 0 in
+    for _ = 1 to 3 do
+      ignore (Unix.write_substring fd req 0 (String.length req));
+      let resp = read_response fd in
+      if String.length resp > 12 && String.sub resp 0 12 = "HTTP/1.1 200" then incr ok
+    done;
+    Unix.close fd;
+    !ok
+  end
+
+let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
+  let app = mk_app () in
+  let port =
+    match Io.Listener.create ~host:"127.0.0.1" ~port:0 with
+    | Ok l ->
+      let p = Io.Listener.port l in
+      Io.Listener.close l;
+      p
+    | Error _ -> failwith "listener probe failed"
+  in
+  let stop = ref false in
+  let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
+  let fds_before = count_fds () in
+  let server =
+    Domain.spawn (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> !stop) cfg app))
+  in
+  let results = Array.init 20 (fun _ -> Domain.spawn (fun () -> client_run port)) in
+  let oks = Array.map (fun d -> Domain.join d) results in
+  stop := true;
+  Domain.join server;
+  let fds_after = count_fds () in
+  Printf.printf "clients_ok=%d/60 fds_before=%d fds_after=%d\n"
+    (Array.fold_left (+) 0 oks) fds_before fds_after;
+  assert (Array.for_all ((=) 3) oks);
+  assert (fds_after <= fds_before + 2);
+  [%expect {| clients_ok=60/60 fds_before=11 fds_after=11 |}]

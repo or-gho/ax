@@ -1,0 +1,8 @@
+(library
+ (package ax)
+ (name http1)
+ (libraries ax_types))
+
+(mdx
+ (files README.md)
+ (libraries ax_types http1))

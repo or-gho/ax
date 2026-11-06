@@ -1,0 +1,18 @@
+type t
+
+val empty : t
+val of_bytes : string -> t
+val length : t -> int
+val is_empty : t -> bool
+
+val take : t -> string option
+(** [take body] returns the buffered bytes at most once.
+    Postcondition: the first successful [take] returns [Some bytes] with
+    [String.length bytes = length body]; later calls return [None].
+    Exception: empty bodies return [Some ""] on every call — [Body.empty] is
+    a shared constant and is never marked consumed.
+    Paired airlock: callee marks the body consumed; callers must not assume
+    the body remains readable after extraction or serialization. *)
+
+val pp : Format.formatter -> t -> unit
+val to_debug_string : t -> string

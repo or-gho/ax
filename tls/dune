@@ -1,0 +1,8 @@
+(library
+ (name ax_tls)
+ (public_name ax-tls)
+ (libraries ax tls tls.unix x509 unix))
+
+(mdx
+ (files README.md)
+ (libraries ax ax_tls myframework core ax_types router extract middleware io http1 unix))

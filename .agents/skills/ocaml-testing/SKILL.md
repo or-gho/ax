@@ -1,0 +1,34 @@
+---
+name: ocaml-testing
+description: Write self-updating ppx_expect snapshot tests, QCheck property tests, and mdx-verified README examples for each box.
+---
+
+# Testing Workflow (`mdx` + `ppx_expect` + `QCheck`)
+
+## 1. Snapshot Testing with `ppx_expect`
+Use Jane Street's `ppx_expect` (`(inline_tests)` + `(preprocess (pps ppx_expect))`) for parser outputs, error formatting, routing tables, and HTTP wire serialization.
+- **Deterministic Text Dumpers:** Every core domain type (`Request.t`, `Response.t`, `Error.t`, `Params.t`) must expose a `pp : Format.formatter -> t -> unit` or `to_debug_string : t -> string` function so `ppx_expect` snapshots are clean, readable diffs.
+- **Volatile Fields:** Mask non-deterministic values (timestamps, request IDs, random boundary tokens) with `<snap:ignore>` in helper printers before `print_endline`.
+- **Update Loop:** Run `dune runtest` to view diffs and `dune promote` to accept updated snapshots—never hand-edit `[%expect {| ... |}]` blocks unless writing an initial spec.
+
+## 2. Executable README Examples with `mdx`
+Every box's `README.md` must include executable ```` ```ocaml ```` blocks that are verified by `dune runtest` and updated via `dune promote`.
+- Configure `(using mdx 0.4)` in `dune-project`.
+- Keep examples minimal, deterministic, and scoped to the box's public `.mli` contract.
+- If an example needs a dependency, declare it in the owning library's `dune` file rather than relying on toplevel state.
+
+## 3. Property-Based Testing with `QCheck`
+Use `QCheck` via `qcheck-core` only. **`alcotest` is NOT used** in this project.
+- Standardize property tests as `QCheck.Test.check_exn` calls inside `let%expect_test` blocks so failures print as expect-test diffs and pass/fail counts are promoted with `dune promote`.
+- **Round-Trip Properties:** `Http1.Response_serializer.serialize` followed by `Http1.Request_parser` (for symmetric structures), `Path_pattern` formatting/matching, and `Extract` codec round-trips.
+- **Chunking Invariance (`http1`):** Splitting any valid raw HTTP/1.1 byte stream at arbitrary chunk boundaries (`1..N` bytes) must yield the exact same `Request.t` and body as feeding the full buffer at once.
+- **Router Equivalence:** Every `router` implementation (`simple`, etc.) must produce identical `(handler, params)` results for generated paths against a reference spec.
+
+### Strong vs. Weak Properties (QCheck — Hillel Wayne / John Hughes)
+
+Never rely on a single weak property that a trivial or broken implementation could pass. For every stateful or parser module, test a conjunction of complementary properties:
+
+1. **Oracle / Round-Trip (what it should do):** Compare results against a simple reference model, or invert serialization where the formats are symmetric (for example, `parse (serialize x) = Ok x`).
+2. **Invariance (what should not change):** Verify that chunking input bytes at arbitrary boundaries (`1..N`) or reordering independent headers preserves the exact parsed output, where those transformations are valid for the module's grammar.
+3. **Negative / Contrapositive (what it must never do):** Mutate valid inputs to violate limits or grammar (such as `max_header_bytes`, invalid tokens, or truncated bodies) and assert that parsing never returns `Ok`.
+4. **Environment generators over `QCheck.assume`:** Generate valid and adversarial inputs directly. Avoid discarding difficult or exceptional cases with `QCheck.assume`; shape generators so their outputs satisfy the intended preconditions.

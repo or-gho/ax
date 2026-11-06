@@ -1,0 +1,8 @@
+(library
+ (name ax_crypto)
+ (public_name ax-crypto)
+ (libraries ax digestif mirage-crypto-rng))
+
+(mdx
+ (files README.md)
+ (libraries ax ax_crypto myframework core ax_types router extract middleware io http1 unix))

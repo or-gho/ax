@@ -1,0 +1,88 @@
+# `middleware/` Box
+
+**Purpose:** Optional independent wrappers that transform handlers to add functionality like CORS, logging, auth.
+
+**Owns:**
+- Concrete middleware wrappers: `cors`, `logger`, `auth`
+- Per-middleware configuration records
+- Documentation of each wrapper's pre-handler and post-handler behavior
+
+**Does not do:**
+- Middleware composition or ordering (`core/middleware/` owns `Middleware.t` and `chain`)
+- Depending on other middleware implementations
+- Depending on `io/` or `http1/`
+- Routing decisions
+- Business logic execution
+
+**Inputs:** `Core.Handler.t`
+
+**Outputs:** Wrapped `Core.Handler.t`
+
+**Depends on:**
+- `core/` (for `Handler.t`, `Middleware.t`, and `Context.t`)
+- `types/` (for `Request`, `Response`, `Headers`, `Method`, and `Status`)
+
+**Depended on by:**
+- `myframework/` (public re-export and server wiring)
+- User applications through the public `Middleware` API
+
+**Invariants:**
+- Middleware must preserve handler signature (`Context.t -> Response.t`)
+- Middleware must be composable in any order through `Core.Middleware.chain`
+- Middleware must not break handler execution
+- Middleware must not depend on another middleware library
+
+**Children:**
+- `cors/` - CORS middleware
+- `logger/` - Request logging middleware
+- `auth/` - Authentication middleware
+
+```ocaml
+open Ax_types
+module MW = Middleware
+open Core
+
+let headers l =
+  match Headers.of_list l with Ok h -> h | Error e -> failwith e
+
+let params l =
+  match Router.Params.of_list l with Ok p -> p | Error e -> failwith e
+
+let () =
+  let big_body = String.make 1500 'a' in
+  let req =
+    Request.make
+      Method.Get
+      (Request.Target.make ~path:"/hello" ~query:"")
+      Version.Http11
+      (headers [ ("origin", "https://example.com") ])
+      (Body.of_bytes big_body)
+  in
+  let ctx = Context.create req (params []) in
+  let handler _ctx =
+    Response.make
+      Status.ok
+      (headers [ ("content-type", "text/plain") ])
+      (Body.of_bytes big_body)
+  in
+  let corsed =
+    MW.Cors.make
+      ~config:{ MW.Cors.default with allowed_origins = [ "https://example.com" ] }
+      ()
+  in
+  let logged = MW.Logger.make ~sink:(fun _ -> ()) () in
+  let app = Core.Middleware.chain [ corsed; logged ] handler in
+  let resp = app ctx in
+  let opt = function Some s -> s | None -> "<none>" in
+  Printf.printf "status=%d cors=%s\n"
+    (Status.code (Response.status resp))
+    (opt (Headers.get (Response.headers resp) "access-control-allow-origin"))
+```
+
+**Decisions:**
+- Each child is an independent `handler -> handler` wrapper; shared composition lives in `core/middleware/`.
+- Middleware may read and update `Core.Context.t` typed state, but may not construct routing decisions or socket state.
+- Error responses are represented as `Types.Response.t` values; middleware does not define a separate error channel.
+
+**Open questions:**
+- Concrete config defaults and edge-case behavior are deferred to each child spec.

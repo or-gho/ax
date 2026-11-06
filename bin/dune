@@ -1,4 +1,5 @@
 (executable
- (public_name demo)
+ (public_name ax)
+ (package ax)
  (name main)
- (libraries tyxml dream demo))
+ (libraries ax))

@@ -1,0 +1,300 @@
+open Router
+open Ax_types
+
+let%expect_test _ =
+  let router = Simple.create () in
+  let add method_ pattern value =
+    match Simple.add router method_ pattern value with
+    | Ok _ -> ()
+    | Error e -> failwith e
+  in
+  add Method.Get "/users/new" 1;
+  add Method.Get "/users/:id" 2;
+  add Method.Post "/users/:id" 3;
+  add Method.Get "/files/*" 4;
+  let show method_ path =
+    match Simple.lookup router method_ path with
+    | Simple.Match (value, params) ->
+      Printf.sprintf "Match(%d, %s)" value (Params.to_debug_string params)
+    | Simple.No_match -> "No_match"
+    | Simple.Method_not_allowed methods ->
+      "Method_not_allowed ["
+      ^ String.concat ", " (List.map Method.to_string methods)
+      ^ "]"
+  in
+  List.iter
+    (fun path -> print_endline (path ^ " -> " ^ show Method.Get path))
+    [ "/users/new"; "/users/42"; "/users/"; "/users"; "/files/a/b"; "/missing"; "/users/new/extra" ];
+  print_endline ("POST /users/42 -> " ^ show Method.Post "/users/42");
+  print_endline ("DELETE /users/42 -> " ^ show Method.Delete "/users/42");
+  (match Path_pattern.compile "/a/:x/:y" with
+   | Ok pattern ->
+     print_endline (Path_pattern.to_debug_string pattern);
+     (match Path_pattern.match_path pattern "/a/1/2" with
+      | Some params -> print_endline (Params.to_debug_string params)
+      | None -> print_endline "no match")
+   | Error e -> print_endline e);
+  List.iter
+    (fun pattern ->
+      match Path_pattern.compile pattern with
+      | Ok _ -> print_endline (pattern ^ " -> ok")
+      | Error e -> print_endline (pattern ^ " -> " ^ e))
+    [ "users"; "/:id/:id"; "/a/*/b"; "/ok"; "/*"; "/:bad-name!" ];
+  [%expect {|
+    /users/new -> Match(1, Params.of_list [])
+    /users/42 -> Match(2, Params.of_list [("id", "42")])
+    /users/ -> No_match
+    /users -> No_match
+    /files/a/b -> Match(4, Params.of_list [])
+    /missing -> No_match
+    /users/new/extra -> No_match
+    POST /users/42 -> Match(3, Params.of_list [("id", "42")])
+    DELETE /users/42 -> Method_not_allowed [GET, POST]
+    /a/:x/:y
+    Params.of_list [("x", "1"); ("y", "2")]
+    users -> pattern must start with '/'
+    /:id/:id -> duplicate parameter name "id"
+    /a/*/b -> `*` wildcard must be the last segment
+    /ok -> ok
+    /* -> ok
+    /:bad-name! -> invalid parameter name "bad-name!"
+    |}]
+
+let%expect_test _ =
+  (match Params.of_list [("a", "1"); ("b", "2")] with
+   | Ok params ->
+     print_endline (Params.to_debug_string params);
+     print_endline (string_of_bool (Params.get params "a" = Some "1"));
+     print_endline (string_of_int (Params.length params));
+     Params.iter (fun name value -> print_endline (name ^ "=" ^ value)) params
+   | Error e -> print_endline e);
+  (match Params.of_list [("a", "1"); ("a", "2")] with
+   | Ok _ -> print_endline "dup accepted"
+   | Error e -> print_endline ("dup -> " ^ e));
+  let router = Simple.create () in
+  let _ = Simple.add router Method.Get "/x" 1 in
+  print_endline
+    (match Simple.add router Method.Get "/x" 2 with
+     | Ok _ -> "dup route accepted"
+     | Error e -> "dup route -> " ^ e);
+  [%expect {|
+    Params.of_list [("a", "1"); ("b", "2")]
+    true
+    2
+    a=1
+    b=2
+    dup -> duplicate parameter "a"
+    dup route -> duplicate route
+    |}]
+
+let token_chars = "abcXYZ019-._~"
+
+let token_char =
+  QCheck.map
+    (fun i -> token_chars.[i])
+    (QCheck.int_bound (String.length token_chars - 1))
+
+let token_string =
+  QCheck.map
+    (fun cs ->
+      match cs with
+      | [] -> "x"
+      | _ -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list_size (QCheck.Gen.int_range 0 8) token_char)
+
+let gen_segment = QCheck.pair QCheck.bool token_string
+
+let gen_extras =
+  QCheck.list_size (QCheck.Gen.int_range 0 6) token_string
+
+let gen_case =
+  QCheck.map
+    (fun ((elems, wild), extras) ->
+      let idx = ref 0 in
+      let pats = ref [] and paths = ref [] and binds = ref [] in
+      List.iter
+        (fun (is_param, s) ->
+          if is_param then begin
+            let name = "p" ^ string_of_int !idx in
+            incr idx;
+            pats := (":" ^ name) :: !pats;
+            paths := s :: !paths;
+            binds := (name, s) :: !binds
+          end
+          else begin
+            pats := s :: !pats;
+            paths := s :: !paths
+          end)
+        elems;
+      let pats = List.rev !pats and paths = List.rev !paths and binds = List.rev !binds in
+      let (pats, paths) =
+        if wild then (pats @ [ "*" ], paths @ extras) else (pats, paths)
+      in
+      ("/" ^ String.concat "/" pats, "/" ^ String.concat "/" paths, binds))
+    (QCheck.pair
+       (QCheck.pair
+          (QCheck.list_size (QCheck.Gen.int_range 0 6) gen_segment)
+          QCheck.bool)
+       gen_extras)
+
+let%expect_test _ =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"pattern_path_roundtrip" gen_case (fun (pattern, path, binds) ->
+       match Path_pattern.compile pattern with
+       | Error _ -> false
+       | Ok compiled ->
+         match Path_pattern.match_path compiled path with
+         | None -> false
+         | Some params -> Params.to_list params = binds));
+  [%expect {||}]
+
+let methods =
+  [ Method.Get; Method.Post; Method.Put; Method.Delete; Method.Patch; Method.Head;
+    Method.Options; Method.Connect; Method.Trace ]
+
+let gen_methods =
+  QCheck.map
+    (fun (i, j) ->
+      let a = i mod 9 in
+      (List.nth methods a, List.nth methods ((a + 1 + j) mod 9)))
+    (QCheck.pair (QCheck.int_bound 8) (QCheck.int_bound 7))
+
+let%expect_test _ =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"method_isolation" gen_methods (fun (m1, m2) ->
+       let router = Simple.create () in
+       match Simple.add router m1 "/iso" 1 with
+       | Error _ -> false
+       | Ok _ ->
+         (match Simple.lookup router m2 "/iso" with
+          | Simple.Match _ -> false
+          | Simple.No_match -> false
+          | Simple.Method_not_allowed allowed -> allowed = [ m1 ])));
+  [%expect {||}]
+
+(* ---------- radix snapshot ---------- *)
+
+let%expect_test "radix router lookup snapshot" =
+  let router = Radix.create () in
+  let add method_ pattern value =
+    match Radix.add router method_ pattern value with
+    | Ok _ -> ()
+    | Error e -> failwith e
+  in
+  add Method.Get "/users/new" 1;
+  add Method.Get "/users/:id" 2;
+  add Method.Post "/users/:id" 3;
+  add Method.Get "/files/*" 4;
+  let show method_ path =
+    match Radix.lookup router method_ path with
+    | Radix.Match (value, params) ->
+      Printf.sprintf "Match(%d, %s)" value (Params.to_debug_string params)
+    | Radix.No_match -> "No_match"
+    | Radix.Method_not_allowed methods ->
+      "Method_not_allowed ["
+      ^ String.concat ", " (List.map Method.to_string methods)
+      ^ "]"
+  in
+  List.iter
+    (fun path -> print_endline (path ^ " -> " ^ show Method.Get path))
+    [ "/users/new"; "/users/42"; "/users/"; "/users"; "/files/a/b"; "/missing";
+      "/users/new/extra"; "/files" ];
+  print_endline ("POST /users/42 -> " ^ show Method.Post "/users/42");
+  print_endline ("DELETE /users/42 -> " ^ show Method.Delete "/users/42");
+  [%expect {|
+    /users/new -> Match(1, Params.of_list [])
+    /users/42 -> Match(2, Params.of_list [("id", "42")])
+    /users/ -> No_match
+    /users -> No_match
+    /files/a/b -> Match(4, Params.of_list [])
+    /missing -> No_match
+    /users/new/extra -> No_match
+    /files -> Match(4, Params.of_list [])
+    POST /users/42 -> Match(3, Params.of_list [("id", "42")])
+    DELETE /users/42 -> Method_not_allowed [GET, POST]
+    |}]
+
+(* ---------- oracle equivalence: Radix vs Simple ---------- *)
+
+type oracle_outcome =
+  | OM of int * (string * string) list
+  | ONM
+  | OMA of Method.t list
+
+let simple_outcome = function
+  | Simple.Match (v, p) -> OM (v, Params.to_list p)
+  | Simple.No_match -> ONM
+  | Simple.Method_not_allowed ms -> OMA ms
+
+let radix_outcome = function
+  | Radix.Match (v, p) -> OM (v, Params.to_list p)
+  | Radix.No_match -> ONM
+  | Radix.Method_not_allowed ms -> OMA ms
+
+let pat_segs = [| "users"; "posts"; "new"; "42"; ":id"; ":org" |]
+let path_segs = [| "users"; "posts"; "new"; "42"; "u7"; ""; "x" |]
+
+let pick pool = QCheck.map (fun i -> pool.(i mod Array.length pool)) QCheck.nat
+
+let gen_pattern_body =
+  QCheck.map
+    (fun segs -> "/" ^ String.concat "/" segs)
+    (QCheck.list_size (QCheck.Gen.int_range 0 6) (pick pat_segs))
+
+let gen_route_pattern =
+  QCheck.map
+    (fun (body, wild) -> if wild then body ^ "/*" else body)
+    (QCheck.pair gen_pattern_body QCheck.bool)
+
+let gen_route =
+  QCheck.pair
+    (QCheck.map (fun i -> List.nth methods (i mod 9)) (QCheck.int_bound 8))
+    gen_route_pattern
+
+let gen_routes =
+  QCheck.map
+    (fun routes -> List.sort_uniq compare routes)
+    (QCheck.list_size (QCheck.Gen.int_range 0 8) gen_route)
+
+let gen_query =
+  QCheck.pair
+    (QCheck.map (fun i -> List.nth methods (i mod 9)) (QCheck.int_bound 8))
+    (QCheck.map
+       (fun segs -> "/" ^ String.concat "/" segs)
+       (QCheck.list_size (QCheck.Gen.int_range 0 6) (pick path_segs)))
+
+let gen_queries = QCheck.list_size (QCheck.Gen.int_range 0 25) gen_query
+
+let%expect_test "radix_simple_oracle_equivalence" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"radix_simple_oracle" ~count:100
+       (QCheck.pair gen_routes gen_queries)
+       (fun (routes, queries) ->
+         let rs = Simple.create () and rr = Radix.create () in
+         List.iteri
+           (fun i (m, pat) ->
+             let sres = Simple.add rs m pat i in
+             let rres = Radix.add rr m pat i in
+             match sres, rres with
+             | Error a, Error b -> assert (a = b)
+             | Ok _, Ok _ -> ()
+             | _ -> assert false)
+           routes;
+         List.iter
+           (fun (m, path) ->
+             assert
+               (simple_outcome (Simple.lookup rs m path)
+               = radix_outcome (Radix.lookup rr m path)))
+           queries;
+         true));
+  [%expect {||}]
+
+let%expect_test "radix router plugs into core app" =
+  let app = Core.App.create ~router:(module Router.Radix : Router.S) () in
+  let app =
+    Core.App.get app "/users/:id"
+      (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "ok"))
+  in
+  ignore app;
+  print_endline "radix app created";
+  [%expect {| radix app created |}]

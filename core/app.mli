@@ -1,0 +1,21 @@
+type t
+
+val create : ?router:(module Router.S) -> unit -> t
+(** When [router] is omitted, the app uses the router supplied by the
+    framework's default wiring; core still depends only on [Router.S]. *)
+
+val use : t -> Middleware.t -> t
+val get : t -> string -> Handler.t -> t
+val post : t -> string -> Handler.t -> t
+val put : t -> string -> Handler.t -> t
+val delete : t -> string -> Handler.t -> t
+val route : t -> Ax_types.Method.t -> string -> Handler.t -> t
+
+val handle : t -> Ax_types.Request.t -> Ax_types.Response.t
+(** Dispatch airlock:
+    Precondition: a [Context.t] can be constructed from [req] and router params.
+    Postcondition: always returns one [Ax_types.Response.t] with status in
+    [100..599], converting router misses and unhandled exceptions through
+    [Error_handling]. Paired airlock: callee asserts the response invariant;
+    caller ([io` connection]) asserts exactly one response is produced per
+    request. *)

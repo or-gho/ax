@@ -1,2 +1,4 @@
 (library
- (name demo))
+ (name ax)
+ (public_name ax)
+ (libraries myframework ax_types core router extract middleware io))

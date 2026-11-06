@@ -1,0 +1,36 @@
+type t
+
+val make : ?version:Version.t -> Status.t -> Headers.t -> Body.t -> t
+(** [version] defaults to [Version.Http11]. *)
+
+val version : t -> Version.t
+val status : t -> Status.t
+val headers : t -> Headers.t
+val body : t -> Body.t
+
+val text : ?status:Status.t -> ?headers:Headers.t -> string -> t
+(** [text ~status ~headers body] builds a [text/plain; charset=utf-8]
+    response. [status] defaults to [Status.ok]; [Content-Type] is only set
+    when absent from [headers]. *)
+
+val html : ?status:Status.t -> ?headers:Headers.t -> string -> t
+(** Like [text] with [text/html; charset=utf-8]. *)
+
+val json : ?status:Status.t -> ?headers:Headers.t -> string -> t
+(** Like [text] with [application/json; charset=utf-8]. *)
+
+val redirect : ?status:Status.t -> string -> t
+(** [redirect ?status location] builds an empty-body redirect with a
+    [Location] header. [status] defaults to [Status.found] and must be in
+    [300..399]; [location] must be non-empty. Invalid header characters raise
+    [Invalid_argument]. *)
+
+val with_header : string -> string -> t -> t
+(** Returns a copy of the response with [name: value] added. Raises
+    [Invalid_argument] when the header name or value fails validation. *)
+
+val with_status : Status.t -> t -> t
+(** Returns a copy of the response with a new status code. *)
+
+val pp : Format.formatter -> t -> unit
+val to_debug_string : t -> string

@@ -1,0 +1,166 @@
+open Ax
+
+(* ---------- helpers ---------- *)
+
+let hdrs l = match Headers.of_list l with Ok h -> h | Error e -> failwith e
+
+let read_all fd =
+  let buf = Bytes.create 4096 in
+  let acc = Buffer.create 4096 in
+  let rec loop () =
+    match Unix.read fd buf 0 4096 with
+    | 0 -> ()
+    | n -> Buffer.add_subbytes acc buf 0 n; loop ()
+    | exception Unix.Unix_error _ -> ()
+  in
+  loop ();
+  Buffer.contents acc
+
+let build_app sink =
+  let key = Context.create_key "principal" in
+  let verify tok =
+    if tok = "s3cret" then Ok ("user:" ^ tok)
+    else Error (Response.make Status.unauthorized Headers.empty (Body.of_bytes "no"))
+  in
+  let app = App.create () in
+  let app = App.use app (Logger.make ~sink ()) in
+  let app = App.use app (Cors.make ()) in
+  let app = App.use app (Auth.bearer ~key ~verify) in
+  let app =
+    App.get app "/items/:id" (fun ctx ->
+        let id =
+          match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
+        in
+        let count =
+          match Extract.Query.int "count" ctx with Ok n -> n | Error _ -> -1
+        in
+        let who =
+          match Context.get ctx key with Some p -> p | None -> "anon"
+        in
+        Response.make Status.ok Headers.empty
+          (Body.of_bytes
+             (Printf.sprintf "id=%s count=%d who=%s" id count who)))
+  in
+  let app =
+    App.post app "/echo" (fun ctx ->
+        match Extract.Json.json (fun s -> Ok s) ctx with
+        | Ok s -> Response.make Status.ok Headers.empty (Body.of_bytes ("echo:" ^ s))
+        | Error (Extract.Extractor.Malformed_json _) ->
+          Response.make Status.bad_request Headers.empty (Body.of_bytes "bad:malformed")
+        | Error _ ->
+          Response.make Status.bad_request Headers.empty (Body.of_bytes "bad:invalid"))
+  in
+  app, key
+
+(* ---------- direct App.handle vertical slice ---------- *)
+
+let%expect_test "open Ax: middleware + extractors + handle" =
+  let logs = ref [] in
+  let app, _key = build_app (fun s -> logs := s :: !logs) in
+  let req =
+    Request.make Method.Get
+      (Request.Target.make ~path:"/items/42" ~query:"count=7")
+      Version.Http11
+      (hdrs
+         [ ("host", "x"); ("authorization", "Bearer s3cret");
+           ("origin", "http://a.com") ])
+      Body.empty
+  in
+  let resp = App.handle app req in
+  let body = match Body.take (Response.body resp) with Some s -> s | None -> "?" in
+  Printf.printf "status=%d body=%S\n" (Status.code (Response.status resp)) body;
+  Printf.printf "log=%S\n" (match !logs with [l] -> l | _ -> "none");
+  (* CORS header attached to normal request *)
+  Printf.printf "acao=%S\n"
+    (match Headers.get (Response.headers resp) "access-control-allow-origin" with
+     | Some v -> v | None -> "none");
+  [%expect {|
+    status=200 body="id=42 count=7 who=user:s3cret"
+    log="GET /items/42?count=7 -> 200 (0.0ms)"
+    acao="*"
+    |}]
+
+let%expect_test "auth failure never reaches handler" =
+  let logs = ref [] in
+  let app, _ = build_app (fun s -> logs := s :: !logs) in
+  let req =
+    Request.make Method.Get
+      (Request.Target.make ~path:"/items/1" ~query:"")
+      Version.Http11 (hdrs [ ("host", "x") ]) Body.empty
+  in
+  let resp = App.handle app req in
+  Printf.printf "status=%d\n" (Status.code (Response.status resp));
+  [%expect {| status=401 |}]
+
+let%expect_test "json body extraction" =
+  let logs = ref [] in
+  let app, _ = build_app (fun s -> logs := s :: !logs) in
+  let req =
+    Request.make Method.Post
+      (Request.Target.make ~path:"/echo" ~query:"")
+      Version.Http11
+      (hdrs [ ("host", "x"); ("authorization", "Bearer s3cret");
+              ("content-type", "application/json") ])
+      (Body.of_bytes "{\"a\":1}")
+  in
+  let resp = App.handle app req in
+  let body = match Body.take (Response.body resp) with Some s -> s | None -> "?" in
+  Printf.printf "status=%d body=%S\n" (Status.code (Response.status resp)) body;
+  [%expect {| status=200 body="echo:{\"a\":1}" |}]
+
+(* ---------- real loopback TCP round-trip ---------- *)
+
+let%expect_test "loopback tcp round-trip via Io" =
+  let logs = ref [] in
+  let app, _ = build_app (fun s -> logs := s :: !logs) in
+  match Io.Listener.create ~host:"127.0.0.1" ~port:0 with
+  | Error e -> Printf.printf "listen error: %s\n" (Error.to_debug_string e)
+  | Ok lst ->
+    let port = Io.Listener.port lst in
+    let server =
+      Domain.spawn (fun () ->
+          match Io.Listener.accept lst with
+          | Error _ -> Io.Listener.close lst
+          | Ok fd ->
+            let conn = Io.Connection.create ~limits:Http1.Limits.default app in
+            let buf = Bytes.create 4096 in
+            let rec loop () =
+              match Unix.read fd buf 0 4096 with
+              | 0 -> Unix.close fd
+              | n ->
+                Io.Connection.feed conn buf ~off:0 ~len:n;
+                let out = Bytes.create 65536 in
+                let rec drain () =
+                  if Io.Connection.readable conn > 0 then begin
+                    let k = Io.Connection.read_out conn out ~off:0 ~len:(Bytes.length out) in
+                    ignore (Unix.write fd out 0 k);
+                    drain ()
+                  end
+                in
+                drain ();
+                if Io.Connection.state conn <> Io.Connection.Closed then loop ()
+                else Unix.close fd;
+                Io.Listener.close lst
+            in
+            loop ())
+    in
+    let cfd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.connect cfd
+      (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+    let req =
+      "GET /items/7?count=2 HTTP/1.1\r\nHost: localhost\r\n" ^
+      "Authorization: Bearer s3cret\r\nConnection: close\r\n\r\n"
+    in
+    ignore (Unix.write cfd (Bytes.of_string req) 0 (String.length req));
+    let resp = read_all cfd in
+    Unix.close cfd;
+    Domain.join server;
+    let status = String.sub resp 0 12 in
+    let body =
+      try
+        let i = String.rindex resp '\n' in
+        String.trim (String.sub resp (i + 1) (String.length resp - i - 1))
+      with _ -> "?"
+    in
+    Printf.printf "status=%S body=%S\n" status body;
+    [%expect {| status="HTTP/1.1 200" body="id=7 count=2 who=user:s3cret" |}]

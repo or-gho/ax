@@ -1,0 +1,34 @@
+---
+name: code-audit
+description: Static-analysis-style audit of changed code to eliminate AI code bloat, verify abstraction quality, enforce idiomatic OCaml, and prune redundant tests.
+---
+
+# Code Audit (Anti-Bloat & Abstraction Quality)
+
+Run this audit on every box before marking it complete and before starting the next descent level. Audit only the files owned by the current box plus its paired tests.
+
+## 1. Abstraction Quality Gates
+- **BLOCKER** — No pass-through wrappers: functions or modules that merely forward arguments without enforcing an invariant or changing the mental model must be deleted or merged into their caller.
+- **BLOCKER** — No speculative generalization: no unused functors, polymorphic variants, GADTs, or extension points that the box `README.md` does not require.
+- **BLOCKER** — Make illegal states unrepresentable: never pass raw `string`/`int` across a boundary where a constrained abstract type exists (e.g., `Types.Method.t`, `Types.Status.t`, `Router.Params.t`).
+- **SIMPLIFY** — `.mli` self-sufficiency: a reviewer must be able to understand every contract and invariant from the `.mli` alone, without reading the `.ml`.
+
+## 2. Idiomatic OCaml & Anti-Bloat Rules
+- **SIMPLIFY** — Prefer `Option`/`Result` combinators (`Option.map`, `Result.bind`, `let*`, `let+`) over nested `match` pyramids.
+- **SIMPLIFY** — Use `Stdlib` (`String`, `Bytes`, `List`, `Seq`, `Buffer`, `Format`) instead of hand-rolled loops.
+- **SIMPLIFY** — Keep functions short (< 40 lines, <= 3 indentation levels); split or simplify when exceeded.
+- **BLOCKER** — Zero dead code, unused helpers, or no-op stubs.
+- **NIT** — Comments explain *why* and invariants, never *what* the syntax already says.
+
+## 3. Anti-Bloat Test Rules
+- **SIMPLIFY** — Collapse repetitive tests hitting the same branch into table-driven `ppx_expect` loops or `QCheck.Test.check_exn` properties instead of near-duplicate cases.
+
+## 4. Audit Receipt
+Every audit must conclude with a compact receipt:
+
+```
+Audit receipt — <box>
+- Deleted / Inlined: <items or none>
+- Simplified: <items or none>
+- Remaining Blockers: <items or none>
+```

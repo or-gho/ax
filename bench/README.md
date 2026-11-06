@@ -1,0 +1,97 @@
+# `bench/` Box
+
+**Purpose:** Performance benchmarks for all framework components.
+
+**Owns:**
+- Microbenchmarks for individual operations
+- Integration benchmarks for complete request/response cycles
+- Performance regression detection
+- Benchmark utilities and harness
+
+**Does not do:**
+- Shipping with the library (benchmark code is not part of the distribution)
+- Production code execution
+
+**Inputs:** Framework components and their specs
+
+**Outputs:** Performance metrics and regression reports
+
+**Depends on:**
+- All framework boxes (`io/`, `http1/`, `core/`, `router/`, `middleware/`, `extract/`, `myframework`)
+- Benchmarking framework (e.g., Benchmark, Core_bench, etc.)
+
+**Depended on by:** CI/CD pipeline
+
+**Invariants:**
+- Benchmarks must be representative of real usage
+- Performance regressions must be caught early
+- Benchmarks must be stable and reproducible
+
+**Children:**
+- `micro/` - Microbenchmarks for individual operations
+- `integration/` - Integration benchmarks for complete flows
+- `harness/` - Benchmark harness and utilities
+- `data/` - Benchmark data and scenarios
+
+**Open questions:**
+- What benchmarking framework to use?
+- What's the baseline performance target?
+- How to handle benchmark variability?
+
+## Implementation
+
+- `bench_harness.ml` — dependency-free harness (`Stdlib` + `Unix.gettimeofday`
+  + `Gc.quick_stat`): 10k-iteration warmup, calibrated `N` iterations, reports
+  ops/sec, ns/op, and heap words/op (empty-loop baseline subtracted). Prints a
+  Markdown table.
+- `bench_ax.ml` — six scenarios: router lookup (Simple vs Radix, 51 routes,
+  early/middle/late/param/404 probes), HTTP/1.1 request parsing (small GET,
+  ~420 B POST), response serialization (`serialize` vs `serialize_into`),
+  in-memory `App.handle` pipeline (Radix + Logger + Cors + Extract),
+  single-stream loopback TCP keep-alive (`Io.Listener` port 0 +
+  `Io.Connection`), and `tcp.concurrent_4w` — 8 concurrent keep-alive client
+  domains × 1,000 requests through `Io.Server.serve ~workers:4`
+  (SO_REUSEPORT + `poll(2)` worker pool), 8,000 requests total.
+
+Run with `dune build @bench` (or `dune exec bench/bench_ax.exe`).
+
+## Baseline Results (stock OCaml 5.4, this machine)
+
+| Benchmark | Iterations | ops/sec | ns/op | words/op |
+|---|---:|---:|---:|---:|
+| router.simple.early | 100000 | 399453 | 2503.4 | 537.39 |
+| router.radix.early | 100000 | 10004064 | 100.0 | 57.67 |
+| router.simple.middle | 100000 | 204339 | 4893.8 | 1315.96 |
+| router.radix.middle | 100000 | 3997735 | 250.1 | 125.83 |
+| router.simple.late | 100000 | 195253 | 5121.6 | 1315.96 |
+| router.radix.late | 100000 | 3062229 | 326.6 | 125.83 |
+| router.simple.param | 100000 | 192769 | 5187.6 | 1384.11 |
+| router.radix.param | 100000 | 3647221 | 274.2 | 138.94 |
+| router.simple.404 | 100000 | 227894 | 4388.0 | 1281.88 |
+| router.radix.404 | 100000 | 8200809 | 121.9 | 41.94 |
+| http1.parse.get | 100000 | 941592 | 1062.0 | 319.81 |
+| http1.parse.post | 100000 | 313586 | 3188.9 | 884.72 |
+| http1.serialize.alloc | 100000 | 1436573 | 696.1 | 157.27 |
+| http1.serialize_into | 100000 | 1379805 | 724.7 | 159.90 |
+| pipeline.app_handle | 100000 | 473750 | 2110.8 | 508.56 |
+| tcp.loopback | 5000 | 8005 | 124927.0 | 1098.47 |
+| tcp.concurrent_4w | 8000 | 1495 | 668907.1 | 522.90 |
+
+Notes:
+
+- `Router.Radix` is 17–41× faster than `Router.Simple` across all probe
+  categories; `Simple` cost grows linearly with route count (early→late),
+  `Radix` stays flat.
+- `http1.parse.*` measures a fresh parser per request (alloc included);
+  `serialize.alloc` rebuilds the `Response.t` per iteration because
+  `Body.take` consumes bodies (single-use by contract).
+- `tcp.loopback` is a sequential ping-pong (one outstanding request), so
+  ns/op reflects syscall + context-switch latency, not pipelined throughput.
+- `tcp.concurrent_4w` measures aggregate throughput of the N-domain worker
+  pool. On stock OCaml 5.4 it is *slower* per-request than the single stream
+  (more domains → more GC safepoint/scheduling overhead on 4 cores); a
+  `workers=1` control run measured ~4.4K ops/sec vs ~1.5K at `workers=4`.
+  This is precisely the multicore overhead the OxCaml branch should attack —
+  the numbers are the baseline to beat, not a target.
+- `words/op` is the OxCaml comparison metric: the zero-allocation branch
+  should drive parser/serializer/router numbers toward ~0.

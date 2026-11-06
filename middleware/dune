@@ -1,0 +1,8 @@
+(library
+ (package ax)
+ (name middleware)
+ (libraries core ax_types unix))
+
+(mdx
+ (files README.md)
+ (libraries ax_types router core middleware))

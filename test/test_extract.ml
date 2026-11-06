@@ -1,0 +1,350 @@
+open Core
+open Ax_types
+
+(* ---------- helpers ---------- *)
+
+let headers l = match Headers.of_list l with Ok h -> h | Error e -> failwith e
+
+let rparams l =
+  match Router.Params.of_list l with Ok p -> p | Error e -> failwith e
+
+let mk_ctx m path query req_headers body rp =
+  let req =
+    Request.make m (Request.Target.make ~path ~query) Version.Http11 req_headers body
+  in
+  Context.create req rp
+
+let get_ctx path query rp =
+  mk_ctx Method.Get path query Headers.empty Body.empty rp
+
+let err_str = function
+  | Extract.Extractor.Missing_field { source; name } ->
+    Printf.sprintf "Missing_field(%s,%s)" source name
+  | Extract.Extractor.Invalid_format { source; name; expected; raw } ->
+    Printf.sprintf "Invalid_format(%s,%s,%s,%S)" source name expected raw
+  | Extract.Extractor.Body_too_large { max_bytes; actual_bytes } ->
+    Printf.sprintf "Body_too_large(%d>%d)" actual_bytes max_bytes
+  | Extract.Extractor.Malformed_json m -> Printf.sprintf "Malformed_json(%S)" m
+  | Extract.Extractor.Body_consumed { source } ->
+    Printf.sprintf "Body_consumed(%s)" source
+
+let show f r =
+  match r with
+  | Ok v -> Printf.sprintf "Ok(%s)" (f v)
+  | Error e -> Printf.sprintf "Error(%s)" (err_str e)
+
+let show_int = show string_of_int
+let show_str = show (fun s -> s)
+let show_opt f = show (function Some v -> "Some " ^ f v | None -> "None")
+let show_opt_str = show_opt (fun s -> s)
+
+(* ---------- snapshot tests ---------- *)
+
+let%expect_test "params extraction: int, string, opt, uuid" =
+  let ctx =
+    get_ctx "/users/42" "" (rparams [ ("id", "42"); ("uid", "123e4567-e89b-12d3-a456-426614174000") ])
+  in
+  Printf.printf "int id: %s\n" (show_int (Extract.Params.int "id" ctx));
+  Printf.printf "int missing: %s\n" (show_int (Extract.Params.int "nope" ctx));
+  Printf.printf "str id: %s\n" (show_str (Extract.Params.string "id" ctx));
+  Printf.printf "str_opt missing: %s\n"
+    (show_opt_str (Extract.Params.string_opt "nope" ctx));
+  Printf.printf "uuid ok: %s\n" (show_str (Extract.Params.uuid "uid" ctx));
+  let bad = get_ctx "/u/x" "" (rparams [ ("uid", "not-a-uuid") ]) in
+  Printf.printf "uuid bad: %s\n" (show_str (Extract.Params.uuid "uid" bad));
+  Printf.printf "int nonnumeric: %s\n"
+    (show_int (Extract.Params.int "uid" bad));
+  [%expect {|
+    int id: Ok(42)
+    int missing: Error(Missing_field(params,nope))
+    str id: Ok(42)
+    str_opt missing: Ok(None)
+    uuid ok: Ok(123e4567-e89b-12d3-a456-426614174000)
+    uuid bad: Error(Invalid_format(params,uid,uuid,"not-a-uuid"))
+    int nonnumeric: Error(Invalid_format(params,uid,int,"not-a-uuid"))
+    |}]
+
+let%expect_test "query extraction with percent-decoding" =
+  let ctx =
+    get_ctx "/s" "page=2&name=alice%20smith&empty=&plus=a+b&flag"
+      Router.Params.empty
+  in
+  Printf.printf "int page: %s\n" (show_int (Extract.Query.int "page" ctx));
+  Printf.printf "str name: %s\n" (show_str (Extract.Query.string "name" ctx));
+  Printf.printf "str empty: %s\n" (show_str (Extract.Query.string "empty" ctx));
+  Printf.printf "str plus: %s\n" (show_str (Extract.Query.string "plus" ctx));
+  Printf.printf "str flag(no =): %s\n" (show_str (Extract.Query.string "flag" ctx));
+  Printf.printf "str missing: %s\n" (show_str (Extract.Query.string "nope" ctx));
+  Printf.printf "int bad: %s\n"
+    (show_int
+       (Extract.Query.int "name" ctx));
+  let badq = get_ctx "/s" "x=%ZZ&y=1" Router.Params.empty in
+  Printf.printf "malformed pct: %s\n" (show_str (Extract.Query.string "x" badq));
+  Printf.printf "malformed pct other key: %s\n"
+    (show_str (Extract.Query.string "y" badq));
+  [%expect {|
+    int page: Ok(2)
+    str name: Ok(alice smith)
+    str empty: Ok()
+    str plus: Ok(a b)
+    str flag(no =): Ok()
+    str missing: Error(Missing_field(query,nope))
+    int bad: Error(Invalid_format(query,name,int,"alice smith"))
+    malformed pct: Error(Invalid_format(query,x,percent-encoded,"x=%ZZ"))
+    malformed pct other key: Error(Invalid_format(query,x,percent-encoded,"x=%ZZ"))
+    |}]
+
+let%expect_test "header extraction is case-insensitive" =
+  let ctx =
+    mk_ctx Method.Get "/" ""
+      (headers [ ("x-token", "abc123"); ("X-Other", "def") ])
+      Body.empty Router.Params.empty
+  in
+  Printf.printf "get x-token: %s\n" (show_str (Extract.Headers.get "x-token" ctx));
+  Printf.printf "get X-TOKEN: %s\n" (show_str (Extract.Headers.get "X-TOKEN" ctx));
+  Printf.printf "get missing: %s\n" (show_str (Extract.Headers.get "nope" ctx));
+  Printf.printf "get_opt missing: %s\n"
+    (show_opt_str (Extract.Headers.get_opt "nope" ctx));
+  [%expect {|
+    get x-token: Ok(abc123)
+    get X-TOKEN: Ok(abc123)
+    get missing: Error(Missing_field(headers,nope))
+    get_opt missing: Ok(None)
+    |}]
+
+let%expect_test "cookie extraction parses Cookie header" =
+  let ctx =
+    mk_ctx Method.Get "/" ""
+      (headers [ ("cookie", "session=abc123; theme=dark; flag=") ])
+      Body.empty Router.Params.empty
+  in
+  Printf.printf "session: %s\n" (show_str (Extract.Cookies.get "session" ctx));
+  Printf.printf "theme: %s\n" (show_str (Extract.Cookies.get "theme" ctx));
+  Printf.printf "flag: %s\n" (show_str (Extract.Cookies.get "flag" ctx));
+  Printf.printf "missing: %s\n" (show_str (Extract.Cookies.get "nope" ctx));
+  let nohdr = get_ctx "/" "" Router.Params.empty in
+  Printf.printf "no cookie header: %s\n" (show_str (Extract.Cookies.get "session" nohdr));
+  let pct =
+    mk_ctx Method.Get "/" ""
+      (headers [ ("cookie", "a=%41%42; b=%ZZ") ])
+      Body.empty Router.Params.empty
+  in
+  Printf.printf "pct decoded: %s\n" (show_str (Extract.Cookies.get "a" pct));
+  Printf.printf "pct malformed: %s\n" (show_str (Extract.Cookies.get "b" pct));
+  [%expect {|
+    session: Ok(abc123)
+    theme: Ok(dark)
+    flag: Ok()
+    missing: Error(Missing_field(cookies,nope))
+    no cookie header: Error(Missing_field(cookies,session))
+    pct decoded: Error(Invalid_format(cookies,b,percent-encoded," b=%ZZ"))
+    pct malformed: Error(Invalid_format(cookies,b,percent-encoded," b=%ZZ"))
+    |}]
+
+let%expect_test "body raw, max_bytes, consumed, json" =
+  let body = Body.of_bytes "hello world" in
+  let ctx = mk_ctx Method.Post "/" "" Headers.empty body Router.Params.empty in
+  Printf.printf "raw: %s\n" (show_str (Extract.Body.raw ctx));
+  Printf.printf "raw again (consumed): %s\n"
+    (show_str (Extract.Body.raw ctx));
+  let ctx2 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "12345") Router.Params.empty in
+  Printf.printf "too large: %s\n" (show_str (Extract.Body.raw ~max_bytes:3 ctx2));
+  let ctx3 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "12345") Router.Params.empty in
+  Printf.printf "fits: %s\n" (show_str (Extract.Body.raw ~max_bytes:5 ctx3));
+  let json_ok = Extract.Json.json (fun s -> if s = "hello world" then Ok 42 else Error "mismatch") in
+  let jctx = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "hello world") Router.Params.empty in
+  Printf.printf "json ok: %s\n" (show_int (json_ok jctx));
+  let json_err = Extract.Json.json (fun _ -> Error "decoder says no") in
+  let jctx2 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "{}") Router.Params.empty in
+  Printf.printf "json decoder error: %s\n" (show_int (json_err jctx2));
+  let jctx3 = mk_ctx Method.Post "/" "" Headers.empty Body.empty Router.Params.empty in
+  Printf.printf "json empty body: %s\n" (show_int (json_ok jctx3));
+  [%expect {|
+    raw: Ok(hello world)
+    raw again (consumed): Error(Body_consumed(body))
+    too large: Error(Body_too_large(5>3))
+    fits: Ok(12345)
+    json ok: Ok(42)
+    json decoder error: Error(Invalid_format(json,body,valid JSON value (decoder says no),"{}"))
+    json empty body: Error(Malformed_json(""))
+    |}]
+
+let%expect_test "combinators let* let+ and+" =
+  let ctx = get_ctx "/u/7" "page=3" (rparams [ ("id", "7") ]) in
+  let both =
+    Extract.Combinators.( and+ ) (Extract.Params.int "id") (Extract.Query.int "page")
+  in
+  Printf.printf "and+: %s\n"
+    (show (fun (a, b) -> Printf.sprintf "%d,%d" a b) (both ctx));
+  let chained =
+    Extract.Combinators.( let* ) (Extract.Params.int "id") (fun id ->
+        Extract.Combinators.( let+ ) (Extract.Query.int "page") (fun page -> id + page))
+  in
+  Printf.printf "let*+let+: %s\n" (show_int (chained ctx));
+  let failing =
+    Extract.Combinators.( let* ) (Extract.Params.int "missing") (fun _ ->
+        Extract.Query.int "page")
+  in
+  Printf.printf "let* short-circuit: %s\n" (show_int (failing ctx));
+  [%expect {|
+    and+: Ok(7,3)
+    let*+let+: Ok(10)
+    let* short-circuit: Error(Missing_field(params,missing))
+    |}]
+
+(* ---------- QCheck properties ---------- *)
+
+let gen_natural = QCheck.map (fun i -> i land max_int) QCheck.int
+
+let gen_char = QCheck.map (fun i -> Char.chr (i land 0xFF)) gen_natural
+
+let cap n s = if String.length s > n then String.sub s 0 n else s
+
+let take n l =
+  let rec go n acc l =
+    if n <= 0 then List.rev acc
+    else
+      match l with
+      | [] -> List.rev acc
+      | x :: t -> go (n - 1) (x :: acc) t
+  in
+  go n [] l
+
+let gen_string =
+  QCheck.map
+    (fun cs ->
+      cap 32
+        (String.concat "" (List.map (fun c -> String.make 1 c) cs)))
+    (QCheck.list gen_char)
+
+let gen_pairs =
+  QCheck.map
+    (fun ps -> take 8 ps)
+    (QCheck.list (QCheck.pair gen_string gen_string))
+
+let is_unreserved c =
+  (c >= 'a' && c <= 'z')
+  || (c >= 'A' && c <= 'Z')
+  || (c >= '0' && c <= '9')
+  || c = '-'
+  || c = '.'
+  || c = '_'
+  || c = '~'
+
+let enc s =
+  String.concat ""
+    (List.init (String.length s) (fun i ->
+       let c = s.[i] in
+       if is_unreserved c then String.make 1 c
+       else Printf.sprintf "%%%02X" (Char.code c)))
+
+let check_query_roundtrip pairs =
+  let query =
+    String.concat "&"
+      (List.map (fun (k, v) -> enc k ^ "=" ^ enc v) pairs)
+  in
+  let ctx = get_ctx "/" query Router.Params.empty in
+  List.iter
+    (fun (k, _) ->
+      let expected = List.assoc k pairs in
+      match Extract.Query.string k ctx with
+      | Ok v -> assert (v = expected)
+      | Error _ -> assert false)
+    pairs;
+  true
+
+let check_cookie_roundtrip pairs =
+  let cookie =
+    String.concat "; "
+      (List.map (fun (k, v) -> enc k ^ "=" ^ enc v) pairs)
+  in
+  let ctx =
+    mk_ctx Method.Get "/" "" (headers [ ("cookie", cookie) ]) Body.empty
+      Router.Params.empty
+  in
+  List.iter
+    (fun (k, _) ->
+      let expected = List.assoc k pairs in
+      match Extract.Cookies.get k ctx with
+      | Ok v -> assert (v = expected)
+      | Error _ -> assert false)
+    pairs;
+  true
+
+let%expect_test "query and cookie round-trip properties" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"query round-trip" gen_pairs check_query_roundtrip);
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"cookie round-trip" gen_pairs check_cookie_roundtrip);
+  [%expect {| |}]
+
+let gen_bad_pct =
+  let non_hex =
+    "ghijklmnopqrstuvwxyzGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()_+-=[]{}|;:,.<>?/\\\"'`~ "
+  in
+  QCheck.map
+    (fun cs ->
+      cap 14
+        ("%"
+        ^ String.concat ""
+            (List.map (fun c -> String.make 1 c) cs)))
+    (QCheck.list
+       (QCheck.map (fun i -> non_hex.[i mod String.length non_hex]) gen_natural))
+
+let check_malformed_safe bad =
+  let qctx = get_ctx "/" ("x=" ^ bad) Router.Params.empty in
+  (match Extract.Query.string "x" qctx with
+   | Error (Extract.Extractor.Invalid_format { source = "query" }) -> ()
+   | _ -> assert false);
+  let cctx =
+    mk_ctx Method.Get "/" "" (headers [ ("cookie", "c=" ^ bad) ]) Body.empty
+      Router.Params.empty
+  in
+  (match Extract.Cookies.get "c" cctx with
+   | Error (Extract.Extractor.Invalid_format { source = "cookies" }) -> ()
+   | _ -> assert false);
+  true
+
+let%expect_test "malformed percent-encoding never succeeds" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"malformed pct safety"
+       gen_bad_pct check_malformed_safe);
+  [%expect {| |}]
+
+let check_body_limit (m, n) =
+  let body_str = String.make m 'x' in
+  let ctx =
+    mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes body_str)
+      Router.Params.empty
+  in
+  (match Extract.Body.raw ~max_bytes:n ctx with
+   | Ok s ->
+     assert (m <= n);
+     assert (s = body_str)
+   | Error (Extract.Extractor.Body_too_large { max_bytes; actual_bytes }) ->
+     assert (max_bytes = n);
+     assert (actual_bytes = m);
+     assert (m > n)
+   | _ -> assert false);
+  true
+
+let%expect_test "body max_bytes limit property" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"body limit"
+       (QCheck.pair (QCheck.int_range 0 64) (QCheck.int_range 0 128))
+       check_body_limit);
+  [%expect {| |}]
+
+let check_int_oracle s =
+  let ctx = get_ctx "/" ("n=" ^ enc s) Router.Params.empty in
+  let expected = try Ok (int_of_string s) with _ -> Error () in
+  (match Extract.Query.int "n" ctx, expected with
+   | Ok i, Ok j -> assert (i = j)
+   | Error (Extract.Extractor.Invalid_format _), Error () -> ()
+   | _ -> assert false);
+  true
+
+let%expect_test "int extraction matches int_of_string oracle" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"int oracle" gen_string check_int_oracle);
+  [%expect {| |}]

@@ -1,0 +1,8 @@
+(library
+ (name compress)
+ (public_name ax-compress)
+ (libraries ax zip))
+
+(mdx
+ (files README.md)
+ (libraries ax compress myframework core ax_types router extract middleware io http1 unix))

@@ -1,0 +1,8 @@
+(library
+ (package ax)
+ (name core)
+ (libraries ax_types router))
+
+(mdx
+ (files README.md)
+ (libraries ax_types router core))
