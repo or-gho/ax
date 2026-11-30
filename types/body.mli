@@ -1,12 +1,17 @@
 type t
 
 val empty : t
-val of_bytes : string -> t
+val of_string : string -> t
+val of_bytes : bytes -> t
+(** [of_bytes b] copies [b] into an immutable body; use [of_string] when the
+    payload is already a [string]. *)
 val length : t -> int
 val is_empty : t -> bool
 
 val take : t -> string option
-(** [take body] returns the buffered bytes at most once.
+(** [take body] returns the buffered bytes at most once — body reads are
+    destructive/single-use by contract, so middleware cannot inspect a body
+    without consuming it (use [Extract.Body.raw] in handlers instead).
     Postcondition: the first successful [take] returns [Some bytes] with
     [String.length bytes = length body]; later calls return [None].
     Exception: empty bodies return [Some ""] on every call — [Body.empty] is

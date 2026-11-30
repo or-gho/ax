@@ -52,7 +52,7 @@ let () =
   (* Connection: simulated request/response over byte streams *)
   let app =
     App.create ()
-    |> fun a -> App.get a "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "pong"))
+    |> App.get "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_string "pong"))
   in
   let conn = Io.Connection.create app in
   let req = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in

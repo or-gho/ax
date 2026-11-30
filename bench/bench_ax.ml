@@ -22,11 +22,16 @@ let probe_names = [| "early"; "middle"; "late"; "param"; "404" |]
 
 let bench_router () =
   let simple = Router.Simple.create () in
-  let radix = Router.Radix.create () in
+  let radix =
+    List.fold_left
+      (fun r (m, p) ->
+        match Router.Radix.add r m p 0 with
+        | Ok r -> r
+        | Error _ -> assert false)
+      (Router.Radix.create ()) route_specs
+  in
   List.iter
-    (fun (m, p) ->
-      ignore (Router.Simple.add simple m p 0);
-      ignore (Router.Radix.add radix m p 0))
+    (fun (m, p) -> ignore (Router.Simple.add simple m p 0))
     route_specs;
   Array.to_list
     (Array.mapi
@@ -96,11 +101,10 @@ let bench_serialize () =
 
 let bench_pipeline () =
   let app =
-    App.create ~router:(module Router.Radix : Router.S) ()
-    |> fun a -> App.use a (Logger.make ~sink:(fun _ -> ()) ())
-    |> fun a -> App.use a (Cors.make ())
-    |> fun a ->
-    App.get a "/api/v1/users/:id" (fun ctx ->
+    App.create ()
+    |> App.use (Logger.make ~sink:(fun _ -> ()) ())
+    |> App.use (Cors.make ())
+    |> App.get "/api/v1/users/:id" (fun ctx ->
         let id =
           match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
         in
@@ -108,14 +112,12 @@ let bench_pipeline () =
           match Extract.Query.int "page" ctx with Ok n -> n | Error _ -> -1
         in
         Response.json
-          (Printf.sprintf "{\"id\":\"%s\",\"page\":%d,\"ok\":true}" id page))
+          ("{\"id\":\"" ^ id ^ "\",\"page\":" ^ string_of_int page
+           ^ ",\"ok\":true}"))
   in
   let req =
-    Request.make Method.Get
-      (Request.Target.make ~path:"/api/v1/users/42" ~query:"page=3")
-      Version.Http11
-        (match Headers.of_list [ ("host", "x") ] with Ok h -> h | Error _ -> assert false)
-      Body.empty
+    Request.get "/api/v1/users/42" ~query:"page=3"
+      ~headers:(Headers.of_list_exn [ ("host", "x") ])
   in
   Bench_harness.measure "pipeline.app_handle" ~warmup:10_000 ~iters:micro_iters
     (fun () -> ignore (App.handle app req))
@@ -164,16 +166,15 @@ let bench_tcp () =
   | Ok lst ->
     let port = Io.Listener.port lst in
     let app =
-      App.create ~router:(module Router.Radix : Router.S) ()
-      |> fun a ->
-      App.get a "/items/:id" (fun ctx ->
+      App.create ()
+      |> App.get "/items/:id" (fun ctx ->
           let id =
             match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
           in
           Response.text ("item " ^ id))
     in
     let server =
-      Domain.spawn (fun () ->
+      Thread.create (fun () ->
           match Io.Listener.accept lst with
           | Error _ -> Io.Listener.close lst
           | Ok fd ->
@@ -199,7 +200,7 @@ let bench_tcp () =
                 else Unix.close fd
             in
             loop ();
-            Io.Listener.close lst)
+            Io.Listener.close lst) ()
     in
     let cfd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Unix.connect cfd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
@@ -212,7 +213,7 @@ let bench_tcp () =
           ignore (read_response cfd buf))
     in
     Unix.close cfd;
-    Domain.join server;
+    Thread.join server;
     [ r ]
 
 
@@ -255,29 +256,32 @@ let bench_tcp_concurrent () =
       p
   in
   let app =
-    App.create ~router:(module Router.Radix : Router.S) ()
-    |> fun a ->
-    App.get a "/items/:id" (fun ctx ->
+    App.create ()
+    |> App.get "/items/:id" (fun ctx ->
         let id =
           match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
         in
         Response.text ("item " ^ id))
   in
-  let stop = ref false in
+  let stop = Atomic.make false in
   let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
   let server =
-    Domain.spawn (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> !stop) cfg app))
+    Thread.create (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app)) ()
   in
   let req = "GET /items/7?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n" in
-  let clients = Array.init 8 (fun _ -> Domain.spawn (fun () -> client_run port req)) in
+  let oks = Array.make 8 0 in
+  let clients =
+    Array.init 8 (fun i ->
+        Thread.create (fun () -> oks.(i) <- client_run port req) ())
+  in
   Gc.full_major ();
   let s0 = Gc.quick_stat () in
   let t0 = Unix.gettimeofday () in
-  let oks = Array.map (fun d -> Domain.join d) clients in
+  Array.iter Thread.join clients;
   let secs = Unix.gettimeofday () -. t0 in
   let s1 = Gc.quick_stat () in
-  stop := true;
-  Domain.join server;
+  Atomic.set stop true;
+  Thread.join server;
   let total = Array.fold_left (+) 0 oks in
   assert (total = 8_000);
   let iters = 8_000 in

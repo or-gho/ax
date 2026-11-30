@@ -113,7 +113,7 @@ let feed st ~buf ~off ~len =
             let bytes = Buffer.to_bytes st.raw in
             let s = Bytes.to_string (Bytes.sub bytes 0 n) in
             st.finished <- true;
-            (Body (Ax_types.Body.of_bytes s, st), max 0 (n - prev))
+            (Body (Ax_types.Body.of_string s, st), max 0 (n - prev))
           end
           else (Need_more_bytes st, len))
      | Chunked ->
@@ -129,5 +129,5 @@ let feed st ~buf ~off ~len =
             let out = Buffer.create (max 16 body_len) in
             List.iter (fun (start, size) -> Buffer.add_subbytes out bytes start size) spans;
             st.finished <- true;
-            (Body (Ax_types.Body.of_bytes (Buffer.contents out), st), max 0 (endpos - prev))))
+            (Body (Ax_types.Body.of_string (Buffer.contents out), st), max 0 (endpos - prev))))
   end

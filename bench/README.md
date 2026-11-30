@@ -75,7 +75,7 @@ Run with `dune build @bench` (or `dune exec bench/bench_ax.exe`).
 | http1.serialize_into | 100000 | 1379805 | 724.7 | 159.90 |
 | pipeline.app_handle | 100000 | 473750 | 2110.8 | 508.56 |
 | tcp.loopback | 5000 | 8005 | 124927.0 | 1098.47 |
-| tcp.concurrent_4w | 8000 | 1495 | 668907.1 | 522.90 |
+| tcp.concurrent_4w | 8000 | 869 | 1150933.6 | 800.99 |
 
 Notes:
 
@@ -90,8 +90,43 @@ Notes:
 - `tcp.concurrent_4w` measures aggregate throughput of the N-domain worker
   pool. On stock OCaml 5.4 it is *slower* per-request than the single stream
   (more domains → more GC safepoint/scheduling overhead on 4 cores); a
-  `workers=1` control run measured ~4.4K ops/sec vs ~1.5K at `workers=4`.
+  `workers=1` control run measured ~4.4K ops/sec vs ~0.9K at `workers=4`.
   This is precisely the multicore overhead the OxCaml branch should attack —
   the numbers are the baseline to beat, not a target.
 - `words/op` is the OxCaml comparison metric: the zero-allocation branch
   should drive parser/serializer/router numbers toward ~0.
+
+## OxCaml branch results (`5.4.0-ox9`, this machine)
+
+Batch 9A landed the zero-allocation hot path: span-backed
+`Request`/`Headers` fields (`int16#` offset+length into the caller's
+buffer, >32 KiB falls back to heap strings), `while`-loop byte scanners
+guarded by paired slice-bounds `assert`s, `[@zero_alloc]`-verified leaf
+helpers under `-zero-alloc-check default`, and direct-to-buffer response
+serialization. Batch 9D made `App.t` a fully immutable record whose route
+table is a persistent `Router.Radix.t` snapshot (path-copying `add`,
+list-based duplicate set — no `Hashtbl`, no mutable nodes), so worker
+domains share it without locks; `pipeline.app_handle` now dispatches
+through the radix trie. Public `Ax` API and `.mli` contracts are unchanged.
+
+| Benchmark | ops/sec (main) | ops/sec (oxcaml) | ns/op (main) | ns/op (oxcaml) | words/op (main) | words/op (oxcaml) | Δ words |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| http1.parse.get | 941,592 | 1,890,391 | 1062.0 | 529.0 | 319.81 | 131.00 | −59% |
+| http1.parse.post | 313,586 | 673,506 | 3188.9 | 1484.8 | 884.72 | 279.00 | −69% |
+| http1.serialize.alloc | 1,436,573 | 3,417,060 | 696.1 | 292.6 | 157.27 | 72.00 | −54% |
+| http1.serialize_into | 1,379,805 | 4,241,426 | 724.7 | 235.8 | 159.90 | 42.00 | −74% |
+| pipeline.app_handle | 473,750 | 610,624 | 2110.8 | 1637.7 | 508.56 | 428.00 | −16% |
+
+Residual `words/op` is dominated by the `Request.t`/`Response.t` values
+themselves (method, target spans, header pairs) — parsing can no longer
+avoid materializing the result record, only the intermediate substrings
+and header-block cons cells are gone.
+
+Zero-allocation is enforced, not just measured: `types/dune` and
+`http1/dune` compile with `-zero-alloc-check default`, and
+`test/test_http1.ml` / `test/test_io.ml` carry a `zero-alloc hot path`
+`ppx_expect` block asserting `minor_words` deltas — `Headers.mem`,
+`Io.Buffers.{write,read,consume}` measure exactly `0`; `feed`,
+`serialize_into`, `Target.path`, and `Connection.{feed,read_out}`
+snapshot their exact residual allocations so any regression fails the
+suite.

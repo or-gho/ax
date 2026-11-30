@@ -41,7 +41,7 @@
 - `headers/` - Header extraction
 - `cookies/` - Cookie extraction
 - `json/` - JSON body extraction with an injected decoder
-- `combinators/` - Extractor composition (`let*`, `let+`, `and+`)
+- `combinators.ml` - Extractor composition (`let*`, `let+`, `and+`), re-exported at the `Extract` top level
 
 ```ocaml
 open Extract
@@ -58,7 +58,7 @@ let () =
   let req =
     Request.make
       Method.Get
-      (Request.Target.make ~path:"/users/42" ~query:"page=2&name=alice")
+      (Request.Target.make "/users/42" ~query:"page=2&name=alice")
       Version.Http11
       (headers [ ("cookie", "session=abc123") ])
       Body.empty
@@ -73,9 +73,10 @@ let () =
   (match Cookies.string "session" ctx with
    | Ok v -> Printf.printf "session=%s\n" v
    | Error _ -> print_endline "session: missing");
+  let open Extract in
   let combined =
-    Combinators.( let* ) (Params.int "id") (fun id ->
-        Combinators.( let+ ) (Query.int "page") (fun page -> id * 100 + page))
+    (let*) (Params.int "id") (fun id ->
+        (let+) (Query.int "page") (fun page -> id * 100 + page))
   in
   (match combined ctx with
    | Ok n -> Printf.printf "combined=%d\n" n

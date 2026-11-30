@@ -5,6 +5,8 @@ val make : ?version:Version.t -> Status.t -> Headers.t -> Body.t -> t
 
 val version : t -> Version.t
 val status : t -> Status.t
+val status_code : t -> int
+(** [status_code t = Status.code (status t)]. *)
 val headers : t -> Headers.t
 val body : t -> Body.t
 

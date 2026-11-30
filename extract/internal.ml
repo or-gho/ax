@@ -9,6 +9,13 @@ let hex_val c =
   else None
 
 let decode ?(plus_as_space = false) s =
+  (* Fast path: input without escapes decodes to itself, skipping the
+     buffer round-trip entirely. *)
+  if
+    (not (String.contains s '%'))
+    && ((not plus_as_space) || not (String.contains s '+'))
+  then Ok s
+  else begin
   let n = String.length s in
   let buf = Buffer.create n in
   let i = ref 0 in
@@ -31,6 +38,7 @@ let decode ?(plus_as_space = false) s =
       incr i
   done;
   if !bad then Error s else Ok (Buffer.contents buf)
+  end
 
 (* Trims the optional whitespace (SP / HTAB) allowed around cookie pairs. *)
 let trim s =
@@ -58,7 +66,13 @@ let find name ps =
   | None -> None
 
 let parse_pairs ~source ~sep ~plus_as_space ~trim ~skip_empty raw =
-  let parts = if raw = "" then [] else String.split_on_char sep raw in
+  let parts =
+    if raw = "" then []
+    else
+      match String.index_opt raw sep with
+      | None -> [ raw ]
+      | Some _ -> String.split_on_char sep raw
+  in
   let acc = ref [] in
   let err = ref None in
   List.iter

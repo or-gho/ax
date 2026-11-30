@@ -1,5 +1,5 @@
 let respond status headers body =
-  Ax_types.Response.make status headers (Ax_types.Body.of_bytes body)
+  Ax_types.Response.make status headers (Ax_types.Body.of_string body)
 
 let not_found () =
   respond Ax_types.Status.not_found Ax_types.Headers.empty "404 Not Found"

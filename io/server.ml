@@ -172,6 +172,7 @@ let rec accept_all listen_fd cfg app conns =
   | Error _ -> ()
   | Ok (fd, _) ->
     Unix.set_nonblock fd;
+    (try Unix.setsockopt fd Unix.TCP_NODELAY true with _ -> ());
     let limits =
       {
         Http1.Limits.default with
@@ -268,6 +269,11 @@ let worker_loop listen_fd cfg app shutdown =
   (try Unix.close listen_fd with _ -> ());
   let remaining = Hashtbl.fold (fun _ k acc -> k :: acc) conns [] in
   List.iter (fun kfd -> close_conn conns kfd) remaining
+
+let spawn_workers n f =
+  assert (n > 0);
+  let domains = List.init n (fun _ -> Domain.spawn f) in
+  Array.of_list (List.map Domain.join domains)
 
 let serve ?(shutdown = fun () -> false) config app =
   match validate config with

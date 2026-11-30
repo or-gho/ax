@@ -66,7 +66,9 @@ let%expect_test _ =
      print_endline (Params.to_debug_string params);
      print_endline (string_of_bool (Params.get params "a" = Some "1"));
      print_endline (string_of_int (Params.length params));
-     Params.iter (fun name value -> print_endline (name ^ "=" ^ value)) params
+     List.iter
+       (fun (name, value) -> print_endline (name ^ "=" ^ value))
+       (Params.to_list params)
    | Error e -> print_endline e);
   (match Params.of_list [("a", "1"); ("a", "2")] with
    | Ok _ -> print_endline "dup accepted"
@@ -176,15 +178,15 @@ let%expect_test _ =
 
 let%expect_test "radix router lookup snapshot" =
   let router = Radix.create () in
-  let add method_ pattern value =
+  let add router method_ pattern value =
     match Radix.add router method_ pattern value with
-    | Ok _ -> ()
+    | Ok router -> router
     | Error e -> failwith e
   in
-  add Method.Get "/users/new" 1;
-  add Method.Get "/users/:id" 2;
-  add Method.Post "/users/:id" 3;
-  add Method.Get "/files/*" 4;
+  let router = add router Method.Get "/users/new" 1 in
+  let router = add router Method.Get "/users/:id" 2 in
+  let router = add router Method.Post "/users/:id" 3 in
+  let router = add router Method.Get "/files/*" 4 in
   let show method_ path =
     match Radix.lookup router method_ path with
     | Radix.Match (value, params) ->
@@ -271,15 +273,17 @@ let%expect_test "radix_simple_oracle_equivalence" =
        (QCheck.pair gen_routes gen_queries)
        (fun (routes, queries) ->
          let rs = Simple.create () and rr = Radix.create () in
-         List.iteri
-           (fun i (m, pat) ->
-             let sres = Simple.add rs m pat i in
-             let rres = Radix.add rr m pat i in
-             match sres, rres with
-             | Error a, Error b -> assert (a = b)
-             | Ok _, Ok _ -> ()
-             | _ -> assert false)
-           routes;
+         let rr =
+           List.fold_left
+             (fun rr (i, (m, pat)) ->
+               let sres = Simple.add rs m pat i in
+               let rres = Radix.add rr m pat i in
+               match sres, rres with
+               | Error a, Error b -> assert (a = b); rr
+               | Ok _, Ok r -> r
+               | _ -> assert false)
+             rr (List.mapi (fun i x -> (i, x)) routes)
+         in
          List.iter
            (fun (m, path) ->
              assert
@@ -290,11 +294,74 @@ let%expect_test "radix_simple_oracle_equivalence" =
   [%expect {||}]
 
 let%expect_test "radix router plugs into core app" =
-  let app = Core.App.create ~router:(module Router.Radix : Router.S) () in
+  let app = Core.App.create () in
   let app =
-    Core.App.get app "/users/:id"
-      (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "ok"))
+    Core.App.get "/users/:id" (fun ctx ->
+        let id =
+          match Core.Context.param ctx "id" with
+          | Some s -> s
+          | None -> "?"
+        in
+        Response.make Status.ok Headers.empty
+          (Body.of_string (Printf.sprintf "user=%s" id)))
+      app
   in
-  ignore app;
-  print_endline "radix app created";
-  [%expect {| radix app created |}]
+  let req path =
+    Request.make Method.Get
+      (Request.Target.make path)
+      Version.Http11 Headers.empty Body.empty
+  in
+  let show resp =
+    Printf.sprintf "status=%d body=%S" (Status.code (Response.status resp))
+      (match Body.take (Response.body resp) with
+       | Some s -> s
+       | None -> "<taken>")
+  in
+  print_endline ("GET /users/42 -> " ^ show (Core.App.handle app (req "/users/42")));
+  print_endline ("GET /missing -> " ^ show (Core.App.handle app (req "/missing")));
+  [%expect
+    {|
+    GET /users/42 -> status=200 body="user=42"
+    GET /missing -> status=404 body="404 Not Found"
+    |}]
+
+(* ---------- split_path oracle (audit: custom splitter vs reference) ---------- *)
+
+let ref_split_path s =
+  match String.split_on_char '/' s with
+  | [] -> []
+  | _ :: rest -> rest
+
+let gen_spath_seg =
+  QCheck.map
+    (fun (empty, s) -> if empty then "" else s)
+    (QCheck.pair QCheck.bool token_string)
+
+let gen_spath =
+  QCheck.map
+    (fun segs -> "/" ^ String.concat "/" segs)
+    (QCheck.list_size (QCheck.Gen.int_range 0 6) gen_spath_seg)
+
+let%expect_test "split_path edge cases" =
+  List.iter
+    (fun p ->
+      Printf.printf "%S -> %s\n" p
+        (String.concat " "
+           (List.map
+              (fun s -> "\"" ^ s ^ "\"")
+              (Path_pattern.split_path p))))
+    [ "/"; "//"; "/a/"; "/a//b"; "/x/y/z"; "/a/b/" ];
+  [%expect {|
+    "/" -> ""
+    "//" -> "" ""
+    "/a/" -> "a" ""
+    "/a//b" -> "a" "" "b"
+    "/x/y/z" -> "x" "y" "z"
+    "/a/b/" -> "a" "b" ""
+    |}]
+
+let%expect_test "split_path matches reference splitter" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"split_path oracle" ~count:500 gen_spath
+       (fun path -> Path_pattern.split_path path = ref_split_path path));
+  [%expect {||}]

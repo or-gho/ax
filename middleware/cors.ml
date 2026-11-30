@@ -80,16 +80,16 @@ let preflight_headers cfg req =
   !h
 
 
-let merge_headers extra base =
-  Ax_types.Headers.fold
-    (fun acc name value ->
-      match Ax_types.Headers.add name value acc with
-      | Ok h -> h
-      | Error _ -> acc)
-    base extra
-
+(* When ["*"] is an allowed origin the emitted headers are constant:
+   [allow_origin_value] is always ["*"] and the [Vary: Origin] branch
+   requires a non-["*"] origin list, so the set can be built once. *)
 let make ?config () =
   let cfg = match config with Some c -> c | None -> default in
+  let const_extra =
+    if List.mem "*" cfg.allowed_origins then
+      Some (Ax_types.Headers.of_list_exn [ ("access-control-allow-origin", "*") ])
+    else None
+  in
   fun inner ctx ->
     let req = Core.Context.request ctx in
     if is_preflight req then
@@ -100,11 +100,24 @@ let make ?config () =
         Ax_types.Body.empty
     else
       let resp = inner ctx in
-      let extra = allow_origin_headers cfg req in
+      let extra =
+        match const_extra with
+        | Some h -> h
+        | None -> allow_origin_headers cfg req
+      in
       if Ax_types.Headers.length extra = 0 then resp
-      else
+      else begin
+        let merged =
+          Ax_types.Headers.append (Ax_types.Response.headers resp) extra
+        in
+        (* Caller-side airlock: a non-empty [extra] always carries
+           [access-control-allow-origin] (see [allow_origin_headers]). *)
+        assert
+          (Option.is_some
+             (Ax_types.Headers.get merged "access-control-allow-origin"));
         Ax_types.Response.make
           ~version:(Ax_types.Response.version resp)
           (Ax_types.Response.status resp)
-          (merge_headers extra (Ax_types.Response.headers resp))
+          merged
           (Ax_types.Response.body resp)
+      end

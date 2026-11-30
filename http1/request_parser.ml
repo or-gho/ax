@@ -35,12 +35,12 @@ let parse_target t =
   if String.length t = 0 || t.[0] <> '/' || has_ctl t then None
   else
     match String.index_opt t '?' with
-    | None -> Some (Ax_types.Request.Target.make ~path:t ~query:"")
+    | None -> Some (Ax_types.Request.Target.make t)
     | Some i ->
       let path = String.sub t 0 i in
       let query = String.sub t (i + 1) (String.length t - i - 1) in
       if String.length path = 0 || path.[0] <> '/' then None
-      else Some (Ax_types.Request.Target.make ~path ~query)
+      else Some (Ax_types.Request.Target.make ~query path)
 
 let parse_version = function
   | "HTTP/1.1" -> Some Ax_types.Version.Http11

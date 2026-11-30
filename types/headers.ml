@@ -29,10 +29,22 @@ let of_list fields =
   in
   go [] fields
 
+let of_list_exn fields =
+  match of_list fields with
+  | Ok h -> h
+  | Error msg -> invalid_arg msg
+
 let add n v t =
   match validate_name n, validate_value v with
   | Ok (), Ok () -> Ok { fields = t.fields @ [(n, v)] }
   | Error e, _ | _, Error e -> Error e
+
+(* Both inputs are already validated by construction, so the merge is a
+   single append with no re-validation. *)
+let append t1 t2 =
+  let fields = t1.fields @ t2.fields in
+  assert (List.length fields = List.length t1.fields + List.length t2.fields);
+  { fields }
 
 let get t name =
   let lname = lower name in

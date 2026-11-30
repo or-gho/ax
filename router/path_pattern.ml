@@ -9,10 +9,22 @@ type t = {
   param_count : int;
 }
 
+(* Callers guarantee a leading ["/"]: equivalent to
+   [String.split_on_char '/' s |> List.tl] — including empty segments for
+   ["//"] and a trailing [""] for "/a/" — without materializing the
+   leading empty field. *)
 let split_path s =
-  match String.split_on_char '/' s with
-  | [] -> []
-  | _ :: rest -> rest
+  let n = String.length s in
+  let rec go i acc =
+    if i > n then List.rev acc
+    else begin
+      let j =
+        try String.index_from s i '/' with Not_found -> n
+      in
+      go (j + 1) (String.sub s i (j - i) :: acc)
+    end
+  in
+  go 1 []
 
 let is_param_char c =
   (c >= 'a' && c <= 'z')
@@ -62,8 +74,6 @@ let match_path t path =
       let params =
         match Params.of_list captures with
         | Ok params -> params
-        (* Unreachable: [compile] rejects duplicate parameter names, so the
-           captures produced by [match_segments] are unique. *)
         | Error _ -> assert false
       in
       assert (Params.length params = t.param_count);

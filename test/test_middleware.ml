@@ -10,7 +10,7 @@ let empty_params = Router.Params.empty
 
 let mk_ctx m path query req_headers body rp =
   let req =
-    Request.make m (Request.Target.make ~path ~query) Version.Http11 req_headers body
+    Request.make m (Request.Target.make path ~query) Version.Http11 req_headers body
   in
   Context.create req rp
 
@@ -31,7 +31,7 @@ let%expect_test "cors preflight short-circuits inner handler" =
   let count = ref 0 in
   let inner _ =
     incr count;
-    Response.make Status.ok Headers.empty (Body.of_bytes "inner")
+    Response.make Status.ok Headers.empty (Body.of_string "inner")
   in
   let mw = MW.Cors.make () in
   let ctx =
@@ -58,7 +58,7 @@ let%expect_test "cors normal request preserves status and body" =
   let inner _ =
     Response.make Status.created
       (headers [ ("content-type", "text/plain") ])
-      (Body.of_bytes "made")
+      (Body.of_string "made")
   in
   let good =
     mk_ctx Method.Get "/r" ""
@@ -88,14 +88,14 @@ let%expect_test "auth bearer gate and principal injection" =
   let key = Context.create_key "user" in
   let verify tok =
     if tok = "s3cret" then Ok ("u:" ^ tok)
-    else Error (Response.make Status.unauthorized Headers.empty (Body.of_bytes "verify-no"))
+    else Error (Response.make Status.unauthorized Headers.empty (Body.of_string "verify-no"))
   in
   let mw = MW.Auth.bearer ~key ~verify in
   let inner ctx =
     incr count;
     let p = Context.get ctx key in
     Response.make Status.ok Headers.empty
-      (Body.of_bytes (match p with Some s -> "hi " ^ s | None -> "anon"))
+      (Body.of_string (match p with Some s -> "hi " ^ s | None -> "anon"))
   in
   let run hdrs =
     let before = !count in
@@ -119,7 +119,7 @@ let%expect_test "auth bearer gate and principal injection" =
 let%expect_test "logger emits method target status line" =
   let lines = ref [] in
   let mw = MW.Logger.make ~sink:(fun s -> lines := s :: !lines) () in
-  let inner _ = Response.make Status.ok Headers.empty (Body.of_bytes "x") in
+  let inner _ = Response.make Status.ok Headers.empty (Body.of_string "x") in
   let ctx =
     mk_ctx Method.Post "/items" "a=1"
       (headers [ ("x-req", "1") ]) Body.empty empty_params
@@ -148,7 +148,7 @@ let%expect_test "auth gate: handler never invoked on verify failure" =
          let count = ref 0 in
          let key = Context.create_key "k" in
          let deny =
-           Response.make Status.forbidden Headers.empty (Body.of_bytes "deny")
+           Response.make Status.forbidden Headers.empty (Body.of_string "deny")
          in
          let verify _ = Error deny in
          let mw = MW.Auth.bearer ~key ~verify in
@@ -193,7 +193,7 @@ let%expect_test "cors preserves inner status on non-OPTIONS requests" =
          let corsed = MW.Cors.make () in
          let inner _ =
            incr count;
-           Response.make s Headers.empty (Body.of_bytes "payload")
+           Response.make s Headers.empty (Body.of_string "payload")
          in
          let hs =
            if has_origin then headers [ ("origin", "https://a.com") ] else Headers.empty
@@ -207,3 +207,29 @@ let%expect_test "cors preserves inner status on non-OPTIONS requests" =
          assert (resp_body resp = "payload");
          true));
   [%expect {| |}]
+
+(* ---------- minor_words hot-path snapshot (full pipeline) ---------- *)
+
+let%expect_test "minor_words hot path — Cors + Logger + App.handle" =
+  let app =
+    App.create ()
+    |> App.use (MW.Logger.make ~sink:(fun _ -> ()) ())
+    |> App.use (MW.Cors.make ())
+    |> App.get "/users/:id" (fun _ -> Response.text "ok")
+  in
+  let req =
+    Request.get "/users/42" ~query:"page=3"
+      ~headers:(Headers.of_list_exn [ ("host", "x") ])
+  in
+  for _ = 1 to 20 do
+    ignore (App.handle app req)
+  done;
+  Gc.minor ();
+  let w0 = (Gc.quick_stat ()).Gc.minor_words in
+  for _ = 1 to 100 do
+    ignore (App.handle app (Sys.opaque_identity req))
+  done;
+  Gc.minor ();
+  let w1 = (Gc.quick_stat ()).Gc.minor_words in
+  Printf.printf "minor_words_delta=%d\n" (int_of_float (w1 -. w0));
+  [%expect {| minor_words_delta=16125 |}]

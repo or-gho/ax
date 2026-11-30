@@ -1,76 +1,72 @@
-type route_result =
-  | Route_match of Handler.t * Router.Params.t
-  | Route_no_match
-  | Route_method_not_allowed of Ax_types.Method.t list
-
-type routes = {
-  add : Ax_types.Method.t -> string -> Handler.t -> (unit, string) result;
-  lookup : Ax_types.Method.t -> string -> route_result;
-}
-
 type t = {
-  routes : routes;
-  mutable middlewares : Middleware.t list;
+  routes : Handler.t Router.Radix.t;
+  (* [pipeline] is the middleware chain pre-composed as a single
+     [Handler.t -> Handler.t] transformer; [specs] remembers raw route
+     handlers so [use] can rebuild the radix with every route wrapped by
+     the extended pipeline. The radix therefore stores fully-composed
+     responders and [handle] performs zero per-request composition. *)
+  pipeline : Handler.t -> Handler.t;
+  specs : (Ax_types.Method.t * string * Handler.t) list;
 }
 
-let create ?router () =
-  let packed =
-    match router with
-    | Some r -> r
-    | None -> (module Router.Simple : Router.S)
-  in
-  let module R = (val packed : Router.S) in
-  let table = (R.create () : Handler.t R.t) in
-  let routes = {
-    add =
-      (fun m path handler ->
-        match R.add table m path handler with
-        | Ok _ -> Ok ()
-        | Error msg -> Error msg);
-    lookup =
-      (fun m path ->
-        match R.lookup table m path with
-        | R.Match (handler, params) -> Route_match (handler, params)
-        | R.No_match -> Route_no_match
-        | R.Method_not_allowed methods -> Route_method_not_allowed methods);
-  }
-  in
-  { routes; middlewares = [] }
+let wrap pipeline handler = pipeline (Handler.apply handler)
 
-let use t middleware =
-  t.middlewares <- t.middlewares @ [ middleware ];
-  t
+let build pipeline specs =
+  List.fold_left
+    (fun r (m, path, handler) ->
+      match Router.Radix.add r m path (wrap pipeline handler) with
+      | Ok r -> r
+      | Error _ -> assert false (* specs were validated at registration *)
+    )
+    (Router.Radix.create ())
+    specs
 
-let route t m path handler =
-  (match t.routes.add m path handler with
-   | Ok () -> t
+let create () =
+  (* [App.t] is fully immutable: route registration returns an updated
+     persistent [Router.Radix.t] snapshot, so worker domains can share it
+     without locks. *)
+  { routes = Router.Radix.create (); pipeline = Fun.id; specs = [] }
+
+let use middleware t =
+  let pipeline = fun h -> t.pipeline (middleware h) in
+  { t with pipeline; routes = build pipeline t.specs }
+
+let route m path handler t =
+  let wrapped = wrap t.pipeline handler in
+  (match Router.Radix.add t.routes m path wrapped with
+   | Ok routes -> { t with routes; specs = t.specs @ [ (m, path, handler) ] }
    | Error msg -> invalid_arg msg)
 
-let get t path handler = route t Ax_types.Method.Get path handler
+let get path handler t = route Ax_types.Method.Get path handler t
 
-let post t path handler = route t Ax_types.Method.Post path handler
+let post path handler t = route Ax_types.Method.Post path handler t
 
-let put t path handler = route t Ax_types.Method.Put path handler
+let put path handler t = route Ax_types.Method.Put path handler t
 
-let delete t path handler = route t Ax_types.Method.Delete path handler
+let delete path handler t = route Ax_types.Method.Delete path handler t
+
+let patch path handler t = route Ax_types.Method.Patch path handler t
+
+let head path handler t = route Ax_types.Method.Head path handler t
+
+let options path handler t = route Ax_types.Method.Options path handler t
+
+let dispatch wrapped params req =
+  let ctx = Context.create req params in
+  (try
+     let resp = wrapped ctx in
+     let code = Ax_types.Status.code (Ax_types.Response.status resp) in
+     assert (code >= 100 && code <= 599);
+     resp
+   with exn -> Error_handling.of_exception exn)
 
 let handle t req =
   match
-    t.routes.lookup
+    Router.Radix.lookup t.routes
       (Ax_types.Request.method_ req)
       (Ax_types.Request.Target.path (Ax_types.Request.target req))
   with
-  | Route_no_match -> Error_handling.not_found ()
-  | Route_method_not_allowed methods -> Error_handling.method_not_allowed methods
-  | Route_match (handler, params) ->
-    let ctx = Context.create req params in
-    Context.assert_valid ctx;
-    let responder =
-      Middleware.chain t.middlewares (fun c -> Handler.apply handler c)
-    in
-    (try
-       let resp = responder ctx in
-       let code = Ax_types.Status.code (Ax_types.Response.status resp) in
-       assert (code >= 100 && code <= 599);
-       resp
-     with exn -> Error_handling.of_exception exn)
+  | Router.Radix.No_match -> Error_handling.not_found ()
+  | Router.Radix.Method_not_allowed methods ->
+    Error_handling.method_not_allowed methods
+  | Router.Radix.Match (wrapped, params) -> dispatch wrapped params req

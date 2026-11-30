@@ -78,5 +78,5 @@ let make ?min_bytes () =
           ~version:(Ax.Types.Response.version resp)
           (Ax.Types.Response.status resp)
           h
-          (Ax.Types.Body.of_bytes compressed)
+          (Ax.Types.Body.of_string compressed)
     else resp

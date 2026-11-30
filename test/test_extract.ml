@@ -10,7 +10,7 @@ let rparams l =
 
 let mk_ctx m path query req_headers body rp =
   let req =
-    Request.make m (Request.Target.make ~path ~query) Version.Http11 req_headers body
+    Request.make m (Request.Target.make path ~query) Version.Http11 req_headers body
   in
   Context.create req rp
 
@@ -167,20 +167,20 @@ let%expect_test "cookie extraction parses Cookie header" =
     |}]
 
 let%expect_test "body raw, max_bytes, consumed, json" =
-  let body = Body.of_bytes "hello world" in
+  let body = Body.of_string "hello world" in
   let ctx = mk_ctx Method.Post "/" "" Headers.empty body Router.Params.empty in
   Printf.printf "raw: %s\n" (show_str (Extract.Body.raw ctx));
   Printf.printf "raw again (consumed): %s\n"
     (show_str (Extract.Body.raw ctx));
-  let ctx2 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "12345") Router.Params.empty in
-  Printf.printf "too large: %s\n" (show_str (Extract.Body.raw ~max_bytes:3 ctx2));
-  let ctx3 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "12345") Router.Params.empty in
-  Printf.printf "fits: %s\n" (show_str (Extract.Body.raw ~max_bytes:5 ctx3));
+  let ctx2 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_string "12345") Router.Params.empty in
+  Printf.printf "too large: %s\n" (show_str (Extract.Body.raw_bounded ~max_bytes:3 ctx2));
+  let ctx3 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_string "12345") Router.Params.empty in
+  Printf.printf "fits: %s\n" (show_str (Extract.Body.raw_bounded ~max_bytes:5 ctx3));
   let json_ok = Extract.Json.json (fun s -> if s = "hello world" then Ok 42 else Error "mismatch") in
-  let jctx = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "hello world") Router.Params.empty in
+  let jctx = mk_ctx Method.Post "/" "" Headers.empty (Body.of_string "hello world") Router.Params.empty in
   Printf.printf "json ok: %s\n" (show_int (json_ok jctx));
   let json_err = Extract.Json.json (fun _ -> Error "decoder says no") in
-  let jctx2 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "{}") Router.Params.empty in
+  let jctx2 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_string "{}") Router.Params.empty in
   Printf.printf "json decoder error: %s\n" (show_int (json_err jctx2));
   let jctx3 = mk_ctx Method.Post "/" "" Headers.empty Body.empty Router.Params.empty in
   Printf.printf "json empty body: %s\n" (show_int (json_ok jctx3));
@@ -197,17 +197,17 @@ let%expect_test "body raw, max_bytes, consumed, json" =
 let%expect_test "combinators let* let+ and+" =
   let ctx = get_ctx "/u/7" "page=3" (rparams [ ("id", "7") ]) in
   let both =
-    Extract.Combinators.( and+ ) (Extract.Params.int "id") (Extract.Query.int "page")
+    Extract.( and+ ) (Extract.Params.int "id") (Extract.Query.int "page")
   in
   Printf.printf "and+: %s\n"
     (show (fun (a, b) -> Printf.sprintf "%d,%d" a b) (both ctx));
   let chained =
-    Extract.Combinators.( let* ) (Extract.Params.int "id") (fun id ->
-        Extract.Combinators.( let+ ) (Extract.Query.int "page") (fun page -> id + page))
+    Extract.( let* ) (Extract.Params.int "id") (fun id ->
+        Extract.( let+ ) (Extract.Query.int "page") (fun page -> id + page))
   in
   Printf.printf "let*+let+: %s\n" (show_int (chained ctx));
   let failing =
-    Extract.Combinators.( let* ) (Extract.Params.int "missing") (fun _ ->
+    Extract.( let* ) (Extract.Params.int "missing") (fun _ ->
         Extract.Query.int "page")
   in
   Printf.printf "let* short-circuit: %s\n" (show_int (failing ctx));
@@ -339,10 +339,10 @@ let%expect_test "malformed percent-encoding never succeeds" =
 let check_body_limit (m, n) =
   let body_str = String.make m 'x' in
   let ctx =
-    mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes body_str)
+    mk_ctx Method.Post "/" "" Headers.empty (Body.of_string body_str)
       Router.Params.empty
   in
-  (match Extract.Body.raw ~max_bytes:n ctx with
+  (match Extract.Body.raw_bounded ~max_bytes:n ctx with
    | Ok s ->
      assert (m <= n);
      assert (s = body_str)

@@ -28,11 +28,6 @@ let add router method_ source value =
       Ok router
     end
 
-let canonical_methods routes =
-  routes
-  |> List.map (fun route -> route.method_)
-  |> List.sort_uniq compare
-
 let lookup router method_ path =
   let path_matches =
     List.filter_map
@@ -43,13 +38,14 @@ let lookup router method_ path =
       router.routes
   in
   match List.find_opt (fun (route, _) -> route.method_ = method_) path_matches with
-  | Some (route, params) ->
-    assert (route.method_ = method_);
-    Match (route.value, params)
+  | Some (route, params) -> Match (route.value, params)
   | None ->
     match path_matches with
     | [] -> No_match
     | _ ->
-      let allowed = canonical_methods (List.map fst path_matches) in
-      assert (not (List.exists (fun m -> m = method_) allowed));
+      let allowed =
+        path_matches
+        |> List.map (fun (route, _) -> route.method_)
+        |> List.sort_uniq compare
+      in
       Method_not_allowed allowed

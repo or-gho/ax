@@ -2,7 +2,7 @@ let unauthorized () =
   Ax_types.Response.make
     Ax_types.Status.unauthorized
     Ax_types.Headers.empty
-    (Ax_types.Body.of_bytes "Unauthorized")
+    (Ax_types.Body.of_string "Unauthorized")
 
 let bearer ~key ~verify inner ctx =
   let req = Core.Context.request ctx in

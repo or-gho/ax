@@ -31,7 +31,7 @@ Depends on: `types/` and `router/` interface only. Depended on by: `io/`, `middl
 ## Decisions
 - Use direct style for handlers; OCaml 5 effects can support suspension below core while keeping core independent of the event loop.
 - Use a typed key-value store for per-request state so middleware can pass values without core knowing their types.
-- Hold the router as a first-class module selected at app creation, allowing implementations to be swapped.
+- Hold the route table as a persistent `Router.Radix.t` snapshot inside an immutable `App.t`, so worker domains share it without locks (`~router` remains accepted for compatibility).
 - Use `handler -> handler` middleware so middleware composes with function composition.
 - Choose context-based handlers: a single per-request value can expose request data, route params, and typed middleware state, keeping JSON handlers from needing separate arguments or state lookups. The child specs did not yet contain concrete side-by-side examples; this decision follows their documented responsibilities.
 
@@ -52,29 +52,26 @@ let () =
   let tracer name (next : Handler.t) : Handler.t =
     fun ctx -> Printf.printf "enter %s\n%!" name; next ctx
   in
-  ignore (App.use app (tracer "auth"));
-  ignore (App.use app (tracer "log"));
-
-  ignore
-    (App.get app "/hello/:name"
-       (fun ctx ->
-         let name = match Context.param ctx "name" with Some n -> n | None -> "?" in
-         let ctx = Context.set ctx user_key name in
-         let user = match Context.get ctx user_key with Some u -> u | None -> "?" in
-         Response.make Status.ok Headers.empty
-           (Body.of_bytes (Printf.sprintf "hello %s (%s)" name user))));
-
-  let req =
-    Request.make Method.Get
-      (Request.Target.make ~path:"/hello/bob" ~query:"")
-      Version.Http11 Headers.empty Body.empty
+  let app = App.use (tracer "auth") app in
+  let app = App.use (tracer "log") app in
+  let app =
+    App.get "/hello/:name"
+      (fun ctx ->
+        let name = match Context.param ctx "name" with Some n -> n | None -> "?" in
+        let ctx = Context.set ctx user_key name in
+        let user = match Context.get ctx user_key with Some u -> u | None -> "?" in
+        Response.make Status.ok Headers.empty
+          (Body.of_string (Printf.sprintf "hello %s (%s)" name user)))
+      app
   in
+
+  let req = Request.get "/hello/bob" in
   let resp = App.handle app req in
   assert (Status.code (Response.status resp) = 200);
 
   let missing =
     Request.make Method.Get
-      (Request.Target.make ~path:"/nope" ~query:"")
+      (Request.Target.make "/nope")
       Version.Http11 Headers.empty Body.empty
   in
   let resp404 = App.handle app missing in

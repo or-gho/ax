@@ -6,15 +6,16 @@ open Ax_types
 let mk_app () =
   let app = App.create () in
   let app =
-    App.get app "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "pong"))
+    App.get "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_string "pong")) app
   in
   let app =
-    App.get app "/users/:id"
+    App.get "/users/:id"
       (fun ctx ->
         let id =
           match Context.param ctx "id" with Some s -> s | None -> "?"
         in
-        Response.make Status.ok Headers.empty (Body.of_bytes ("user=" ^ id)))
+        Response.make Status.ok Headers.empty (Body.of_string ("user=" ^ id)))
+      app
   in
   app
 
@@ -148,7 +149,9 @@ let gen_chunk =
       String.init n (fun i -> chars.[(i * 7 + n) mod String.length chars]))
     (QCheck.int_bound 12)
 
-let gen_op =
+type io_op = [ `Consume of int | `Peek | `Write of string ]
+
+let gen_op : io_op QCheck.arbitrary =
   QCheck.map
     (fun (kind, (s, n)) ->
       match kind with
@@ -157,7 +160,8 @@ let gen_op =
       | _ -> `Peek)
     (QCheck.pair (QCheck.int_bound 2) (QCheck.pair gen_chunk gen_natural))
 
-let gen_ops = QCheck.list_size (QCheck.Gen.int_range 0 25) gen_op
+let gen_ops : io_op list QCheck.arbitrary =
+  QCheck.list_size (QCheck.Gen.int_range 0 25) gen_op
 
 let%expect_test "buffer conservation and FIFO order" =
   QCheck.Test.check_exn
@@ -251,7 +255,10 @@ let gen_chunk64 =
     (fun cs -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
     (QCheck.list_size (QCheck.Gen.int_range 0 64) QCheck.char)
 
-let gen_buf_cmd =
+type buf_cmd =
+  [ `Clear | `Compact | `Consume of int | `Read_out of int | `Write of string ]
+
+let gen_buf_cmd : buf_cmd QCheck.arbitrary =
   QCheck.map
     (fun (k, s, n) ->
       match k mod 5 with
@@ -262,7 +269,7 @@ let gen_buf_cmd =
       | _ -> `Clear)
     (QCheck.triple (QCheck.int_bound 4) gen_chunk64 (QCheck.int_bound 512))
 
-let gen_buf_cmds =
+let gen_buf_cmds : buf_cmd list QCheck.arbitrary =
   QCheck.list_size (QCheck.Gen.int_range 0 15) gen_buf_cmd
 
 let%expect_test "buffers stateful command model" =
@@ -339,7 +346,9 @@ let bad_pool = [| "GARBAGE\r\n\r\n"; "BAD\r\n\r\n"; "!!\r\n\r\n" |]
 
 let pick_str pool i = pool.(i mod Array.length pool)
 
-let gen_conn_cmd =
+type conn_cmd = [ `Close | `Feed_bad of string | `Feed_req of string | `Read of int ]
+
+let gen_conn_cmd : conn_cmd QCheck.arbitrary =
   QCheck.map
     (fun (k, i, n) ->
       match k mod 6 with
@@ -349,7 +358,7 @@ let gen_conn_cmd =
       | _ -> `Close)
     (QCheck.triple (QCheck.int_bound 5) QCheck.nat (QCheck.int_bound 4096))
 
-let gen_conn_cmds =
+let gen_conn_cmds : conn_cmd list QCheck.arbitrary =
   QCheck.list_size (QCheck.Gen.int_range 0 15) gen_conn_cmd
 
 let%expect_test "connection stateful command model" =
@@ -507,19 +516,75 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
       p
     | Error _ -> failwith "listener probe failed"
   in
-  let stop = ref false in
+  let stop = Atomic.make false in
   let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
   let fds_before = count_fds () in
   let server =
-    Domain.spawn (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> !stop) cfg app))
+    Thread.create (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app)) ()
   in
-  let results = Array.init 20 (fun _ -> Domain.spawn (fun () -> client_run port)) in
-  let oks = Array.map (fun d -> Domain.join d) results in
-  stop := true;
-  Domain.join server;
+  let oks = Array.make 20 0 in
+  let results =
+    Array.init 20 (fun i -> Thread.create (fun () -> oks.(i) <- client_run port) ())
+  in
+  Array.iter Thread.join results;
+  Atomic.set stop true;
+  Thread.join server;
   let fds_after = count_fds () in
   Printf.printf "clients_ok=%d/60 fds_before=%d fds_after=%d\n"
     (Array.fold_left (+) 0 oks) fds_before fds_after;
   assert (Array.for_all ((=) 3) oks);
   assert (fds_after <= fds_before + 2);
   [%expect {| clients_ok=60/60 fds_before=11 fds_after=11 |}]
+
+(* ---------- zero-allocation hot path (OxCaml) ---------- *)
+
+(* See test_http1.ml: [Gc.quick_stat] allocates its own stats record after
+   sampling [minor_words], so [alloc_delta] subtracts a null measurement. *)
+let alloc_delta f =
+  let a = (Gc.quick_stat ()).Gc.minor_words in
+  f ();
+  let b = (Gc.quick_stat ()).Gc.minor_words in
+  let c = (Gc.quick_stat ()).Gc.minor_words in
+  let d = (Gc.quick_stat ()).Gc.minor_words in
+  int_of_float (b -. a) - int_of_float (d -. c)
+
+let%expect_test "zero-alloc hot path" =
+  let payload = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let pbytes = Bytes.of_string payload in
+  let plen = Bytes.length pbytes in
+  let b = Io.Buffers.create 256 in
+  (* warmup *)
+  ignore (Io.Buffers.write b pbytes ~off:0 ~len:plen);
+  Io.Buffers.consume b (Io.Buffers.length b);
+  Io.Buffers.clear b;
+
+  let write_words =
+    alloc_delta (fun () -> assert (Io.Buffers.write b pbytes ~off:0 ~len:plen = plen))
+  in
+  let tmp = Bytes.create plen in
+  let read_words =
+    alloc_delta (fun () ->
+        assert (Io.Buffers.read b tmp ~off:0 ~len:plen = plen))
+  in
+  let consume_words =
+    alloc_delta (fun () -> Io.Buffers.consume b plen)
+  in
+  Printf.printf "buffers.write=%d buffers.read=%d buffers.consume=%d\n"
+    write_words read_words consume_words;
+  assert (write_words = 0 && read_words = 0 && consume_words = 0);
+
+  let conn = Io.Connection.create (mk_app ()) in
+  let feed_words =
+    alloc_delta (fun () -> Io.Connection.feed conn pbytes ~off:0 ~len:plen)
+  in
+  let scratch = Bytes.create 4096 in
+  let out_words =
+    alloc_delta (fun () ->
+        ignore (Io.Connection.read_out conn scratch ~off:0 ~len:4096))
+  in
+  Printf.printf "connection.feed=%d connection.read_out=%d\n" feed_words out_words;
+  Io.Connection.close conn;
+  [%expect {|
+    buffers.write=0 buffers.read=0 buffers.consume=0
+    connection.feed=0 connection.read_out=0
+    |}]

@@ -3,8 +3,8 @@ open Ax_types
 
 let body_ctx s =
   let req =
-    Request.make Method.Post (Request.Target.make ~path:"/" ~query:"")
-      Version.Http11 Headers.empty (Body.of_bytes s)
+    Request.make Method.Post (Request.Target.make "/")
+      Version.Http11 Headers.empty (Body.of_string s)
   in
   Context.create req Router.Params.empty
 

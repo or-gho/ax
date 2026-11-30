@@ -5,7 +5,7 @@ open Ax_types
 
 let mk_request m path =
   Request.make m
-    (Request.Target.make ~path ~query:"")
+    (Request.Target.make path ~query:"")
     Version.Http11 Headers.empty Body.empty
 
 let empty_params =
@@ -28,16 +28,18 @@ let%expect_test "dispatch with path params and typed context keys" =
   let app = App.create () in
   let user_key = Context.create_key "user" in
   let req_key = Context.create_key "req-id" in
-  ignore
-    (App.get app "/users/:id"
-       (fun ctx ->
-         let id = match Context.param ctx "id" with Some s -> s | None -> "?" in
-         let ctx = Context.set ctx user_key ("u-" ^ id) in
-         let ctx = Context.set ctx req_key "r-1" in
-         let user = match Context.get ctx user_key with Some s -> s | None -> "?" in
-         let rid = match Context.get ctx req_key with Some s -> s | None -> "?" in
-         Response.make Status.ok Headers.empty
-           (Body.of_bytes (Printf.sprintf "id=%s user=%s rid=%s" id user rid))));
+  let app =
+    App.get "/users/:id"
+      (fun ctx ->
+        let id = match Context.param ctx "id" with Some s -> s | None -> "?" in
+        let ctx = Context.set ctx user_key ("u-" ^ id) in
+        let ctx = Context.set ctx req_key "r-1" in
+        let user = match Context.get ctx user_key with Some s -> s | None -> "?" in
+        let rid = match Context.get ctx req_key with Some s -> s | None -> "?" in
+        Response.make Status.ok Headers.empty
+          (Body.of_string (Printf.sprintf "id=%s user=%s rid=%s" id user rid)))
+      app
+  in
   let resp = App.handle app (mk_request Method.Get "/users/42") in
   Printf.printf "status=%d body=%S\n" (status_code resp) (body_string resp);
   [%expect
@@ -64,7 +66,7 @@ let%expect_test "middleware onion order" =
       events := ("exit-" ^ name) :: !events;
       resp
   in
-  let composed = Middleware.chain [ mw "a"; mw "b"; mw "c" ] (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "done")) in
+  let composed = Middleware.chain [ mw "a"; mw "b"; mw "c" ] (fun _ -> Response.make Status.ok Headers.empty (Body.of_string "done")) in
   let ctx = Context.create (mk_request Method.Get "/") empty_params in
   let resp = composed ctx in
   Printf.printf "body=%S trace=%s\n" (body_string resp)
@@ -73,8 +75,8 @@ let%expect_test "middleware onion order" =
 
 let%expect_test "404 and 405 responses" =
   let app = App.create () in
-  ignore (App.get app "/only-get" (fun _ -> Response.make Status.ok Headers.empty Body.empty));
-  ignore (App.post app "/only-get" (fun _ -> Response.make Status.ok Headers.empty Body.empty));
+  let app = App.get "/only-get" (fun _ -> Response.make Status.ok Headers.empty Body.empty) app in
+  let app = App.post "/only-get" (fun _ -> Response.make Status.ok Headers.empty Body.empty) app in
   let r404 = App.handle app (mk_request Method.Get "/missing") in
   let r405 = App.handle app (mk_request Method.Put "/only-get") in
   Printf.printf "404=%d 405=%d allow=%S\n" (status_code r404) (status_code r405)
@@ -83,9 +85,9 @@ let%expect_test "404 and 405 responses" =
 
 let%expect_test "uncaught handler exception becomes 500" =
   let app = App.create () in
-  ignore
-    (App.get app "/boom"
-       (fun _ -> raise (Failure "handler exploded")));
+  let app =
+    App.get "/boom" (fun _ -> raise (Failure "handler exploded")) app
+  in
   let resp = App.handle app (mk_request Method.Get "/boom") in
   Printf.printf "status=%d body=%S\n" (status_code resp) (body_string resp);
   [%expect {|status=500 body="500 Internal Server Error"|}]
@@ -118,9 +120,9 @@ let%expect_test "total response invariant: handle never raises, status always va
        (QCheck.pair gen_method gen_path)
        (fun (m, path) ->
          let app = App.create () in
-         ignore (App.get app "/users/:id" (fun _ -> Response.make Status.ok Headers.empty Body.empty));
-         ignore (App.post app "/submit" (fun _ -> Response.make Status.created Headers.empty Body.empty));
-         ignore (App.get app "/boom" (fun _ -> raise Not_found));
+         let app = App.get "/users/:id" (fun _ -> Response.make Status.ok Headers.empty Body.empty) app in
+         let app = App.post "/submit" (fun _ -> Response.make Status.created Headers.empty Body.empty) app in
+         let app = App.get "/boom" (fun _ -> raise Not_found) app in
          let resp = App.handle app (mk_request m path) in
          let code = status_code resp in
          code >= 100 && code <= 599));
@@ -159,9 +161,11 @@ let%expect_test "unmatched routes never invoke the handler" =
        (fun (kind, n) ->
          let calls = ref 0 in
          let app = App.create () in
-         ignore
-           (App.get app "/r/:p"
-              (fun _ -> incr calls; Response.make Status.ok Headers.empty Body.empty));
+         let app =
+           App.get "/r/:p"
+             (fun _ -> incr calls; Response.make Status.ok Headers.empty Body.empty)
+             app
+         in
          let (m, path) =
            if kind mod 2 = 0 then
              (* unregistered path -> 404 *)
@@ -175,3 +179,201 @@ let%expect_test "unmatched routes never invoke the handler" =
          let code = status_code resp in
          !calls = 0 && (code = 404 || code = 405)));
   [%expect {| |}]
+let%expect_test "patch/head/options routes and request constructors" =
+  let app =
+    App.create ()
+    |> App.patch "/p" (fun _ -> Response.text "patched")
+    |> App.head "/h" (fun _ -> Response.text "headed")
+    |> App.options "/o" (fun _ -> Response.text "opts")
+  in
+  let show label req =
+    let resp = App.handle app req in
+    Printf.printf "%s: %d %s\n" label (status_code resp) (body_string resp)
+  in
+  show "PATCH /p" (Request.patch "/p");
+  show "HEAD /h" (Request.head "/h");
+  show "OPTIONS /o" (Request.options "/o");
+  show "GET /p (405)" (Request.get "/p");
+  [%expect {|
+    PATCH /p: 200 patched
+    HEAD /h: 200 headed
+    OPTIONS /o: 200 opts
+    GET /p (405): 405 405 Method Not Allowed
+    |}]
+
+let%expect_test "create_key stamps unique across worker domains" =
+  let per_worker = 50 in
+  let groups =
+    Io.Server.spawn_workers 4 (fun () ->
+        List.init per_worker (fun i -> Context.create_key (string_of_int i)))
+  in
+  let keys = List.concat (Array.to_list groups) in
+  let indexed = List.mapi (fun i k -> (i, k)) keys in
+  let ctx =
+    List.fold_left
+      (fun c (i, k) -> Context.set c k i)
+      (Context.create (mk_request Method.Get "/") empty_params)
+      indexed
+  in
+  let all_ok =
+    List.for_all (fun (i, k) -> Context.get ctx k = Some i) indexed
+  in
+  Printf.printf "keys=%d all_unique=%b\n" (List.length keys) all_ok;
+  [%expect {|keys=200 all_unique=true|}]
+
+(* ---------- App precomposition oracle (audit N1/N2) ---------- *)
+
+(* Middleware and handlers record their trace into [events]; the oracle
+   below rebuilds the pre-refactor semantics — a per-request
+   [Middleware.chain] fold over the raw route handler — and requires
+   [App.handle] to produce identical status, body, and trace. *)
+
+let oracle_events = ref []
+
+let oracle_mw i (next : Handler.t) : Handler.t =
+  fun ctx ->
+    oracle_events := ("e" ^ string_of_int i) :: !oracle_events;
+    let resp = next ctx in
+    oracle_events := ("x" ^ string_of_int i) :: !oracle_events;
+    resp
+
+let oracle_handler hid (_ctx : Context.t) : Response.t =
+  oracle_events := ("h" ^ string_of_int hid) :: !oracle_events;
+  Response.make Status.ok Headers.empty
+    (Body.of_string ("h" ^ string_of_int hid))
+
+type oracle_op =
+  | OUse of int
+  | ORoute of Method.t * string * int
+
+let oracle_pats = [ "/"; "/a"; "/b/:x"; "/c/*"; "/d/e/:y" ]
+
+let oracle_paths =
+  [| "/"; "/a"; "/b/1"; "/b/x"; "/c/p/q"; "/c"; "/d/e/9"; "/d/e"; "/nope";
+     "/a/b"; "/b/" |]
+
+let pick_from pool =
+  QCheck.map (fun i -> List.nth pool (i mod List.length pool)) gen_natural
+
+let gen_op =
+  QCheck.map
+    (fun ((tag, m), (p, h)) ->
+      if tag land 3 = 0 then OUse (tag land 7) else ORoute (m, p, h land 3))
+    (QCheck.pair
+       (QCheck.pair gen_natural gen_method)
+       (QCheck.pair (pick_from oracle_pats) gen_natural))
+
+let gen_ops = QCheck.list_size (QCheck.Gen.int_range 0 10) gen_op
+
+let gen_queries =
+  QCheck.list_size (QCheck.Gen.int_range 0 15)
+    (QCheck.pair gen_method
+       (QCheck.map
+          (fun i -> oracle_paths.(i mod Array.length oracle_paths))
+          gen_natural))
+
+let oracle_build ops =
+  let seen = ref [] in
+  let app = ref (App.create ()) in
+  let mws = ref [] in
+  let srouter = ref (Router.Simple.create ()) in
+  List.iter
+    (fun op ->
+      match op with
+      | OUse i ->
+        let mw = oracle_mw i in
+        app := App.use mw !app;
+        mws := mw :: !mws
+      | ORoute (m, p, hid) ->
+        if
+          not (List.exists (fun (m2, p2) -> m2 = m && p2 = p) !seen)
+        then begin
+          seen := (m, p) :: !seen;
+          app := App.route m p (oracle_handler hid) !app;
+          (match Router.Simple.add !srouter m p hid with
+           | Ok r -> srouter := r
+           | Error _ -> assert false)
+        end)
+    ops;
+  (!app, List.rev !mws, !srouter)
+
+let oracle_ref_handle mws srouter req m path =
+  match Router.Simple.lookup srouter m path with
+  | Router.Simple.No_match -> Error_handling.not_found ()
+  | Router.Simple.Method_not_allowed ms ->
+    Error_handling.method_not_allowed ms
+  | Router.Simple.Match (hid, params) ->
+    let ctx = Context.create req params in
+    let h = oracle_handler hid in
+    (try Middleware.chain mws (Handler.apply h) ctx
+     with exn -> Error_handling.of_exception exn)
+
+let%expect_test "404 and 405 bypass the middleware pipeline (legacy parity)" =
+  oracle_events := [];
+  let mw (next : Handler.t) (ctx : Context.t) : Response.t =
+    oracle_events := "mw" :: !oracle_events;
+    next ctx
+  in
+  let app =
+    App.create () |> App.use mw |> App.get "/only" (fun _ -> Response.text "ok")
+  in
+  ignore (App.handle app (mk_request Method.Get "/missing"));
+  ignore (App.handle app (mk_request Method.Put "/only"));
+  Printf.printf "events=%d\n" (List.length !oracle_events);
+  [%expect {|events=0|}]
+
+let%expect_test "app precomposition equals naive chain oracle" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"app precomposition oracle" ~count:80
+       (QCheck.pair gen_ops gen_queries)
+       (fun (ops, queries) ->
+         oracle_events := [];
+         let (app, mws, srouter) = oracle_build ops in
+         List.for_all
+           (fun (m, path) ->
+             let req = mk_request m path in
+             oracle_events := [];
+             let r1 = App.handle app req in
+             let o1 = (status_code r1, body_string r1) in
+             let t1 = List.rev !oracle_events in
+             oracle_events := [];
+             let r2 = oracle_ref_handle mws srouter req m path in
+             let o2 = (status_code r2, body_string r2) in
+             let t2 = List.rev !oracle_events in
+             o1 = o2 && t1 = t2)
+           queries));
+  [%expect {||}]
+
+(* ---------- minor_words hot-path snapshot ---------- *)
+
+let%expect_test "minor_words hot path — App.handle" =
+  let events = ref [] in
+  let mw i (next : Handler.t) : Handler.t =
+    fun ctx ->
+      events := i :: !events;
+      next ctx
+  in
+  let app =
+    App.create ()
+    |> App.use (mw 1)
+    |> App.use (mw 2)
+    |> App.get "/users/:id" (fun ctx ->
+           let _ = Context.param ctx "id" in
+           Response.json "{\"ok\":true}")
+  in
+  let req =
+    Request.get "/users/42" ~query:"page=3"
+      ~headers:(Headers.of_list_exn [ ("host", "x") ])
+  in
+  for _ = 1 to 20 do
+    ignore (App.handle app req)
+  done;
+  Gc.minor ();
+  let w0 = (Gc.quick_stat ()).Gc.minor_words in
+  for _ = 1 to 100 do
+    ignore (App.handle app (Sys.opaque_identity req))
+  done;
+  Gc.minor ();
+  let w1 = (Gc.quick_stat ()).Gc.minor_words in
+  Printf.printf "minor_words_delta=%d\n" (int_of_float (w1 -. w0));
+  [%expect {| minor_words_delta=13225 |}]

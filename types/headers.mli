@@ -14,7 +14,19 @@ val of_list : (string * string) list -> (t, string) result
     Paired airlock: callee validates and returns [Error] on the first invalid
     field; callers must not bypass validation. *)
 
+val of_list_exn : (string * string) list -> t
+(** Like [of_list] but raises [Invalid_argument] on the first invalid field.
+    Intended for known-good literal header lists. *)
+
 val add : string -> string -> t -> (t, string) result
+val append : t -> t -> t
+(** [append t1 t2] concatenates the fields of [t1] and [t2] in order:
+    every field of [t1] precedes every field of [t2]. Lookup precedence
+    is unchanged — [get] scans left to right and returns the first match,
+    so names in [t1] shadow equal names in [t2], exactly as if [t2]'s
+    pairs had been added onto [t1] one by one with [add]. Both inputs
+    are already validated, so no re-validation occurs; prefer [add] for
+    single user-supplied pairs. *)
 val get : t -> string -> string option
 (** [get h name] returns the first value for [name], compared
     case-insensitively, or [None]. *)

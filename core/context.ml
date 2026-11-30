@@ -4,7 +4,7 @@ let next_stamp = Atomic.make 0
 
 let create_key name =
   (* [fetch_and_add] returns the pre-increment value; stamps start at 1.
-     Atomic because [create_key] may run concurrently on IO worker domains. *)
+     Atomic so [create_key] is data-race-free across worker domains. *)
   let stamp = Atomic.fetch_and_add next_stamp 1 + 1 in
   (* Safe: each stamp is globally unique, so a key's 'a is fixed at creation
      and no other key can ever read or write this slot. *)
@@ -37,6 +37,9 @@ let set t key value =
   { t with state = (key.stamp, Obj.magic value) :: state }
 
 let assert_valid t =
-  let stamps = List.map fst t.state in
-  assert (List.for_all (fun s -> s > 0) stamps);
-  assert (List.length stamps = List.length (List.sort_uniq compare stamps))
+  match t.state with
+  | [] -> ()
+  | _ ->
+    let stamps = List.map fst t.state in
+    assert (List.for_all (fun s -> s > 0) stamps);
+    assert (List.length stamps = List.length (List.sort_uniq compare stamps))

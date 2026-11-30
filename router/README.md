@@ -84,23 +84,24 @@ let () =
 
 `Router.Radix` is a drop-in alternative to `Router.Simple`: a segment trie
 that shares `Path_pattern.compile` for grammar and validation, and is
-verified outcome-identical to `Simple` by a `QCheck` oracle.
+verified outcome-identical to `Simple` by a `QCheck` oracle. `add` is
+persistent: it returns an updated immutable trie, so a snapshot can be
+shared across worker domains without locks.
 
 ```ocaml
 open Router
 open Ax_types
 
 let () =
-  let router = Radix.create () in
-  let register method_ pattern value =
+  let register router method_ pattern value =
     match Radix.add router method_ pattern value with
-    | Ok _ -> ()
+    | Ok router -> router
     | Error e -> failwith e
   in
-  register Method.Get "/users/new" 1;
-  register Method.Get "/users/:id" 2;
-  register Method.Post "/users/:id" 3;
-  register Method.Get "/files/*" 4;
+  let router = register (Radix.create ()) Method.Get "/users/new" 1 in
+  let router = register router Method.Get "/users/:id" 2 in
+  let router = register router Method.Post "/users/:id" 3 in
+  let router = register router Method.Get "/files/*" 4 in
   (match Radix.lookup router Method.Get "/users/42" with
    | Radix.Match (2, params) ->
      assert (Params.get params "id" = Some "42")

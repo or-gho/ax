@@ -24,7 +24,24 @@ Use `QCheck` via `qcheck-core` only. **`alcotest` is NOT used** in this project.
 - **Chunking Invariance (`http1`):** Splitting any valid raw HTTP/1.1 byte stream at arbitrary chunk boundaries (`1..N` bytes) must yield the exact same `Request.t` and body as feeding the full buffer at once.
 - **Router Equivalence:** Every `router` implementation (`simple`, etc.) must produce identical `(handler, params)` results for generated paths against a reference spec.
 
-### Strong vs. Weak Properties (QCheck — Hillel Wayne / John Hughes)
+## 4. Zero-Allocation `minor_words` Assertions (OxCaml)
+Every hot path covered by `.agents/skills/oxcaml-idioms/SKILL.md` must carry a dedicated `let%expect_test "zero-alloc hot path"` block that measures heap allocation with `Gc.quick_stat`:
+
+```ocaml
+let%expect_test "zero-alloc hot path" =
+  let w0 = (Gc.quick_stat ()).Gc.minor_words in
+  <exercise the hot path>
+  let w1 = (Gc.quick_stat ()).Gc.minor_words in
+  Printf.printf "minor_words_delta=%d\n" (int_of_float (w1 -. w0));
+  [%expect {||}]
+```
+
+- **Snapshot, don't guess:** public entry points that must return heap values (`Http1.Request_parser.feed`, `Http1.Response_serializer.serialize_into`, `Http1.Header_parser.feed`) record their *exact* measured `minor_words` delta in the `[%expect]` snapshot so any allocation regression fails the test immediately.
+- **Hard `= 0` for helpers:** allocation-free helpers reachable from tests (`Ax_types.Headers.mem` on span-backed fields, `Io.Buffers.write`/`read`/`consume`) assert `int_of_float (w1 -. w0) = 0` directly.
+- Warm up once before measuring (first call may allocate caches/closures); keep the measured region to a single call or tight loop with an exact per-op delta.
+- `ppx_expect` snapshots of float deltas are deterministic for `minor_words` (integer word counts), unlike wall-clock timings.
+
+## 5. Strong vs. Weak Properties (QCheck — Hillel Wayne / John Hughes)
 
 Never rely on a single weak property that a trivial or broken implementation could pass. For every stateful or parser module, test a conjunction of complementary properties:
 

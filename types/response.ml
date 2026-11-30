@@ -5,6 +5,7 @@ let make ?version status headers body =
 
 let version t = t.version
 let status t = t.status
+let status_code t = Status.code t.status
 let headers t = t.headers
 let body t = t.body
 
@@ -18,7 +19,7 @@ let with_content_type headers content_type =
 let respond ?status ?headers content_type body =
   let s = match status with Some s -> s | None -> Status.ok in
   let h = match headers with Some h -> h | None -> Headers.empty in
-  make s (with_content_type h content_type) (Body.of_bytes body)
+  make s (with_content_type h content_type) (Body.of_string body)
 
 let text ?status ?headers body =
   respond ?status ?headers "text/plain; charset=utf-8" body

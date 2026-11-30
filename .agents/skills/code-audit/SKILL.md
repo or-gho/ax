@@ -20,10 +20,15 @@ Run this audit on every box before marking it complete and before starting the n
 - **BLOCKER** — Zero dead code, unused helpers, or no-op stubs.
 - **NIT** — Comments explain *why* and invariants, never *what* the syntax already says.
 
-## 3. Anti-Bloat Test Rules
+## 3. OxCaml Readability Gate
+- **BLOCKER** — No unboxed OxCaml layouts (`int16#`, `int#`, `char#`, `#{...}` records, `@ local` annotations) may appear in public signatures: `lib/ax.mli`, `lib/ax.ml`, `myframework/`, or any `.mli` that ships in the `ax` package API surface. Unboxed layouts stay inside `.ml` files behind abstract types (see `.agents/skills/oxcaml-idioms/SKILL.md` §2.1).
+- **SIMPLIFY** — No redundant `@ local` / `stack_` / `exclave_` annotations on cold setup paths (`App.get`, `Config.validate`, route registration, startup wiring). `@ local` is reserved for proven hot seams in `http1/` and `io/` loops.
+- **BLOCKER** — Every function annotated `[@zero_alloc]` must be covered by `-zero-alloc-check` in its library's `dune` file; removing the annotation without removing the flag (or vice versa) is an audit failure.
+
+## 4. Anti-Bloat Test Rules
 - **SIMPLIFY** — Collapse repetitive tests hitting the same branch into table-driven `ppx_expect` loops or `QCheck.Test.check_exn` properties instead of near-duplicate cases.
 
-## 4. Audit Receipt
+## 5. Audit Receipt
 Every audit must conclude with a compact receipt:
 
 ```

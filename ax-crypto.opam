@@ -11,6 +11,8 @@ depends: [
   "ocaml"
   "digestif"
   "mirage-crypto-rng"
+  "ppx_expect" {with-test}
+  "qcheck-core" {with-test}
   "odoc" {with-doc}
 ]
 build: [

@@ -15,3 +15,7 @@ pnpm-debug.log*
 .env
 .env.*
 !.env.example
+
+# Local toolchain symlink and dune-generated install manifest
+_opam
+ax.install

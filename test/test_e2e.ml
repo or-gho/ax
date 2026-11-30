@@ -20,14 +20,14 @@ let build_app sink =
   let key = Context.create_key "principal" in
   let verify tok =
     if tok = "s3cret" then Ok ("user:" ^ tok)
-    else Error (Response.make Status.unauthorized Headers.empty (Body.of_bytes "no"))
+    else Error (Response.make Status.unauthorized Headers.empty (Body.of_string "no"))
   in
   let app = App.create () in
-  let app = App.use app (Logger.make ~sink ()) in
-  let app = App.use app (Cors.make ()) in
-  let app = App.use app (Auth.bearer ~key ~verify) in
+  let app = App.use (Logger.make ~sink ()) app in
+  let app = App.use (Cors.make ()) app in
+  let app = App.use (Auth.bearer ~key ~verify) app in
   let app =
-    App.get app "/items/:id" (fun ctx ->
+    App.get "/items/:id" (fun ctx ->
         let id =
           match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
         in
@@ -38,17 +38,19 @@ let build_app sink =
           match Context.get ctx key with Some p -> p | None -> "anon"
         in
         Response.make Status.ok Headers.empty
-          (Body.of_bytes
+          (Body.of_string
              (Printf.sprintf "id=%s count=%d who=%s" id count who)))
+      app
   in
   let app =
-    App.post app "/echo" (fun ctx ->
+    App.post "/echo" (fun ctx ->
         match Extract.Json.json (fun s -> Ok s) ctx with
-        | Ok s -> Response.make Status.ok Headers.empty (Body.of_bytes ("echo:" ^ s))
+        | Ok s -> Response.make Status.ok Headers.empty (Body.of_string ("echo:" ^ s))
         | Error (Extract.Extractor.Malformed_json _) ->
-          Response.make Status.bad_request Headers.empty (Body.of_bytes "bad:malformed")
+          Response.make Status.bad_request Headers.empty (Body.of_string "bad:malformed")
         | Error _ ->
-          Response.make Status.bad_request Headers.empty (Body.of_bytes "bad:invalid"))
+          Response.make Status.bad_request Headers.empty (Body.of_string "bad:invalid"))
+      app
   in
   app, key
 
@@ -59,7 +61,7 @@ let%expect_test "open Ax: middleware + extractors + handle" =
   let app, _key = build_app (fun s -> logs := s :: !logs) in
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/items/42" ~query:"count=7")
+      (Request.Target.make "/items/42" ~query:"count=7")
       Version.Http11
       (hdrs
          [ ("host", "x"); ("authorization", "Bearer s3cret");
@@ -85,7 +87,7 @@ let%expect_test "auth failure never reaches handler" =
   let app, _ = build_app (fun s -> logs := s :: !logs) in
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/items/1" ~query:"")
+      (Request.Target.make "/items/1")
       Version.Http11 (hdrs [ ("host", "x") ]) Body.empty
   in
   let resp = App.handle app req in
@@ -97,11 +99,11 @@ let%expect_test "json body extraction" =
   let app, _ = build_app (fun s -> logs := s :: !logs) in
   let req =
     Request.make Method.Post
-      (Request.Target.make ~path:"/echo" ~query:"")
+      (Request.Target.make "/echo")
       Version.Http11
       (hdrs [ ("host", "x"); ("authorization", "Bearer s3cret");
               ("content-type", "application/json") ])
-      (Body.of_bytes "{\"a\":1}")
+      (Body.of_string "{\"a\":1}")
   in
   let resp = App.handle app req in
   let body = match Body.take (Response.body resp) with Some s -> s | None -> "?" in
@@ -118,7 +120,7 @@ let%expect_test "loopback tcp round-trip via Io" =
   | Ok lst ->
     let port = Io.Listener.port lst in
     let server =
-      Domain.spawn (fun () ->
+      Thread.create (fun () ->
           match Io.Listener.accept lst with
           | Error _ -> Io.Listener.close lst
           | Ok fd ->
@@ -142,7 +144,7 @@ let%expect_test "loopback tcp round-trip via Io" =
                 else Unix.close fd;
                 Io.Listener.close lst
             in
-            loop ())
+            loop ()) ()
     in
     let cfd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Unix.connect cfd
@@ -154,7 +156,7 @@ let%expect_test "loopback tcp round-trip via Io" =
     ignore (Unix.write cfd (Bytes.of_string req) 0 (String.length req));
     let resp = read_all cfd in
     Unix.close cfd;
-    Domain.join server;
+    Thread.join server;
     let status = String.sub resp 0 12 in
     let body =
       try

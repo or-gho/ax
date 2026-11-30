@@ -52,7 +52,7 @@ let () =
     | Error e -> failwith e
   in
   assert (Headers.get headers "Content-Type" = Some "application/json");
-  let target = Request.Target.make ~path:"/users" ~query:"id=1" in
+  let target = Request.Target.make "/users" ~query:"id=1" in
   let req = Request.make Method.Get target Version.Http11 headers Body.empty in
   assert (Request.method_ req = Method.Get);
   let resp = Response.make Status.ok headers Body.empty in

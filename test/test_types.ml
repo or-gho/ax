@@ -12,7 +12,7 @@ let%expect_test _ =
   in
   print_endline (Headers.to_debug_string headers);
   print_endline (Headers.to_debug_string Headers.empty);
-  let target = Request.Target.make ~path:"/users" ~query:"id=1" in
+  let target = Request.Target.make "/users" ~query:"id=1" in
   let req = Request.make Method.Get target Version.Http11 headers Body.empty in
   print_endline (Request.to_debug_string req);
   let resp = Response.make Status.ok headers Body.empty in
@@ -27,8 +27,8 @@ let%expect_test _ =
     Status.make 404 "Not Found"
     Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")]
     Headers.of_list []
-    Request.make Method.GET Target.make "/users" "id=1" Version.Http11 Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] Body.of_bytes (len=0)
-    Response.make ~version:Version.Http11 Status.make 200 "OK" Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] Body.of_bytes (len=0)
+    Request.make Method.GET Target.make "/users" "id=1" Version.Http11 Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] Body.of_string (len=0)
+    Response.make ~version:Version.Http11 Status.make 200 "OK" Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] Body.of_string (len=0)
     Body_too_large { limit = 10; declared = 20 }
     |}]
 
@@ -210,4 +210,50 @@ let%expect_test "content-type preservation and with_header round-trip" =
          show_hdr resp "content-type" = ct
          && Status.code (Response.status resp) = code
          && show_body resp = "{}"));
+  [%expect {||}]
+
+(* ---------- Headers.append (paired airlock with middleware/cors) ---------- *)
+
+let hdr_fields h =
+  Headers.fold (fun acc n v -> (n, v) :: acc) [] h |> List.rev
+
+let gen_headers =
+  QCheck.map
+    (fun pairs ->
+      match Headers.of_list pairs with
+      | Ok h -> h
+      | Error _ -> assert false)
+    (QCheck.list_size (QCheck.Gen.int_range 0 6)
+       (QCheck.pair token_string token_string))
+
+let%expect_test "headers append snapshot: order and get precedence" =
+  let a = Headers.of_list_exn [ ("x-a", "1"); ("x-b", "2") ] in
+  let b = Headers.of_list_exn [ ("x-a", "3"); ("x-c", "4") ] in
+  let merged = Headers.append a b in
+  print_endline (Headers.to_debug_string merged);
+  print_endline
+    (string_of_bool (Headers.get merged "x-a" = Some "1"));
+  print_endline
+    (string_of_bool (Headers.get_all merged "x-a" = [ "1"; "3" ]));
+  [%expect {|
+    Headers.of_list [("x-a", "1"); ("x-b", "2"); ("x-a", "3"); ("x-c", "4")]
+    true
+    true
+    |}]
+
+let%expect_test "headers append preserves order and get precedence" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"headers append" ~count:300
+       (QCheck.pair gen_headers gen_headers)
+       (fun (a, b) ->
+         let merged = Headers.append a b in
+         let fa = hdr_fields a and fb = hdr_fields b in
+         hdr_fields merged = fa @ fb
+         && List.for_all
+              (fun (n, _) ->
+                Headers.get merged n
+                = (match Headers.get a n with
+                   | Some _ as r -> r
+                   | None -> Headers.get b n))
+              (fa @ fb)));
   [%expect {||}]

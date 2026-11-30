@@ -53,17 +53,17 @@ let () =
   let req =
     Request.make
       Method.Get
-      (Request.Target.make ~path:"/hello" ~query:"")
+      (Request.Target.make "/hello")
       Version.Http11
       (headers [ ("origin", "https://example.com") ])
-      (Body.of_bytes big_body)
+      (Body.of_string big_body)
   in
   let ctx = Context.create req (params []) in
   let handler _ctx =
     Response.make
       Status.ok
       (headers [ ("content-type", "text/plain") ])
-      (Body.of_bytes big_body)
+      (Body.of_string big_body)
   in
   let corsed =
     MW.Cors.make

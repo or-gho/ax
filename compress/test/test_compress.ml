@@ -9,7 +9,7 @@ let empty_params = Router.Params.empty
 
 let mk_ctx m path query req_headers body rp =
   let req =
-    Request.make m (Request.Target.make ~path ~query) Version.Http11 req_headers body
+    Request.make m (Request.Target.make path ~query) Version.Http11 req_headers body
   in
   Context.create req rp
 
@@ -44,7 +44,7 @@ let%expect_test "compress honors threshold, accept-encoding, and strips stale he
   let inner _ =
     Response.make Status.ok
       (headers [ ("content-type", "text/plain"); ("content-length", "1500") ])
-      (Body.of_bytes big)
+      (Body.of_string big)
   in
   let mw = Compress.make ~min_bytes:1024 () in
   let ctx_big =
@@ -60,7 +60,7 @@ let%expect_test "compress honors threshold, accept-encoding, and strips stale he
     (String.length compressed)
     (inflate compressed = big);
   let small_inner _ =
-    Response.make Status.ok Headers.empty (Body.of_bytes (String.make 100 'b'))
+    Response.make Status.ok Headers.empty (Body.of_string (String.make 100 'b'))
   in
   let ctx_small =
     mk_ctx Method.Get "/" ""

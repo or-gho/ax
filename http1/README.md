@@ -79,7 +79,7 @@ let () =
    | _ -> failwith "expected a complete body");
 
   (* Serialize a response. *)
-  let resp = Response.make Status.ok Headers.empty (Body.of_bytes "hi") in
+  let resp = Response.make Status.ok Headers.empty (Body.of_string "hi") in
   (match Response_serializer.serialize resp with
    | Ok bytes ->
      assert (Bytes.length bytes > 0);
