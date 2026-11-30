@@ -15,6 +15,8 @@ val params : t -> (string * string) list
 val get : t -> 'a key -> 'a option
 val set : t -> 'a key -> 'a -> t
 (** [set] returns a new context; the original is unchanged. *)
+val key_name : 'a key -> string
+(** Diagnostic label supplied to [create_key]; two keys may share a name. *)
 
 val assert_valid : t -> unit
 (** Asserts the context invariants used across dispatch/middleware:
