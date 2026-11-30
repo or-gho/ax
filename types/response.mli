@@ -1,4 +1,7 @@
-type t
+
+@@ portable
+
+type t : value mod portable
 
 val make : ?version:Version.t -> Status.t -> Headers.t -> Body.t -> t
 (** [version] defaults to [Version.Http11]. *)

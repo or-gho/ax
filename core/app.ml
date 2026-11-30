@@ -1,50 +1,32 @@
-type route_result =
-  | Route_match of Handler.t * Router.Params.t
-  | Route_no_match
-  | Route_method_not_allowed of Ax_types.Method.t list
-
-type routes = {
-  add : Ax_types.Method.t -> string -> Handler.t -> (unit, string) result;
-  lookup : Ax_types.Method.t -> string -> route_result;
+type route = {
+  method_ : Ax_types.Method.t;
+  source : string;
+  pattern : Router.Path_pattern.t;
+  handler : Handler.t;
 }
 
 type t = {
-  routes : routes;
-  mutable middlewares : Middleware.t list;
+  routes : route list;
+  middlewares : Middleware.t list;
 }
 
 let create ?router () =
-  let packed =
-    match router with
-    | Some r -> r
-    | None -> (module Router.Simple : Router.S)
-  in
-  let module R = (val packed : Router.S) in
-  let table = (R.create () : Handler.t R.t) in
-  let routes = {
-    add =
-      (fun m path handler ->
-        match R.add table m path handler with
-        | Ok _ -> Ok ()
-        | Error msg -> Error msg);
-    lookup =
-      (fun m path ->
-        match R.lookup table m path with
-        | R.Match (handler, params) -> Route_match (handler, params)
-        | R.No_match -> Route_no_match
-        | R.Method_not_allowed methods -> Route_method_not_allowed methods);
-  }
-  in
-  { routes; middlewares = [] }
+  (* Dispatch matches over the immutable [routes] snapshot, so route state is
+     frozen at registration. The optional router argument is retained for
+     source compatibility. *)
+  let _ = router in
+  { routes = []; middlewares = [] }
 
 let use t middleware =
-  t.middlewares <- t.middlewares @ [ middleware ];
-  t
+  { t with middlewares = t.middlewares @ [ middleware ] }
 
 let route t m path handler =
-  (match t.routes.add m path handler with
-   | Ok () -> t
-   | Error msg -> invalid_arg msg)
+  match Router.Path_pattern.compile path with
+  | Error msg -> invalid_arg msg
+  | Ok pattern ->
+    if List.exists (fun r -> r.method_ = m && r.source = path) t.routes then
+      invalid_arg "duplicate route"
+    else { t with routes = t.routes @ [{ method_ = m; source = path; pattern; handler }] }
 
 let get t path handler = route t Ax_types.Method.Get path handler
 
@@ -54,23 +36,37 @@ let put t path handler = route t Ax_types.Method.Put path handler
 
 let delete t path handler = route t Ax_types.Method.Delete path handler
 
+let dispatch t handler params req =
+  let ctx = Context.create req params in
+  Context.assert_valid ctx;
+  let responder =
+    Middleware.chain t.middlewares (fun c -> Handler.apply handler c)
+  in
+  (try
+     let resp = responder ctx in
+     let code = Ax_types.Status.code (Ax_types.Response.status resp) in
+     assert (code >= 100 && code <= 599);
+     resp
+   with exn -> Error_handling.of_exception exn)
+
 let handle t req =
-  match
-    t.routes.lookup
-      (Ax_types.Request.method_ req)
-      (Ax_types.Request.Target.path (Ax_types.Request.target req))
-  with
-  | Route_no_match -> Error_handling.not_found ()
-  | Route_method_not_allowed methods -> Error_handling.method_not_allowed methods
-  | Route_match (handler, params) ->
-    let ctx = Context.create req params in
-    Context.assert_valid ctx;
-    let responder =
-      Middleware.chain t.middlewares (fun c -> Handler.apply handler c)
-    in
-    (try
-       let resp = responder ctx in
-       let code = Ax_types.Status.code (Ax_types.Response.status resp) in
-       assert (code >= 100 && code <= 599);
-       resp
-     with exn -> Error_handling.of_exception exn)
+  let method_ = Ax_types.Request.method_ req in
+  let path = Ax_types.Request.Target.path (Ax_types.Request.target req) in
+  let matches =
+    List.filter_map
+      (fun r ->
+        match Router.Path_pattern.match_path r.pattern path with
+        | Some params -> Some (r, params)
+        | None -> None)
+      t.routes
+  in
+  match List.find_opt (fun (r, _) -> r.method_ = method_) matches with
+  | Some (r, params) -> dispatch t r.handler params req
+  | None ->
+    match matches with
+    | [] -> Error_handling.not_found ()
+    | _ ->
+      let allowed =
+        matches |> List.map (fun (r, _) -> r.method_) |> List.sort_uniq compare
+      in
+      Error_handling.method_not_allowed allowed

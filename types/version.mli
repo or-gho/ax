@@ -1,3 +1,6 @@
+
+@@ portable
+
 type t = Http10 | Http11
 
 val to_string : t -> string

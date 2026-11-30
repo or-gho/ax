@@ -1,4 +1,6 @@
-type t
+@@ portable
+
+type t : value mod portable
 
 val empty : t
 val of_list : (string * string) list -> (t, string) result

@@ -75,7 +75,7 @@ Run with `dune build @bench` (or `dune exec bench/bench_ax.exe`).
 | http1.serialize_into | 100000 | 1379805 | 724.7 | 159.90 |
 | pipeline.app_handle | 100000 | 473750 | 2110.8 | 508.56 |
 | tcp.loopback | 5000 | 8005 | 124927.0 | 1098.47 |
-| tcp.concurrent_4w | 8000 | 1495 | 668907.1 | 522.90 |
+| tcp.concurrent_4w | 8000 | 869 | 1150933.6 | 800.99 |
 
 Notes:
 
@@ -90,7 +90,7 @@ Notes:
 - `tcp.concurrent_4w` measures aggregate throughput of the N-domain worker
   pool. On stock OCaml 5.4 it is *slower* per-request than the single stream
   (more domains → more GC safepoint/scheduling overhead on 4 cores); a
-  `workers=1` control run measured ~4.4K ops/sec vs ~1.5K at `workers=4`.
+  `workers=1` control run measured ~4.4K ops/sec vs ~0.9K at `workers=4`.
   This is precisely the multicore overhead the OxCaml branch should attack —
   the numbers are the baseline to beat, not a target.
 - `words/op` is the OxCaml comparison metric: the zero-allocation branch

@@ -1,5 +1,8 @@
+
+@@ portable
+
 module Target : sig
-  type t
+  type t : value mod portable
 
   val make : path:string -> query:string -> t
   (** [path] is the origin-form path beginning with ["/"]; [query] excludes
@@ -22,7 +25,7 @@ module Target : sig
   val to_debug_string : t -> string
 end
 
-type t
+type t : value mod portable
 (** Abstract request value. Implementations may use unboxed spans internally,
     but the public contract exposes only smart constructors and accessors. *)
 

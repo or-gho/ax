@@ -1,3 +1,6 @@
+
+@@ portable
+
 type t =
   | Get
   | Post

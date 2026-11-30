@@ -515,16 +515,19 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
       p
     | Error _ -> failwith "listener probe failed"
   in
-  let stop = ref false in
+  let stop = Atomic.make false in
   let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
   let fds_before = count_fds () in
   let server =
-    Domain.spawn (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> !stop) cfg app))
+    Thread.create (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app)) ()
   in
-  let results = Array.init 20 (fun _ -> Domain.spawn (fun () -> client_run port)) in
-  let oks = Array.map (fun d -> Domain.join d) results in
-  stop := true;
-  Domain.join server;
+  let oks = Array.make 20 0 in
+  let results =
+    Array.init 20 (fun i -> Thread.create (fun () -> oks.(i) <- client_run port) ())
+  in
+  Array.iter Thread.join results;
+  Atomic.set stop true;
+  Thread.join server;
   let fds_after = count_fds () in
   Printf.printf "clients_ok=%d/60 fds_before=%d fds_after=%d\n"
     (Array.fold_left (+) 0 oks) fds_before fds_after;

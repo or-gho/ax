@@ -1,5 +1,5 @@
 type class_ = Informational | Success | Redirection | Client_error | Server_error
-type t = { code : int; reason : string }
+type t : value mod portable contended = { code : int; reason : string }
 
 let make code reason =
   if code < 100 || code > 599 then None else Some { code; reason }

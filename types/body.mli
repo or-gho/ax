@@ -1,4 +1,7 @@
-type t
+
+@@ portable
+
+type t : value mod portable contended
 
 val empty : t
 val of_bytes : string -> t

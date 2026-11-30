@@ -70,3 +70,39 @@ let rec find_header (buf @ local) (headers @ local) target =
   - If an OxCaml change compiles with `@ local` or `#{...}` but `minor_words` in `bench/` does not drop, find where a closure, `option`, or `result` is still boxing on the heap (`#{ tag; payload }` unboxed tuples/records eliminate `Some x` / `Ok x` boxing).
 - **Buffer Lifetime Airlocks (`local_` + Paired Bounds):**
   - When a span points into a `@ local` `bytes` buffer, assert `0 <= off`, `0 <= len`, `off + len <= Bytes.length buf` at entry, and ensure lazy `string` materialization (`Bytes.sub_string`) only runs when a caller explicitly requests an escaping `string`.
+
+## 4. Fearless Concurrency (`portable` / `contended` / `Atomic`)
+
+OxCaml's mode system statically proves data-race freedom for values shared
+across `Domain`s. Use it wherever `ax` shares state between the
+`SO_REUSEPORT` worker pool domains.
+
+- **Never share unprotected `ref`s or mutable fields across worker domains
+  (`BLOCKER`):** any `ref`, `mutable` record field, or `Hashtbl` reachable
+  from more than one domain makes its type `@ contended` and will be
+  rejected by `Domain.Safe.spawn`. Use `Atomic.t` (`sync_data`, legal for
+  any payload mode) for cross-domain mutable cells, or restructure to
+  immutable/persistent data so the type is `@ portable`.
+- **`create_key`-style global counters (`BLOCKER`):** module-level stamp/id
+  generators must use `Atomic.make` + `Atomic.fetch_and_add`, never a bare
+  `ref` — `Context.create_key` is the canonical example.
+- **Spawn with `Domain.Safe.spawn`, not `Domain.spawn` (`BLOCKER`):**
+  `Domain.Safe.spawn : (unit -> 'a) @ portable once -> 'a t` makes the
+  compiler verify the captured closure is race-free. Scope the
+  `do_not_spawn_domains` alert strictly to the worker-pool spawn site
+  (`[@alert "-do_not_spawn_domains"]` on the binding); never disable it
+  file-wide.
+- **Annotate shared handler contracts `@ portable` (`BLOCKER`):**
+  `Handler.t` and `Middleware.t` are marked `@ portable` so a handler that
+  closes over an unsynchronized `ref`/mutable field fails to compile at
+  `App.get`/`App.route` registration time. Request-scoped values
+  (`Context.t`, `Request.t`, `Response.t`, `Body.t`) stay `@ contended` —
+  they are created and consumed inside a single worker domain and never
+  cross the spawn boundary.
+- **Tests and benchmarks use `Thread.create`/`Thread.join` (`SIMPLIFY`):**
+  link `threads.posix` and spawn concurrent TCP clients with OS threads
+  instead of extra GC domains — the worker pool already uses
+  `recommended_domain_count ()` domains; additional `Domain.spawn`s only
+  add GC safepoint pressure. Shutdown flags shared with workers must be
+  `Atomic.t` (`Atomic.get`/`Atomic.set`), not `ref` — a `ref` read by worker
+  domains is a genuine data race even when it appears to work.

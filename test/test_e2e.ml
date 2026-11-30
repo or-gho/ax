@@ -118,7 +118,7 @@ let%expect_test "loopback tcp round-trip via Io" =
   | Ok lst ->
     let port = Io.Listener.port lst in
     let server =
-      Domain.spawn (fun () ->
+      Thread.create (fun () ->
           match Io.Listener.accept lst with
           | Error _ -> Io.Listener.close lst
           | Ok fd ->
@@ -142,7 +142,7 @@ let%expect_test "loopback tcp round-trip via Io" =
                 else Unix.close fd;
                 Io.Listener.close lst
             in
-            loop ())
+            loop ()) ()
     in
     let cfd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Unix.connect cfd
@@ -154,7 +154,7 @@ let%expect_test "loopback tcp round-trip via Io" =
     ignore (Unix.write cfd (Bytes.of_string req) 0 (String.length req));
     let resp = read_all cfd in
     Unix.close cfd;
-    Domain.join server;
+    Thread.join server;
     let status = String.sub resp 0 12 in
     let body =
       try

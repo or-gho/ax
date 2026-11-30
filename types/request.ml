@@ -1,12 +1,12 @@
-external of_int16_sharp : int -> int16# = "%int16#_of_int"
-external int16_sharp_to_int : int16# -> int = "%int_of_int16#"
+external of_int16_sharp : int -> int16# @@ portable = "%int16#_of_int"
+external int16_sharp_to_int : int16# -> int @@ portable = "%int_of_int16#"
 
 module Target = struct
   (* Lazily materialized span into a parser-owned [bytes] backing store.
      Signed 16-bit fields: [span_field]-style airlock asserts
      [off + len <= 32767]; oversized regions use the [T] string form. *)
   type tspan = #{ off : int16#; len : int16# }
-  type t = T of string * string | S of bytes * tspan * tspan
+  type t : value mod portable = T of string * string | S of bytes * tspan * tspan
 
   let make ~path ~query =
     assert (String.length path > 0 && path.[0] = '/');
@@ -37,7 +37,7 @@ module Target = struct
   let to_debug_string t = Printf.sprintf "Target.make %S %S" (path t) (query t)
 end
 
-type t = { meth : Method.t; target : Target.t; version : Version.t; headers : Headers.t; body : Body.t }
+type t : value mod portable = { meth : Method.t; target : Target.t; version : Version.t; headers : Headers.t; body : Body.t }
 
 let make meth target version headers body = { meth; target; version; headers; body }
 let method_ t = t.meth

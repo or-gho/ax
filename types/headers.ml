@@ -1,5 +1,5 @@
-external of_int16_sharp : int -> int16# = "%int16#_of_int"
-external int16_sharp_to_int : int16# -> int = "%int_of_int16#"
+external of_int16_sharp : int -> int16# @@ portable = "%int16#_of_int"
+external int16_sharp_to_int : int16# -> int @@ portable = "%int_of_int16#"
 
 (* Unboxed name/value span into a parser-owned [bytes] backing store.
    Materialization to [string] happens lazily in the accessors below.
@@ -12,7 +12,7 @@ type field =
   | Fstr of string * string
   | Fspan of bytes * hspan
 
-type t = { fields : field list }
+type t : value mod portable = { fields : field list }
 
 let empty = { fields = [] }
 

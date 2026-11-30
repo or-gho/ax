@@ -1,4 +1,4 @@
-type t = { version : Version.t; status : Status.t; headers : Headers.t; body : Body.t }
+type t : value mod portable = { version : Version.t; status : Status.t; headers : Headers.t; body : Body.t }
 
 let make ?version status headers body =
   { version = (match version with Some v -> v | None -> Http11); status; headers; body }
@@ -15,9 +15,14 @@ let with_content_type headers content_type =
     | Ok h -> h
     | Error _ -> assert false (* constant name/value pairs always validate *)
 
+let empty_headers () =
+  match Headers.of_list [] with
+  | Ok h -> h
+  | Error _ -> assert false
+
 let respond ?status ?headers content_type body =
   let s = match status with Some s -> s | None -> Status.ok in
-  let h = match headers with Some h -> h | None -> Headers.empty in
+  let h = match headers with Some h -> h | None -> empty_headers () in
   make s (with_content_type h content_type) (Body.of_bytes body)
 
 let text ?status ?headers body =
@@ -43,7 +48,7 @@ let redirect ?status location =
   assert (location <> "");
   let s = match status with Some s -> s | None -> Status.found in
   assert (Status.code s >= 300 && Status.code s <= 399);
-  with_header "location" location (make s Headers.empty Body.empty)
+  with_header "location" location (make s (empty_headers ()) (Body.of_bytes ""))
 
 let to_debug_string t =
   Printf.sprintf "Response.make ~version:%s %s %s %s"

@@ -1,4 +1,7 @@
-type t
+
+@@ portable
+
+type t : value mod portable
 (** Abstract header multimap. Implementations may use unboxed name/value
     spans internally, but lookup/iteration remain the only public accessors. *)
 

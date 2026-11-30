@@ -1,16 +1,16 @@
-type t = { data : string; mutable taken : bool }
+type t : value mod portable contended = { data : string; taken : bool Atomic.t }
 
-let empty = { data = ""; taken = false }
-let of_bytes s = { data = s; taken = false }
+let empty = { data = ""; taken = Atomic.make false }
+let of_bytes s = { data = s; taken = Atomic.make false }
 let length b = String.length b.data
 let is_empty b = length b = 0
 
 let take b =
-  if b.taken then None
-  else if b.data = "" then Some b.data
+  if b.data = "" then Some b.data
   (* [empty] is a shared constant: never mark it taken, or every later
      [Body.empty] would report consumed. *)
-  else begin b.taken <- true; Some b.data end
+  else if Atomic.compare_and_set b.taken false true then Some b.data
+  else None
 
 let to_debug_string b = Printf.sprintf "Body.of_bytes (len=%d)" (length b)
 let pp ppf b = Format.pp_print_string ppf (to_debug_string b)

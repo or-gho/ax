@@ -1,3 +1,6 @@
+
+@@ portable
+
 type t =
   | Malformed_request of { message : string }
   | Body_too_large of { limit : int; declared : int option }

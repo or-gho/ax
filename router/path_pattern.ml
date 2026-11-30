@@ -3,7 +3,7 @@ type segment =
   | Param of string
   | Wildcard
 
-type t = {
+type t : value mod portable = {
   source : string;
   segments : segment list;
   param_count : int;

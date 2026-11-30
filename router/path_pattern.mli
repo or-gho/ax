@@ -1,4 +1,6 @@
-type t
+@@ portable
+
+type t : value mod portable
 
 type segment =
   | Static of string

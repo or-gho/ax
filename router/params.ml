@@ -1,4 +1,4 @@
-type t = { fields : (string * string) list }
+type t : value mod portable = { fields : (string * string) list }
 
 let empty = { fields = [] }
 

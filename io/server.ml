@@ -172,6 +172,7 @@ let rec accept_all listen_fd cfg app conns =
   | Error _ -> ()
   | Ok (fd, _) ->
     Unix.set_nonblock fd;
+    (try Unix.setsockopt fd Unix.TCP_NODELAY true with _ -> ());
     let limits =
       {
         Http1.Limits.default with
@@ -281,7 +282,9 @@ let serve ?(shutdown = fun () -> false) config app =
        | Ok fds ->
          let domains =
            List.map
-             (fun fd -> Domain.spawn (fun () -> worker_loop fd cfg app shutdown))
+             (fun fd ->
+               (Domain.spawn[@alert "-unsafe_multidomain-do_not_spawn_domains"])
+                 (fun () -> worker_loop fd cfg app shutdown))
              fds
          in
          List.iter Domain.join domains;

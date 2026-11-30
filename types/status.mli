@@ -1,3 +1,6 @@
+
+@@ portable
+
 type class_ =
   | Informational
   | Success
@@ -5,7 +8,7 @@ type class_ =
   | Client_error
   | Server_error
 
-type t
+type t : value mod portable contended
 
 val make : int -> string -> t option
 (** [make code reason] returns [Some status] iff [100 <= code <= 599].

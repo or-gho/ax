@@ -173,7 +173,7 @@ let bench_tcp () =
           Response.text ("item " ^ id))
     in
     let server =
-      Domain.spawn (fun () ->
+      Thread.create (fun () ->
           match Io.Listener.accept lst with
           | Error _ -> Io.Listener.close lst
           | Ok fd ->
@@ -199,7 +199,7 @@ let bench_tcp () =
                 else Unix.close fd
             in
             loop ();
-            Io.Listener.close lst)
+            Io.Listener.close lst) ()
     in
     let cfd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Unix.connect cfd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
@@ -212,7 +212,7 @@ let bench_tcp () =
           ignore (read_response cfd buf))
     in
     Unix.close cfd;
-    Domain.join server;
+    Thread.join server;
     [ r ]
 
 
@@ -263,21 +263,25 @@ let bench_tcp_concurrent () =
         in
         Response.text ("item " ^ id))
   in
-  let stop = ref false in
+  let stop = Atomic.make false in
   let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
   let server =
-    Domain.spawn (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> !stop) cfg app))
+    Thread.create (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app)) ()
   in
   let req = "GET /items/7?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n" in
-  let clients = Array.init 8 (fun _ -> Domain.spawn (fun () -> client_run port req)) in
+  let oks = Array.make 8 0 in
+  let clients =
+    Array.init 8 (fun i ->
+        Thread.create (fun () -> oks.(i) <- client_run port req) ())
+  in
   Gc.full_major ();
   let s0 = Gc.quick_stat () in
   let t0 = Unix.gettimeofday () in
-  let oks = Array.map (fun d -> Domain.join d) clients in
+  Array.iter Thread.join clients;
   let secs = Unix.gettimeofday () -. t0 in
   let s1 = Gc.quick_stat () in
-  stop := true;
-  Domain.join server;
+  Atomic.set stop true;
+  Thread.join server;
   let total = Array.fold_left (+) 0 oks in
   assert (total = 8_000);
   let iters = 8_000 in
