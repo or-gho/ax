@@ -9,7 +9,9 @@ val length : t -> int
 val is_empty : t -> bool
 
 val take : t -> string option
-(** [take body] returns the buffered bytes at most once.
+(** [take body] returns the buffered bytes at most once — body reads are
+    destructive/single-use by contract, so middleware cannot inspect a body
+    without consuming it (use [Extract.Body.raw] in handlers instead).
     Postcondition: the first successful [take] returns [Some bytes] with
     [String.length bytes = length body]; later calls return [None].
     Exception: empty bodies return [Some ""] on every call — [Body.empty] is

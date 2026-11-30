@@ -270,6 +270,14 @@ let worker_loop listen_fd cfg app shutdown =
   let remaining = Hashtbl.fold (fun _ k acc -> k :: acc) conns [] in
   List.iter (fun kfd -> close_conn conns kfd) remaining
 
+let spawn_workers n f =
+  assert (n > 0);
+  let domains =
+    List.init n (fun _ ->
+        (Domain.spawn[@alert "-unsafe_multidomain-do_not_spawn_domains"]) f)
+  in
+  Array.of_list (List.map Domain.join domains)
+
 let serve ?(shutdown = fun () -> false) config app =
   match validate config with
   | Error msg -> Error (Ax_types.Error.Internal { message = msg })

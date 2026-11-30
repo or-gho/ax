@@ -12,7 +12,7 @@ let%expect_test _ =
   in
   print_endline (Headers.to_debug_string headers);
   print_endline (Headers.to_debug_string Headers.empty);
-  let target = Request.Target.make ~path:"/users" ~query:"id=1" in
+  let target = Request.Target.make "/users" ~query:"id=1" in
   let req = Request.make Method.Get target Version.Http11 headers Body.empty in
   print_endline (Request.to_debug_string req);
   let resp = Response.make Status.ok headers Body.empty in

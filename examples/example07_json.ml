@@ -65,7 +65,7 @@ let () =
   in
   let post body =
     Request.make Method.Post
-      (Request.Target.make ~path:"/users" ~query:"")
+      (Request.Target.make "/users")
       Version.Http11 json_headers (Body.of_bytes body)
   in
   let post_with_rid body =
@@ -80,7 +80,7 @@ let () =
       | Error e -> failwith e
     in
     Request.make Method.Post
-      (Request.Target.make ~path:"/users" ~query:"")
+      (Request.Target.make "/users")
       Version.Http11 hdrs (Body.of_bytes body)
   in
   show "POST /users (valid)"

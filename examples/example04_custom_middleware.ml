@@ -40,7 +40,7 @@ let () =
          | None -> [])
     in
     Request.make Method.Get
-      (Request.Target.make ~path ~query:"")
+      (Request.Target.make path ~query:"")
       Version.Http11 hdrs Body.empty
   in
   let resp1 =

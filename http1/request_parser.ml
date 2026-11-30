@@ -87,8 +87,7 @@ let parse_target_bytes b off len =
       if off + len <= 32767 then Some (Ax_types.Request.Target.of_bytes b off len off 0)
       else Some
              (Ax_types.Request.Target.make
-                ~path:(Bytes.sub_string b off len)
-                ~query:"")
+                (Bytes.sub_string b off len))
     else begin
       let plen = q - off in
       let qoff = q + 1 in
@@ -99,7 +98,7 @@ let parse_target_bytes b off len =
       else
         Some
           (Ax_types.Request.Target.make
-             ~path:(Bytes.sub_string b off plen)
+             (Bytes.sub_string b off plen)
              ~query:(Bytes.sub_string b qoff qlen))
     end
   end

@@ -117,7 +117,7 @@ let bench_pipeline () =
   in
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/api/v1/users/42" ~query:"page=3")
+      (Request.Target.make "/api/v1/users/42" ~query:"page=3")
       Version.Http11
         (match Headers.of_list [ ("host", "x") ] with Ok h -> h | Error _ -> assert false)
       Body.empty

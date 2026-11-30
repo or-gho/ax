@@ -66,7 +66,7 @@ let () =
 
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/hello/bob" ~query:"")
+      (Request.Target.make "/hello/bob")
       Version.Http11 Headers.empty Body.empty
   in
   let resp = App.handle app req in
@@ -74,7 +74,7 @@ let () =
 
   let missing =
     Request.make Method.Get
-      (Request.Target.make ~path:"/nope" ~query:"")
+      (Request.Target.make "/nope")
       Version.Http11 Headers.empty Body.empty
   in
   let resp404 = App.handle app missing in

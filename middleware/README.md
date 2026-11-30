@@ -53,7 +53,7 @@ let () =
   let req =
     Request.make
       Method.Get
-      (Request.Target.make ~path:"/hello" ~query:"")
+      (Request.Target.make "/hello")
       Version.Http11
       (headers [ ("origin", "https://example.com") ])
       (Body.of_bytes big_body)

@@ -2,7 +2,7 @@ open Ax
 
 let get path =
   Request.make Method.Get
-    (Request.Target.make ~path ~query:"")
+    (Request.Target.make path ~query:"")
     Version.Http11 Headers.empty Body.empty
 
 let header resp name =

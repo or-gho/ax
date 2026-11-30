@@ -8,3 +8,6 @@ type error =
 type 'a t = Core.Context.t -> ('a, error) result
 
 val run : 'a t -> Core.Context.t -> ('a, error) result
+
+val to_string : error -> string
+val pp : Format.formatter -> error -> unit

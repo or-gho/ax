@@ -148,7 +148,7 @@ let () =
   in
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/users/42" ~query:"page=2")
+      (Request.Target.make "/users/42" ~query:"page=2")
       Version.Http11 Headers.empty Body.empty
   in
   let resp = App.handle app req in

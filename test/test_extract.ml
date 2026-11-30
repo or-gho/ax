@@ -10,7 +10,7 @@ let rparams l =
 
 let mk_ctx m path query req_headers body rp =
   let req =
-    Request.make m (Request.Target.make ~path ~query) Version.Http11 req_headers body
+    Request.make m (Request.Target.make path ~query) Version.Http11 req_headers body
   in
   Context.create req rp
 
@@ -148,9 +148,9 @@ let%expect_test "body raw, max_bytes, consumed, json" =
   Printf.printf "raw again (consumed): %s\n"
     (show_str (Extract.Body.raw ctx));
   let ctx2 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "12345") Router.Params.empty in
-  Printf.printf "too large: %s\n" (show_str (Extract.Body.raw ~max_bytes:3 ctx2));
+  Printf.printf "too large: %s\n" (show_str (Extract.Body.raw_bounded ~max_bytes:3 ctx2));
   let ctx3 = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "12345") Router.Params.empty in
-  Printf.printf "fits: %s\n" (show_str (Extract.Body.raw ~max_bytes:5 ctx3));
+  Printf.printf "fits: %s\n" (show_str (Extract.Body.raw_bounded ~max_bytes:5 ctx3));
   let json_ok = Extract.Json.json (fun s -> if s = "hello world" then Ok 42 else Error "mismatch") in
   let jctx = mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes "hello world") Router.Params.empty in
   Printf.printf "json ok: %s\n" (show_int (json_ok jctx));
@@ -317,7 +317,7 @@ let check_body_limit (m, n) =
     mk_ctx Method.Post "/" "" Headers.empty (Body.of_bytes body_str)
       Router.Params.empty
   in
-  (match Extract.Body.raw ~max_bytes:n ctx with
+  (match Extract.Body.raw_bounded ~max_bytes:n ctx with
    | Ok s ->
      assert (m <= n);
      assert (s = body_str)

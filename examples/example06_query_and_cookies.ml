@@ -44,7 +44,7 @@ let () =
     let hdrs = match hdrs with Some h -> h | None -> Headers.empty in
     let query = match query with Some q -> q | None -> "" in
     Request.make Method.Get
-      (Request.Target.make ~path ~query)
+      (Request.Target.make path ~query)
       Version.Http11 hdrs Body.empty
   in
   let show label resp =

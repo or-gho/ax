@@ -43,7 +43,7 @@ let () =
   in
   let request () =
     Request.make Method.Get
-      (Request.Target.make ~path:"/profile" ~query:"")
+      (Request.Target.make "/profile")
       Version.Http11 headers Body.empty
   in
   let handle_n n =

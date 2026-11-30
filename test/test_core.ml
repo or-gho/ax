@@ -5,7 +5,7 @@ open Ax_types
 
 let mk_request m path =
   Request.make m
-    (Request.Target.make ~path ~query:"")
+    (Request.Target.make path ~query:"")
     Version.Http11 Headers.empty Body.empty
 
 let empty_params =

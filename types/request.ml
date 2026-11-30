@@ -8,9 +8,9 @@ module Target = struct
   type tspan = #{ off : int16#; len : int16# }
   type t : value mod portable = T of string * string | S of bytes * tspan * tspan
 
-  let make ~path ~query =
+  let make ?query path =
     assert (String.length path > 0 && path.[0] = '/');
-    T (path, query)
+    T (path, Option.value query ~default:"")
 
   let of_bytes b poff plen qoff qlen =
     assert (poff >= 0 && plen > 0 && poff + plen <= 32767);
@@ -40,6 +40,33 @@ end
 type t : value mod portable = { meth : Method.t; target : Target.t; version : Version.t; headers : Headers.t; body : Body.t }
 
 let make meth target version headers body = { meth; target; version; headers; body }
+
+(* Portable signatures cannot close over the [Headers.empty]/[Body.empty]
+   *values*, so the defaults are produced by function calls instead. *)
+let empty_headers () =
+  match Headers.of_list [] with Ok h -> h | Error _ -> assert false
+
+let empty_body () = Body.of_bytes ""
+
+let request meth ?query ?headers ?body path =
+  make meth
+    (Target.make ?query path)
+    Version.Http11
+    (match headers with Some h -> h | None -> empty_headers ())
+    (match body with Some b -> b | None -> empty_body ())
+
+let get ?query ?headers ?body path =
+  request Method.Get ?query ?headers ?body path
+
+let post ?query ?headers ?body path =
+  request Method.Post ?query ?headers ?body path
+
+let put ?query ?headers ?body path =
+  request Method.Put ?query ?headers ?body path
+
+let delete ?query ?headers ?body path =
+  request Method.Delete ?query ?headers ?body path
+
 let method_ t = t.meth
 let target t = t.target
 let version t = t.version

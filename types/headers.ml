@@ -152,6 +152,11 @@ let of_fields fields =
   in
   check fields
 
+let of_list_exn fields =
+  match of_list fields with
+  | Ok h -> h
+  | Error msg -> invalid_arg msg
+
 let add n v t =
   match validate_name n, validate_value v with
   | Ok (), Ok () -> Ok { fields = t.fields @ [Fstr (n, v)] }

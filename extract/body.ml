@@ -1,9 +1,6 @@
 let default_max_bytes = 1_048_576
 
-let raw ?max_bytes ctx =
-  let maxb =
-    match max_bytes with Some n -> n | None -> default_max_bytes
-  in
+let read maxb ctx =
   let body = Ax_types.Request.body (Core.Context.request ctx) in
   let len = Ax_types.Body.length body in
   if len > maxb then
@@ -12,3 +9,7 @@ let raw ?max_bytes ctx =
     match Ax_types.Body.take body with
     | Some s -> Ok s
     | None -> Error (Extractor.Body_consumed { source = "body" })
+
+let raw ctx = read default_max_bytes ctx
+
+let raw_bounded ~max_bytes ctx = read max_bytes ctx

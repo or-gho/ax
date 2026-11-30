@@ -59,7 +59,7 @@ let%expect_test "open Ax: middleware + extractors + handle" =
   let app, _key = build_app (fun s -> logs := s :: !logs) in
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/items/42" ~query:"count=7")
+      (Request.Target.make "/items/42" ~query:"count=7")
       Version.Http11
       (hdrs
          [ ("host", "x"); ("authorization", "Bearer s3cret");
@@ -85,7 +85,7 @@ let%expect_test "auth failure never reaches handler" =
   let app, _ = build_app (fun s -> logs := s :: !logs) in
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/items/1" ~query:"")
+      (Request.Target.make "/items/1")
       Version.Http11 (hdrs [ ("host", "x") ]) Body.empty
   in
   let resp = App.handle app req in
@@ -97,7 +97,7 @@ let%expect_test "json body extraction" =
   let app, _ = build_app (fun s -> logs := s :: !logs) in
   let req =
     Request.make Method.Post
-      (Request.Target.make ~path:"/echo" ~query:"")
+      (Request.Target.make "/echo")
       Version.Http11
       (hdrs [ ("host", "x"); ("authorization", "Bearer s3cret");
               ("content-type", "application/json") ])

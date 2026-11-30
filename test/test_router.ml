@@ -307,7 +307,7 @@ let%expect_test "radix router plugs into core app" =
   in
   let req path =
     Request.make Method.Get
-      (Request.Target.make ~path ~query:"")
+      (Request.Target.make path ~query:"")
       Version.Http11 Headers.empty Body.empty
   in
   let show resp =

@@ -10,7 +10,7 @@ let empty_params = Router.Params.empty
 
 let mk_ctx m path query req_headers body rp =
   let req =
-    Request.make m (Request.Target.make ~path ~query) Version.Http11 req_headers body
+    Request.make m (Request.Target.make path ~query) Version.Http11 req_headers body
   in
   Context.create req rp
 

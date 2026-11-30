@@ -3,7 +3,12 @@ let truncate s =
   if n <= 120 then s else String.sub s 0 117 ^ "..."
 
 let body ?max_bytes decode ctx =
-  match Ax.Extract.Body.raw ?max_bytes ctx with
+  let raw =
+    match max_bytes with
+    | Some n -> Ax.Extract.Body.raw_bounded ~max_bytes:n ctx
+    | None -> Ax.Extract.Body.raw ctx
+  in
+  match raw with
   | Error e -> Error e
   | Ok s ->
     match (try Ok (Yojson.Safe.from_string s) with Yojson.Json_error msg -> Error msg) with

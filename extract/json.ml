@@ -15,7 +15,12 @@ let json_starts s =
     || c = '-'
 
 let json ?max_bytes decode ctx =
-  match Body.raw ?max_bytes ctx with
+  let body =
+    match max_bytes with
+    | Some n -> Body.raw_bounded ~max_bytes:n ctx
+    | None -> Body.raw ctx
+  in
+  match body with
   | Error e -> Error e
   | Ok s ->
     if not (json_starts s) then

@@ -58,7 +58,7 @@ let () =
   let req =
     Request.make
       Method.Get
-      (Request.Target.make ~path:"/users/42" ~query:"page=2&name=alice")
+      (Request.Target.make "/users/42" ~query:"page=2&name=alice")
       Version.Http11
       (headers [ ("cookie", "session=abc123") ])
       Body.empty

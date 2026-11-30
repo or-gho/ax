@@ -12,7 +12,7 @@ let request ?method_ ?path ?query ?hdrs ?body () =
   let hdrs = match hdrs with Some h -> h | None -> Headers.empty in
   let body = match body with Some b -> Body.of_bytes b | None -> Body.empty in
   Request.make method_
-    (Request.Target.make ~path ~query)
+    (Request.Target.make path ~query)
     Version.Http11 hdrs body
 
 let status resp = Status.code (Response.status resp)

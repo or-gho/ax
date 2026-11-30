@@ -34,7 +34,7 @@ let () =
       | Error e -> failwith e
     in
     Request.make Method.Post
-      (Request.Target.make ~path:"/echo" ~query:"")
+      (Request.Target.make "/echo")
       Version.Http11 hdrs (Body.of_bytes body)
   in
   let resp = App.handle app (post_echo "hello ax") in
@@ -49,7 +49,7 @@ let () =
   assert (Status.code (Response.status resp) = 202);
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/agent" ~query:"")
+      (Request.Target.make "/agent")
       Version.Http11
       (match Headers.of_list [ ("user-agent", "example/1.0") ] with
        | Ok h -> h

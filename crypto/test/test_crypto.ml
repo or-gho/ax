@@ -29,14 +29,14 @@ let ctx_with_cookie m cookie_pairs =
     | Error e -> failwith e
   in
   let req =
-    Request.make m (Request.Target.make ~path:"/" ~query:"")
+    Request.make m (Request.Target.make "/")
       Version.Http11 hdrs Body.empty
   in
   Context.create req Router.Params.empty
 
 let ctx_with m hdrs =
   let req =
-    Request.make m (Request.Target.make ~path:"/" ~query:"")
+    Request.make m (Request.Target.make "/")
       Version.Http11 hdrs Body.empty
   in
   Context.create req Router.Params.empty
@@ -92,7 +92,7 @@ let csrf_ctx m cookie token_header =
     | Error e -> failwith e
   in
   let req =
-    Request.make m (Request.Target.make ~path:"/" ~query:"")
+    Request.make m (Request.Target.make "/")
       Version.Http11 hdrs Body.empty
   in
   Context.create req Router.Params.empty

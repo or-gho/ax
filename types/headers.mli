@@ -17,6 +17,10 @@ val of_list : (string * string) list -> (t, string) result
     Paired airlock: callee validates and returns [Error] on the first invalid
     field; callers must not bypass validation. *)
 
+val of_list_exn : (string * string) list -> t
+(** Like [of_list] but raises [Invalid_argument] on the first invalid field.
+    Intended for known-good literal header lists. *)
+
 type field
 (** Abstract header field. Users build headers only through [empty],
     [of_list], and [add]; [field] exists solely for the [Http1] parsing

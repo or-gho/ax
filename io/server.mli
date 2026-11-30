@@ -16,6 +16,13 @@ val validate : config -> (config, string) result
     OS-assigned port), positive byte limits, positive timeouts,
     [workers >= 1]. *)
 
+val spawn_workers : int -> (unit -> 'a) -> 'a array
+(** Spawns [n] worker domains that each run [f], joins them all, and
+    returns their results in order. Encapsulates the domain-spawn safety
+    alert: callers must ensure [f] only closes over data that is safe to
+    share across domains (immutable values, [Atomic.t], or domain-local
+    state created inside [f]). *)
+
 val serve : ?shutdown:(unit -> bool) -> config -> Core.App.t -> (unit, Ax_types.Error.t) result
 (** Wiring airlock: validates [config], binds [workers] non-blocking
     listener sockets via SO_REUSEPORT, spawns one long-lived worker Domain

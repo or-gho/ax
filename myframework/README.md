@@ -59,7 +59,7 @@ let () =
   in
   let req =
     Request.make Method.Get
-      (Request.Target.make ~path:"/hello/world" ~query:"")
+      (Request.Target.make "/hello/world")
       Version.Http11 Headers.empty Body.empty
   in
   let resp = App.handle app req in

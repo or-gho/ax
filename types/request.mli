@@ -4,9 +4,11 @@
 module Target : sig
   type t : value mod portable
 
-  val make : path:string -> query:string -> t
-  (** [path] is the origin-form path beginning with ["/"]; [query] excludes
-      the leading ["?"]. Precondition: [String.length path > 0 && path.[0] = '/']. *)
+  val make : ?query:string -> string -> t
+  (** [make path] builds a target; [path] is the origin-form path beginning
+      with ["/"] passed positionally, [query] excludes the leading ["?"]
+      and defaults to [""].
+      Precondition: [String.length path > 0 && path.[0] = '/']. *)
 
   val of_bytes : bytes -> int -> int -> int -> int -> t
   (** [of_bytes b poff plen qoff qlen] builds a target whose [path] and
@@ -30,6 +32,15 @@ type t : value mod portable
     but the public contract exposes only smart constructors and accessors. *)
 
 val make : Method.t -> Target.t -> Version.t -> Headers.t -> Body.t -> t
+
+val get : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
+val post : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
+val put : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
+val delete : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
+(** Smart constructors for in-memory requests: [Version.Http11], empty
+    headers/body by default. Intended for tests and examples driving
+    [Core.App.handle] directly. *)
+
 val method_ : t -> Method.t
 val target : t -> Target.t
 val version : t -> Version.t
