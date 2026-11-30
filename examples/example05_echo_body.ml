@@ -11,7 +11,7 @@ let () =
         | Error e -> Extract.error_response e)
     |> App.get "/agent" (fun ctx ->
         let ua =
-          match Extract.Headers.get "user-agent" ctx with
+          match Extract.Headers.string "user-agent" ctx with
           | Ok s -> s
           | Error _ -> "unknown"
         in

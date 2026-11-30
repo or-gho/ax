@@ -11,7 +11,7 @@ let pairs ctx =
       ~skip_empty:true
       header
 
-let get name ctx =
+let string name ctx =
   match pairs ctx with
   | Error e -> Error e
   | Ok ps ->
@@ -20,7 +20,7 @@ let get name ctx =
     | None ->
       Error (Extractor.Missing_field { source = "cookies"; name })
 
-let get_opt name ctx =
+let string_opt name ctx =
   match pairs ctx with
   | Error e -> Error e
   | Ok ps -> Ok (Internal.find name ps)

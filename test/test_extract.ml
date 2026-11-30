@@ -158,11 +158,11 @@ let%expect_test "header extraction is case-insensitive" =
       (headers [ ("x-token", "abc123"); ("X-Other", "def") ])
       Body.empty Router.Params.empty
   in
-  Printf.printf "get x-token: %s\n" (show_str (Extract.Headers.get "x-token" ctx));
-  Printf.printf "get X-TOKEN: %s\n" (show_str (Extract.Headers.get "X-TOKEN" ctx));
-  Printf.printf "get missing: %s\n" (show_str (Extract.Headers.get "nope" ctx));
+  Printf.printf "get x-token: %s\n" (show_str (Extract.Headers.string "x-token" ctx));
+  Printf.printf "get X-TOKEN: %s\n" (show_str (Extract.Headers.string "X-TOKEN" ctx));
+  Printf.printf "get missing: %s\n" (show_str (Extract.Headers.string "nope" ctx));
   Printf.printf "get_opt missing: %s\n"
-    (show_opt_str (Extract.Headers.get_opt "nope" ctx));
+    (show_opt_str (Extract.Headers.string_opt "nope" ctx));
   [%expect {|
     get x-token: Ok(abc123)
     get X-TOKEN: Ok(abc123)
@@ -176,19 +176,19 @@ let%expect_test "cookie extraction parses Cookie header" =
       (headers [ ("cookie", "session=abc123; theme=dark; flag=") ])
       Body.empty Router.Params.empty
   in
-  Printf.printf "session: %s\n" (show_str (Extract.Cookies.get "session" ctx));
-  Printf.printf "theme: %s\n" (show_str (Extract.Cookies.get "theme" ctx));
-  Printf.printf "flag: %s\n" (show_str (Extract.Cookies.get "flag" ctx));
-  Printf.printf "missing: %s\n" (show_str (Extract.Cookies.get "nope" ctx));
+  Printf.printf "session: %s\n" (show_str (Extract.Cookies.string "session" ctx));
+  Printf.printf "theme: %s\n" (show_str (Extract.Cookies.string "theme" ctx));
+  Printf.printf "flag: %s\n" (show_str (Extract.Cookies.string "flag" ctx));
+  Printf.printf "missing: %s\n" (show_str (Extract.Cookies.string "nope" ctx));
   let nohdr = get_ctx "/" "" Router.Params.empty in
-  Printf.printf "no cookie header: %s\n" (show_str (Extract.Cookies.get "session" nohdr));
+  Printf.printf "no cookie header: %s\n" (show_str (Extract.Cookies.string "session" nohdr));
   let pct =
     mk_ctx Method.Get "/" ""
       (headers [ ("cookie", "a=%41%42; b=%ZZ") ])
       Body.empty Router.Params.empty
   in
-  Printf.printf "pct decoded: %s\n" (show_str (Extract.Cookies.get "a" pct));
-  Printf.printf "pct malformed: %s\n" (show_str (Extract.Cookies.get "b" pct));
+  Printf.printf "pct decoded: %s\n" (show_str (Extract.Cookies.string "a" pct));
+  Printf.printf "pct malformed: %s\n" (show_str (Extract.Cookies.string "b" pct));
   [%expect {|
     session: Ok(abc123)
     theme: Ok(dark)
@@ -323,7 +323,7 @@ let check_cookie_roundtrip pairs =
   List.iter
     (fun (k, _) ->
       let expected = List.assoc k pairs in
-      match Extract.Cookies.get k ctx with
+      match Extract.Cookies.string k ctx with
       | Ok v -> assert (v = expected)
       | Error _ -> assert false)
     pairs;
@@ -358,7 +358,7 @@ let check_malformed_safe bad =
     mk_ctx Method.Get "/" "" (headers [ ("cookie", "c=" ^ bad) ]) Body.empty
       Router.Params.empty
   in
-  (match Extract.Cookies.get "c" cctx with
+  (match Extract.Cookies.string "c" cctx with
    | Error (Extract.Extractor.Invalid_format { source = "cookies" }) -> ()
    | _ -> assert false);
   true
@@ -415,7 +415,7 @@ let form_ctx ?ct body =
     | Some c -> headers [ ("content-type", c) ]
     | None -> Headers.empty
   in
-  mk_ctx Method.Post "/login" "" req_headers (Body.of_bytes body)
+  mk_ctx Method.Post "/login" "" req_headers (Body.of_string body)
     Router.Params.empty
 
 let%expect_test "form extraction: fields, decoding, combinators" =
@@ -496,7 +496,7 @@ let check_form_roundtrip pairs =
   let ctx =
     mk_ctx Method.Post "/f" ""
       (headers [ ("content-type", "application/x-www-form-urlencoded") ])
-      (Body.of_bytes form) Router.Params.empty
+      (Body.of_string form) Router.Params.empty
   in
   List.iter
     (fun (k, _) ->
@@ -554,7 +554,7 @@ let check_set_cookie_roundtrip (name, value) =
       mk_ctx Method.Get "/" "" (headers [ ("cookie", prefix) ]) Body.empty
         Router.Params.empty
     in
-    (match Extract.Cookies.get name ctx with
+    (match Extract.Cookies.string name ctx with
      | Ok v -> assert (v = value)
      | Error _ -> assert false);
     true

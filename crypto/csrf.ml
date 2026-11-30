@@ -14,7 +14,7 @@ let constant_time_eq a b =
     (Digestif.SHA256.digest_string b)
 
 let cookie_value ctx name =
-  match Ax.Extract.Cookies.get_opt name ctx with
+  match Ax.Extract.Cookies.string_opt name ctx with
   | Ok (Some v) -> Some v
   | _ -> None
 

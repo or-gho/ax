@@ -2,6 +2,7 @@ type t : value mod portable contended = { data : string; taken : bool Atomic.t }
 
 let empty = { data = ""; taken = Atomic.make false }
 let of_bytes s = { data = s; taken = Atomic.make false }
+let of_string = of_bytes
 let length b = String.length b.data
 let is_empty b = length b = 0
 

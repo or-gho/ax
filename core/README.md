@@ -62,7 +62,7 @@ let () =
         let ctx = Context.set ctx user_key name in
         let user = match Context.get ctx user_key with Some u -> u | None -> "?" in
         Response.make Status.ok Headers.empty
-          (Body.of_bytes (Printf.sprintf "hello %s (%s)" name user)))
+          (Body.of_string (Printf.sprintf "hello %s (%s)" name user)))
       app
   in
 

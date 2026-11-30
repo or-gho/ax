@@ -19,8 +19,8 @@ let () =
     |> App.get "/prefs" (fun ctx ->
         let open Extract in
         let ext =
-          (let*) (Cookies.get "session") (fun session ->
-              (let+) (Headers.get_opt "x-theme") (fun theme ->
+          (let*) (Cookies.string "session") (fun session ->
+              (let+) (Headers.string_opt "x-theme") (fun theme ->
                   (session, theme)))
         in
         match Extract.run ext ctx with

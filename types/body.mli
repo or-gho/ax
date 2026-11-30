@@ -4,7 +4,12 @@
 type t : value mod portable contended
 
 val empty : t
+val of_string : string -> t
+(** [of_string s] takes ownership of the immutable [string] payload without
+    copying (zero-copy entry point on OxCaml). *)
 val of_bytes : string -> t
+(** OxCaml zero-copy variant of [main]'s [of_bytes : bytes -> t]]: accepts a
+    [string] payload directly — use [of_string] for parity with upstream. *)
 val length : t -> int
 val is_empty : t -> bool
 

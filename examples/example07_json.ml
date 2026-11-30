@@ -24,7 +24,7 @@ let () =
     let open Extract in
     let ext =
       (let*) (Json.json decode_user) (fun u ->
-          (let+) (Headers.get_opt "x-request-id") (fun rid ->
+          (let+) (Headers.string_opt "x-request-id") (fun rid ->
               `Assoc
                 [ ("name", `String u.name)
                 ; ("age", `Int u.age)

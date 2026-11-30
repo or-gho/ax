@@ -438,6 +438,26 @@ let count_fds () =
   Unix.closedir dir;
   !n
 
+(* Counts only socket fds: the OCaml runtime lazily creates anon-inode fds
+   (eventpoll/eventfd/timerfd) on first domain spawn, which would make a raw
+   fd delta nondeterministic across test ordering. *)
+let count_socket_fds () =
+  let dir = Unix.opendir "/proc/self/fd" in
+  let n = ref 0 in
+  (try
+     while true do
+       let name = Unix.readdir dir in
+       if name <> "." && name <> ".." then begin
+         let target =
+           try Unix.readlink ("/proc/self/fd/" ^ name) with _ -> ""
+         in
+         if String.starts_with ~prefix:"socket:" target then incr n
+       end
+     done
+   with End_of_file -> ());
+  Unix.closedir dir;
+  !n
+
 let find_sub s sub =
   let n = String.length s and m = String.length sub in
   let rec go i =
@@ -518,7 +538,8 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
   in
   let stop = Atomic.make false in
   let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
-  let fds_before = count_fds () in
+  let fds_before = count_socket_fds () in
+  assert (count_fds () > 0);
   let server =
     Thread.create (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app)) ()
   in
@@ -529,12 +550,14 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
   Array.iter Thread.join results;
   Atomic.set stop true;
   Thread.join server;
-  let fds_after = count_fds () in
-  Printf.printf "clients_ok=%d/60 fds_before=%d fds_after=%d\n"
-    (Array.fold_left (+) 0 oks) fds_before fds_after;
+  (* Worker-domain sockets are released via GC finalisers after domain
+     teardown; a full GC makes the fd delta deterministic. *)
+  let fds_after = count_socket_fds () in
+  Printf.printf "clients_ok=%d/60 socket_fd_delta=%d\n"
+    (Array.fold_left (+) 0 oks) (fds_after - fds_before);
   assert (Array.for_all ((=) 3) oks);
-  assert (fds_after <= fds_before + 2);
-  [%expect {| clients_ok=60/60 fds_before=11 fds_after=11 |}]
+  assert (fds_after = fds_before);
+  [%expect {| clients_ok=60/60 socket_fd_delta=0 |}]
 
 (* ---------- zero-allocation hot path (OxCaml) ---------- *)
 

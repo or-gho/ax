@@ -25,7 +25,7 @@ let verify sec signed =
       else None
 
 let extract ~secret name ctx =
-  match Ax.Extract.Cookies.get name ctx with
+  match Ax.Extract.Cookies.string name ctx with
   | Error e -> Error e
   | Ok signed ->
     match verify secret signed with

@@ -70,7 +70,7 @@ let () =
   (match Query.int "page" ctx with
    | Ok n -> Printf.printf "page=%d\n" n
    | Error _ -> print_endline "page: missing");
-  (match Cookies.get "session" ctx with
+  (match Cookies.string "session" ctx with
    | Ok v -> Printf.printf "session=%s\n" v
    | Error _ -> print_endline "session: missing");
   let open Extract in
@@ -92,7 +92,7 @@ open Core
 open Ax_types
 
 let () =
-  let body = Body.of_bytes "email=a%40b.com&remember=on" in
+  let body = Body.of_string "email=a%40b.com&remember=on" in
   let req =
     Request.make Method.Post (Request.Target.make "/login" ~query:"")
       Version.Http11
