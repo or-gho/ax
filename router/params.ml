@@ -15,7 +15,6 @@ let of_list fields =
 
 let get t name = List.assoc_opt name t.fields
 let to_list t = t.fields
-let iter f t = List.iter (fun (name, value) -> f name value) t.fields
 let length t = List.length t.fields
 
 let to_debug_string t =

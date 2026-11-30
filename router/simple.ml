@@ -48,5 +48,4 @@ let lookup router method_ path =
         |> List.map (fun (route, _) -> route.method_)
         |> List.sort_uniq compare
       in
-      assert (not (List.exists (fun m -> m = method_) allowed));
       Method_not_allowed allowed

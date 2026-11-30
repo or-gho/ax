@@ -66,7 +66,9 @@ let%expect_test _ =
      print_endline (Params.to_debug_string params);
      print_endline (string_of_bool (Params.get params "a" = Some "1"));
      print_endline (string_of_int (Params.length params));
-     Params.iter (fun name value -> print_endline (name ^ "=" ^ value)) params
+     List.iter
+       (fun (name, value) -> print_endline (name ^ "=" ^ value))
+       (Params.to_list params)
    | Error e -> print_endline e);
   (match Params.of_list [("a", "1"); ("a", "2")] with
    | Ok _ -> print_endline "dup accepted"

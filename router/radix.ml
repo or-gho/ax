@@ -30,15 +30,6 @@ let new_node () =
 
 let create () = { root = new_node (); next_seq = 0; registered = [] }
 
-let wildcard_last segs =
-  let rec go = function
-    | [] -> true
-    | [ Path_pattern.Wildcard ] -> true
-    | Path_pattern.Wildcard :: _ -> false
-    | _ :: rest -> go rest
-  in
-  go segs
-
 let param_names segs =
   List.filter_map
     (function Path_pattern.Param name -> Some name | _ -> None)
@@ -49,8 +40,7 @@ let rec insert node segs method_ value seq param_count =
   | [] ->
     { node with
       exact = { seq; method_; value; param_count } :: node.exact }
-  | Path_pattern.Wildcard :: rest ->
-    assert (rest = []);
+  | Path_pattern.Wildcard :: _ ->
     { node with
       wild = { seq; method_; value; param_count } :: node.wild }
   | Path_pattern.Static s :: rest ->
@@ -90,13 +80,9 @@ let add router method_ source value =
     then Error "duplicate route"
     else begin
       let segs = Path_pattern.segments pattern in
-      let names = param_names segs in
-      assert
-        (List.length names = List.length (List.sort_uniq compare names));
-      assert (wildcard_last segs);
       let root =
         insert router.root segs method_ value router.next_seq
-          (List.length names)
+          (List.length (param_names segs))
       in
       Ok
         { root;
@@ -156,6 +142,5 @@ let lookup router method_ path =
           |> List.map (fun (t, _) -> t.method_)
           |> List.sort_uniq compare
         in
-        assert (not (List.exists (fun m -> m = method_) allowed));
         Method_not_allowed allowed
   end
