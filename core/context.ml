@@ -1,12 +1,14 @@
 type 'a key = { stamp : int; name : string; coerce : Obj.t -> 'a }
 
-let next_stamp = ref 0
+let next_stamp = Atomic.make 0
 
 let create_key name =
-  incr next_stamp;
+  (* [fetch_and_add] returns the pre-increment value; stamps start at 1.
+     Atomic because [create_key] may run concurrently on IO worker domains. *)
+  let stamp = Atomic.fetch_and_add next_stamp 1 + 1 in
   (* Safe: each stamp is globally unique, so a key's 'a is fixed at creation
      and no other key can ever read or write this slot. *)
-  { stamp = !next_stamp; name; coerce = (fun x -> Obj.magic x) }
+  { stamp; name; coerce = (fun x -> Obj.magic x) }
 
 type t = {
   request : Ax_types.Request.t;

@@ -70,7 +70,7 @@ let () =
   (match Query.int "page" ctx with
    | Ok n -> Printf.printf "page=%d\n" n
    | Error _ -> print_endline "page: missing");
-  (match Cookies.get "session" ctx with
+  (match Cookies.string "session" ctx with
    | Ok v -> Printf.printf "session=%s\n" v
    | Error _ -> print_endline "session: missing");
   let combined =

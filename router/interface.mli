@@ -10,7 +10,9 @@ module type S = sig
 
   val add : 'h t -> Ax_types.Method.t -> string -> 'h -> ('h t, string) result
   (** Registers [value] for [method pattern]. Duplicate (method, pattern)
-      registrations are rejected. *)
+      registrations are rejected. Both shipped implementations mutate in
+      place and return the same ['h t]; callers MUST still use the returned
+      value so the contract stays valid for persistent implementations. *)
 
   val lookup : 'h t -> Ax_types.Method.t -> string -> 'h outcome
   (** Postcondition: [Match] carries params produced by the matched pattern;

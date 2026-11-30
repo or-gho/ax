@@ -62,6 +62,8 @@ let match_path t path =
       let params =
         match Params.of_list captures with
         | Ok params -> params
+        (* Unreachable: [compile] rejects duplicate parameter names, so the
+           captures produced by [match_segments] are unique. *)
         | Error _ -> assert false
       in
       assert (Params.length params = t.param_count);

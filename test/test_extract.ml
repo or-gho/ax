@@ -64,6 +64,31 @@ let%expect_test "params extraction: int, string, opt, uuid" =
     int nonnumeric: Error(Invalid_format(params,uid,int,"not-a-uuid"))
     |}]
 
+let%expect_test "optional typed extractors: int_opt, uuid_opt" =
+  let ctx =
+    get_ctx "/u/42" "page=7&bad=" (rparams [ ("id", "42") ])
+  in
+  Printf.printf "params int_opt id: %s\n"
+    (show_opt string_of_int (Extract.Params.int_opt "id" ctx));
+  Printf.printf "params int_opt missing: %s\n"
+    (show_opt string_of_int (Extract.Params.int_opt "nope" ctx));
+  Printf.printf "params uuid_opt missing: %s\n"
+    (show_opt (fun s -> s) (Extract.Params.uuid_opt "nope" ctx));
+  Printf.printf "query int_opt page: %s\n"
+    (show_opt string_of_int (Extract.Query.int_opt "page" ctx));
+  Printf.printf "query int_opt missing: %s\n"
+    (show_opt string_of_int (Extract.Query.int_opt "nope" ctx));
+  Printf.printf "query int_opt bad: %s\n"
+    (show_opt string_of_int (Extract.Query.int_opt "bad" ctx));
+  [%expect {|
+    params int_opt id: Ok(Some 42)
+    params int_opt missing: Ok(None)
+    params uuid_opt missing: Ok(None)
+    query int_opt page: Ok(Some 7)
+    query int_opt missing: Ok(None)
+    query int_opt bad: Error(Invalid_format(query,bad,int,""))
+    |}]
+
 let%expect_test "query extraction with percent-decoding" =
   let ctx =
     get_ctx "/s" "page=2&name=alice%20smith&empty=&plus=a+b&flag"
@@ -100,11 +125,11 @@ let%expect_test "header extraction is case-insensitive" =
       (headers [ ("x-token", "abc123"); ("X-Other", "def") ])
       Body.empty Router.Params.empty
   in
-  Printf.printf "get x-token: %s\n" (show_str (Extract.Headers.get "x-token" ctx));
-  Printf.printf "get X-TOKEN: %s\n" (show_str (Extract.Headers.get "X-TOKEN" ctx));
-  Printf.printf "get missing: %s\n" (show_str (Extract.Headers.get "nope" ctx));
+  Printf.printf "get x-token: %s\n" (show_str (Extract.Headers.string "x-token" ctx));
+  Printf.printf "get X-TOKEN: %s\n" (show_str (Extract.Headers.string "X-TOKEN" ctx));
+  Printf.printf "get missing: %s\n" (show_str (Extract.Headers.string "nope" ctx));
   Printf.printf "get_opt missing: %s\n"
-    (show_opt_str (Extract.Headers.get_opt "nope" ctx));
+    (show_opt_str (Extract.Headers.string_opt "nope" ctx));
   [%expect {|
     get x-token: Ok(abc123)
     get X-TOKEN: Ok(abc123)
@@ -118,19 +143,19 @@ let%expect_test "cookie extraction parses Cookie header" =
       (headers [ ("cookie", "session=abc123; theme=dark; flag=") ])
       Body.empty Router.Params.empty
   in
-  Printf.printf "session: %s\n" (show_str (Extract.Cookies.get "session" ctx));
-  Printf.printf "theme: %s\n" (show_str (Extract.Cookies.get "theme" ctx));
-  Printf.printf "flag: %s\n" (show_str (Extract.Cookies.get "flag" ctx));
-  Printf.printf "missing: %s\n" (show_str (Extract.Cookies.get "nope" ctx));
+  Printf.printf "session: %s\n" (show_str (Extract.Cookies.string "session" ctx));
+  Printf.printf "theme: %s\n" (show_str (Extract.Cookies.string "theme" ctx));
+  Printf.printf "flag: %s\n" (show_str (Extract.Cookies.string "flag" ctx));
+  Printf.printf "missing: %s\n" (show_str (Extract.Cookies.string "nope" ctx));
   let nohdr = get_ctx "/" "" Router.Params.empty in
-  Printf.printf "no cookie header: %s\n" (show_str (Extract.Cookies.get "session" nohdr));
+  Printf.printf "no cookie header: %s\n" (show_str (Extract.Cookies.string "session" nohdr));
   let pct =
     mk_ctx Method.Get "/" ""
       (headers [ ("cookie", "a=%41%42; b=%ZZ") ])
       Body.empty Router.Params.empty
   in
-  Printf.printf "pct decoded: %s\n" (show_str (Extract.Cookies.get "a" pct));
-  Printf.printf "pct malformed: %s\n" (show_str (Extract.Cookies.get "b" pct));
+  Printf.printf "pct decoded: %s\n" (show_str (Extract.Cookies.string "a" pct));
+  Printf.printf "pct malformed: %s\n" (show_str (Extract.Cookies.string "b" pct));
   [%expect {|
     session: Ok(abc123)
     theme: Ok(dark)
@@ -265,7 +290,7 @@ let check_cookie_roundtrip pairs =
   List.iter
     (fun (k, _) ->
       let expected = List.assoc k pairs in
-      match Extract.Cookies.get k ctx with
+      match Extract.Cookies.string k ctx with
       | Ok v -> assert (v = expected)
       | Error _ -> assert false)
     pairs;
@@ -300,7 +325,7 @@ let check_malformed_safe bad =
     mk_ctx Method.Get "/" "" (headers [ ("cookie", "c=" ^ bad) ]) Body.empty
       Router.Params.empty
   in
-  (match Extract.Cookies.get "c" cctx with
+  (match Extract.Cookies.string "c" cctx with
    | Error (Extract.Extractor.Invalid_format { source = "cookies" }) -> ()
    | _ -> assert false);
   true

@@ -129,6 +129,8 @@ let lookup router method_ path =
       let params =
         match Params.of_list (List.rev caps) with
         | Ok params -> params
+        (* Unreachable: [Path_pattern.compile] rejects duplicate parameter
+           names, so the captured (name, value) pairs are unique. *)
         | Error _ -> assert false
       in
       assert (Params.length params = t.param_count);
