@@ -279,7 +279,7 @@ let%expect_test "radix_simple_oracle_equivalence" =
                let sres = Simple.add rs m pat i in
                let rres = Radix.add rr m pat i in
                match sres, rres with
-               | Error a, Error b -> assert (a = b)
+               | Error a, Error b -> assert (a = b); rr
                | Ok _, Ok r -> r
                | _ -> assert false)
              rr (List.mapi (fun i x -> (i, x)) routes)
