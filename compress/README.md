@@ -20,5 +20,5 @@ open Ax
 
 let app =
   App.create ()
-  |> fun a -> App.use a (Compress.make ~min_bytes:1024 ())
+  |> App.use (Compress.make ~min_bytes:1024 ())
 ```

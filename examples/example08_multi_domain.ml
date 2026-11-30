@@ -23,29 +23,20 @@ let () =
   in
   let app =
     App.create ()
-    |> fun a ->
-      App.use a
-        (Logger.make ~sink:(fun _ -> ignore (Atomic.fetch_and_add hits 1)) ())
-    |> fun a -> App.use a (Cors.make ())
-    |> fun a -> App.use a (request_counter ())
-    |> fun a -> App.use a auth
-    |> fun a -> App.get a "/profile" profile
+    |> App.use
+         (Logger.make ~sink:(fun _ -> ignore (Atomic.fetch_and_add hits 1)) ())
+    |> App.use (Cors.make ())
+    |> App.use (request_counter ())
+    |> App.use auth
+    |> App.get "/profile" profile
   in
   let headers =
-    match
-      Headers.of_list
-        [ ("authorization", "Bearer s3cret")
-        ; ("accept", "text/plain")
-        ]
-    with
-    | Ok h -> h
-    | Error e -> failwith e
+    Headers.of_list_exn
+      [ ("authorization", "Bearer s3cret")
+      ; ("accept", "text/plain")
+      ]
   in
-  let request () =
-    Request.make Method.Get
-      (Request.Target.make "/profile")
-      Version.Http11 headers Body.empty
-  in
+  let request () = Request.get "/profile" ~headers in
   let handle_n n =
     let ok = ref 0 in
     for _ = 1 to n do
@@ -56,11 +47,7 @@ let () =
   in
   let workers = min 4 (Domain.recommended_domain_count ()) in
   let per_worker = 250 in
-  let domains =
-    List.init workers (fun _ ->
-        (Domain.spawn[@alert "-unsafe_multidomain-do_not_spawn_domains"])
-          (fun () -> handle_n per_worker))
-  in
-  let total = List.fold_left ( + ) 0 (List.map Domain.join domains) in
+  let results = Io.Server.spawn_workers workers (fun () -> handle_n per_worker) in
+  let total = Array.fold_left ( + ) 0 results in
   Printf.printf "workers=%d requests=%d status200=%d log_events=%d\n"
     workers (workers * per_worker) total (Atomic.get hits)

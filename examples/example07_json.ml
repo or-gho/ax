@@ -17,22 +17,7 @@ let decode_user json =
   | Ok _ -> Error "expected a JSON object"
 
 let json_headers =
-  match Headers.of_list [ ("content-type", "application/json") ] with
-  | Ok h -> h
-  | Error e -> failwith e
-
-let extract_error = function
-  | Extract.Extractor.Missing_field { source; name } ->
-    Printf.sprintf "missing %s field %S" source name
-  | Extract.Extractor.Invalid_format
-      { source; name; expected; raw } ->
-    Printf.sprintf "invalid %s field %S: expected %s, got %S"
-      source name expected raw
-  | Extract.Extractor.Body_too_large { max_bytes; actual_bytes } ->
-    Printf.sprintf "body too large: %d > %d bytes" actual_bytes max_bytes
-  | Extract.Extractor.Malformed_json msg -> "malformed json: " ^ msg
-  | Extract.Extractor.Body_consumed { source } ->
-    Printf.sprintf "%s body already consumed" source
+  Headers.of_list_exn [ ("content-type", "application/json") ]
 
 let () =
   let create_user ctx =
@@ -52,10 +37,9 @@ let () =
     | Ok json ->
       Response.json ~status:Status.created
         (Yojson.Safe.to_string json)
-    | Error e ->
-      Response.text ~status:Status.bad_request (extract_error e)
+    | Error e -> Extract.error_response e
   in
-  let app = App.create () |> fun a -> App.post a "/users" create_user in
+  let app = App.create () |> App.post "/users" create_user in
   let show label resp =
     let body =
       match Body.take (Response.body resp) with Some s -> s | None -> "?"
@@ -64,24 +48,15 @@ let () =
       (Status.code (Response.status resp)) body
   in
   let post body =
-    Request.make Method.Post
-      (Request.Target.make "/users")
-      Version.Http11 json_headers (Body.of_bytes body)
+    Request.post "/users" ~headers:json_headers ~body:(Body.of_bytes body)
   in
   let post_with_rid body =
-    let hdrs =
-      match
-        Headers.of_list
-          [ ("content-type", "application/json")
-          ; ("x-request-id", "req-9")
-          ]
-      with
-      | Ok h -> h
-      | Error e -> failwith e
-    in
-    Request.make Method.Post
-      (Request.Target.make "/users")
-      Version.Http11 hdrs (Body.of_bytes body)
+    Request.post "/users"
+      ~headers:(Headers.of_list_exn
+                  [ ("content-type", "application/json")
+                  ; ("x-request-id", "req-9")
+                  ])
+      ~body:(Body.of_bytes body)
   in
   show "POST /users (valid)"
     (App.handle app (post_with_rid "{\"name\":\"ada\",\"age\":36}"));

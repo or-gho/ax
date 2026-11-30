@@ -29,7 +29,7 @@ let%expect_test "dispatch with path params and typed context keys" =
   let user_key = Context.create_key "user" in
   let req_key = Context.create_key "req-id" in
   let app =
-    App.get app "/users/:id"
+    App.get "/users/:id"
       (fun ctx ->
         let id = match Context.param ctx "id" with Some s -> s | None -> "?" in
         let ctx = Context.set ctx user_key ("u-" ^ id) in
@@ -38,6 +38,7 @@ let%expect_test "dispatch with path params and typed context keys" =
         let rid = match Context.get ctx req_key with Some s -> s | None -> "?" in
         Response.make Status.ok Headers.empty
           (Body.of_bytes (Printf.sprintf "id=%s user=%s rid=%s" id user rid)))
+      app
   in
   let resp = App.handle app (mk_request Method.Get "/users/42") in
   Printf.printf "status=%d body=%S\n" (status_code resp) (body_string resp);
@@ -74,8 +75,8 @@ let%expect_test "middleware onion order" =
 
 let%expect_test "404 and 405 responses" =
   let app = App.create () in
-  let app = App.get app "/only-get" (fun _ -> Response.make Status.ok Headers.empty Body.empty) in
-  let app = App.post app "/only-get" (fun _ -> Response.make Status.ok Headers.empty Body.empty) in
+  let app = App.get "/only-get" (fun _ -> Response.make Status.ok Headers.empty Body.empty) app in
+  let app = App.post "/only-get" (fun _ -> Response.make Status.ok Headers.empty Body.empty) app in
   let r404 = App.handle app (mk_request Method.Get "/missing") in
   let r405 = App.handle app (mk_request Method.Put "/only-get") in
   Printf.printf "404=%d 405=%d allow=%S\n" (status_code r404) (status_code r405)
@@ -85,8 +86,7 @@ let%expect_test "404 and 405 responses" =
 let%expect_test "uncaught handler exception becomes 500" =
   let app = App.create () in
   let app =
-    App.get app "/boom"
-      (fun _ -> raise (Failure "handler exploded"))
+    App.get "/boom" (fun _ -> raise (Failure "handler exploded")) app
   in
   let resp = App.handle app (mk_request Method.Get "/boom") in
   Printf.printf "status=%d body=%S\n" (status_code resp) (body_string resp);
@@ -120,9 +120,9 @@ let%expect_test "total response invariant: handle never raises, status always va
        (QCheck.pair gen_method gen_path)
        (fun (m, path) ->
          let app = App.create () in
-         let app = App.get app "/users/:id" (fun _ -> Response.make Status.ok Headers.empty Body.empty) in
-         let app = App.post app "/submit" (fun _ -> Response.make Status.created Headers.empty Body.empty) in
-         let app = App.get app "/boom" (fun _ -> raise Not_found) in
+         let app = App.get "/users/:id" (fun _ -> Response.make Status.ok Headers.empty Body.empty) app in
+         let app = App.post "/submit" (fun _ -> Response.make Status.created Headers.empty Body.empty) app in
+         let app = App.get "/boom" (fun _ -> raise Not_found) app in
          let resp = App.handle app (mk_request m path) in
          let code = status_code resp in
          code >= 100 && code <= 599));
@@ -162,8 +162,9 @@ let%expect_test "unmatched routes never invoke the handler" =
          let calls = ref 0 in
          let app = App.create () in
          let app =
-           App.get app "/r/:p"
+           App.get "/r/:p"
              (fun _ -> incr calls; Response.make Status.ok Headers.empty Body.empty)
+             app
          in
          let (m, path) =
            if kind mod 2 = 0 then

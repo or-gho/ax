@@ -42,13 +42,11 @@
 open Ax
 
 let () =
-  let app = App.create () in
   let app =
-    App.use app (Logger.make ~sink:(fun _ -> ()) ())
-    |> fun a -> App.use a (Cors.make ())
-  in
-  let app =
-    App.get app "/hello/:name" (fun ctx ->
+    App.create ()
+    |> App.use (Logger.make ~sink:(fun _ -> ()) ())
+    |> App.use (Cors.make ())
+    |> App.get "/hello/:name" (fun ctx ->
         let name =
           match Extract.Params.string "name" ctx with
           | Ok s -> s
@@ -57,11 +55,7 @@ let () =
         Response.make Status.ok Headers.empty
           (Body.of_bytes ("hello " ^ name)))
   in
-  let req =
-    Request.make Method.Get
-      (Request.Target.make "/hello/world")
-      Version.Http11 Headers.empty Body.empty
-  in
+  let req = Request.get "/hello/world" in
   let resp = App.handle app req in
   assert (Status.code (Response.status resp) = 200)
 ```

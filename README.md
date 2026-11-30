@@ -124,13 +124,11 @@ A box has "descended" once its Children section is filled in. Each child then ge
 open Ax
 
 let () =
-  let app = App.create () in
   let app =
-    App.use app (Logger.make ~sink:print_endline ())
-    |> fun a -> App.use a (Cors.make ())
-  in
-  let app =
-    App.get app "/users/:id" (fun ctx ->
+    App.create ()
+    |> App.use (Logger.make ~sink:print_endline ())
+    |> App.use (Cors.make ())
+    |> App.get "/users/:id" (fun ctx ->
         (* Combine path params and query with extractor combinators. *)
         let extract ctx =
           Extract.run
@@ -146,11 +144,7 @@ let () =
             (Printf.sprintf "user %s page %d" id page)
         | Error _ -> Response.text ~status:Status.bad_request "bad request")
   in
-  let req =
-    Request.make Method.Get
-      (Request.Target.make "/users/42" ~query:"page=2")
-      Version.Http11 Headers.empty Body.empty
-  in
+  let req = Request.get "/users/42" ~query:"page=2" in
   let resp = App.handle app req in
   assert (Status.code (Response.status resp) = 200);
   let config = { Config.default with port = 0 } in

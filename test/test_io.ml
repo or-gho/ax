@@ -6,15 +6,16 @@ open Ax_types
 let mk_app () =
   let app = App.create () in
   let app =
-    App.get app "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "pong"))
+    App.get "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "pong")) app
   in
   let app =
-    App.get app "/users/:id"
+    App.get "/users/:id"
       (fun ctx ->
         let id =
           match Context.param ctx "id" with Some s -> s | None -> "?"
         in
         Response.make Status.ok Headers.empty (Body.of_bytes ("user=" ^ id)))
+      app
   in
   app
 

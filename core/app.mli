@@ -5,12 +5,14 @@ val create : unit -> t
     the route table is a persistent [Router.Radix.t] snapshot shared safely
     across worker domains. *)
 
-val use : t -> Middleware.t -> t
-val get : t -> string -> Handler.t -> t
-val post : t -> string -> Handler.t -> t
-val put : t -> string -> Handler.t -> t
-val delete : t -> string -> Handler.t -> t
-val route : t -> Ax_types.Method.t -> string -> Handler.t -> t
+val use : Middleware.t -> t -> t
+val get : string -> Handler.t -> t -> t
+val post : string -> Handler.t -> t -> t
+val put : string -> Handler.t -> t -> t
+val delete : string -> Handler.t -> t -> t
+val route : Ax_types.Method.t -> string -> Handler.t -> t -> t
+(** Builders are [t]-last so apps compose with [|>]:
+    [App.create () |> App.get "/" h |> App.use mw]. *)
 
 val handle : t -> Ax_types.Request.t -> Ax_types.Response.t
 (** Dispatch airlock:

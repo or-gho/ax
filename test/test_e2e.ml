@@ -23,11 +23,11 @@ let build_app sink =
     else Error (Response.make Status.unauthorized Headers.empty (Body.of_bytes "no"))
   in
   let app = App.create () in
-  let app = App.use app (Logger.make ~sink ()) in
-  let app = App.use app (Cors.make ()) in
-  let app = App.use app (Auth.bearer ~key ~verify) in
+  let app = App.use (Logger.make ~sink ()) app in
+  let app = App.use (Cors.make ()) app in
+  let app = App.use (Auth.bearer ~key ~verify) app in
   let app =
-    App.get app "/items/:id" (fun ctx ->
+    App.get "/items/:id" (fun ctx ->
         let id =
           match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
         in
@@ -40,15 +40,17 @@ let build_app sink =
         Response.make Status.ok Headers.empty
           (Body.of_bytes
              (Printf.sprintf "id=%s count=%d who=%s" id count who)))
+      app
   in
   let app =
-    App.post app "/echo" (fun ctx ->
+    App.post "/echo" (fun ctx ->
         match Extract.Json.json (fun s -> Ok s) ctx with
         | Ok s -> Response.make Status.ok Headers.empty (Body.of_bytes ("echo:" ^ s))
         | Error (Extract.Extractor.Malformed_json _) ->
           Response.make Status.bad_request Headers.empty (Body.of_bytes "bad:malformed")
         | Error _ ->
           Response.make Status.bad_request Headers.empty (Body.of_bytes "bad:invalid"))
+      app
   in
   app, key
 

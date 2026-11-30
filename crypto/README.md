@@ -22,9 +22,8 @@ let secret = Ax_crypto.Signed_cookie.secret_of_string "0123456789abcdef012345678
 
 let app =
   App.create ()
-  |> fun a -> App.use a (Ax_crypto.Csrf.make ())
-  |> fun a ->
-  App.get a "/me" (fun ctx ->
+  |> App.use (Ax_crypto.Csrf.make ())
+  |> App.get "/me" (fun ctx ->
       match Extract.run (Ax_crypto.Signed_cookie.extract ~secret "session") ctx with
       | Ok user_id -> Response.text ("user " ^ user_id)
       | Error _ -> Response.text ~status:Status.unauthorized "login required")

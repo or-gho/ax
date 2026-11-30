@@ -18,8 +18,7 @@ open Ax
 
 let app =
   App.create ()
-  |> fun a ->
-  App.post a "/greet" (fun ctx ->
+  |> App.post "/greet" (fun ctx ->
       match Extract.run
           (Ax_yojson.body (function
              | `Assoc [ ("name", `String name) ] -> Ok name

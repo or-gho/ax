@@ -1,15 +1,9 @@
 open Ax
 
-let headers fields =
-  match Headers.of_list fields with
-  | Ok h -> h
-  | Error e -> failwith e
-
 let () =
   let app =
     App.create ()
-    |> fun a ->
-    App.get a "/search" (fun ctx ->
+    |> App.get "/search" (fun ctx ->
         let open Extract in
         let ext =
           (let*) (Query.int "page") (fun page ->
@@ -21,10 +15,8 @@ let () =
           let q_str = match q with Some s -> s | None -> "" in
           Response.text
             (Printf.sprintf "page=%d q=%s" page q_str)
-        | Error _ ->
-          Response.text ~status:Status.bad_request "bad query")
-    |> fun a ->
-    App.get a "/prefs" (fun ctx ->
+        | Error e -> Extract.error_response e)
+    |> App.get "/prefs" (fun ctx ->
         let open Extract in
         let ext =
           (let*) (Cookies.get "session") (fun session ->
@@ -40,13 +32,6 @@ let () =
         | Error _ ->
           Response.text ~status:Status.unauthorized "missing session")
   in
-  let req ?query ?hdrs path =
-    let hdrs = match hdrs with Some h -> h | None -> Headers.empty in
-    let query = match query with Some q -> q | None -> "" in
-    Request.make Method.Get
-      (Request.Target.make path ~query)
-      Version.Http11 hdrs Body.empty
-  in
   let show label resp =
     let body =
       match Body.take (Response.body resp) with Some s -> s | None -> "?"
@@ -55,16 +40,15 @@ let () =
       (Status.code (Response.status resp)) body
   in
   show "GET /search?page=2&q=ax"
-    (App.handle app
-       (req ~query:"page=2&q=ax" ~hdrs:Headers.empty "/search"));
+    (App.handle app (Request.get "/search" ~query:"page=2&q=ax"));
   show "GET /search?page=abc (400)"
-    (App.handle app (req ~query:"page=abc" ~hdrs:Headers.empty "/search"));
+    (App.handle app (Request.get "/search" ~query:"page=abc"));
   show "GET /prefs (cookie+hdr)"
     (App.handle app
-       (req ~hdrs:(headers
-                     [ ("cookie", "session=abc123")
-                     ; ("x-theme", "dark")
-                     ])
-          "/prefs"));
+       (Request.get "/prefs"
+          ~headers:(Headers.of_list_exn
+                      [ ("cookie", "session=abc123")
+                      ; ("x-theme", "dark")
+                      ])));
   show "GET /prefs (no cookie, 401)"
-    (App.handle app (req ~hdrs:Headers.empty "/prefs"))
+    (App.handle app (Request.get "/prefs"))

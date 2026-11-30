@@ -102,10 +102,9 @@ let bench_serialize () =
 let bench_pipeline () =
   let app =
     App.create ()
-    |> fun a -> App.use a (Logger.make ~sink:(fun _ -> ()) ())
-    |> fun a -> App.use a (Cors.make ())
-    |> fun a ->
-    App.get a "/api/v1/users/:id" (fun ctx ->
+    |> App.use (Logger.make ~sink:(fun _ -> ()) ())
+    |> App.use (Cors.make ())
+    |> App.get "/api/v1/users/:id" (fun ctx ->
         let id =
           match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
         in
@@ -116,11 +115,8 @@ let bench_pipeline () =
           (Printf.sprintf "{\"id\":\"%s\",\"page\":%d,\"ok\":true}" id page))
   in
   let req =
-    Request.make Method.Get
-      (Request.Target.make "/api/v1/users/42" ~query:"page=3")
-      Version.Http11
-        (match Headers.of_list [ ("host", "x") ] with Ok h -> h | Error _ -> assert false)
-      Body.empty
+    Request.get "/api/v1/users/42" ~query:"page=3"
+      ~headers:(Headers.of_list_exn [ ("host", "x") ])
   in
   Bench_harness.measure "pipeline.app_handle" ~warmup:10_000 ~iters:micro_iters
     (fun () -> ignore (App.handle app req))
@@ -170,8 +166,7 @@ let bench_tcp () =
     let port = Io.Listener.port lst in
     let app =
       App.create ()
-      |> fun a ->
-      App.get a "/items/:id" (fun ctx ->
+      |> App.get "/items/:id" (fun ctx ->
           let id =
             match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
           in
@@ -261,8 +256,7 @@ let bench_tcp_concurrent () =
   in
   let app =
     App.create ()
-    |> fun a ->
-    App.get a "/items/:id" (fun ctx ->
+    |> App.get "/items/:id" (fun ctx ->
         let id =
           match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
         in

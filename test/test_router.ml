@@ -296,7 +296,7 @@ let%expect_test "radix_simple_oracle_equivalence" =
 let%expect_test "radix router plugs into core app" =
   let app = Core.App.create () in
   let app =
-    Core.App.get app "/users/:id" (fun ctx ->
+    Core.App.get "/users/:id" (fun ctx ->
         let id =
           match Core.Context.param ctx "id" with
           | Some s -> s
@@ -304,10 +304,11 @@ let%expect_test "radix router plugs into core app" =
         in
         Response.make Status.ok Headers.empty
           (Body.of_bytes (Printf.sprintf "user=%s" id)))
+      app
   in
   let req path =
     Request.make Method.Get
-      (Request.Target.make path ~query:"")
+      (Request.Target.make path)
       Version.Http11 Headers.empty Body.empty
   in
   let show resp =

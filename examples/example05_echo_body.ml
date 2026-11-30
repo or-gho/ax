@@ -3,16 +3,13 @@ open Ax
 let () =
   let app =
     App.create ()
-    |> fun a ->
-    App.post a "/echo" (fun ctx ->
+    |> App.post "/echo" (fun ctx ->
         match Extract.Body.raw ctx with
         | Ok s ->
           Response.text ~status:Status.accepted s
             |> Response.with_header "x-echo" "yes"
-        | Error _ ->
-          Response.text ~status:Status.bad_request "unreadable body")
-    |> fun a ->
-    App.get a "/agent" (fun ctx ->
+        | Error e -> Extract.error_response e)
+    |> App.get "/agent" (fun ctx ->
         let ua =
           match Extract.Headers.get "user-agent" ctx with
           | Ok s -> s
@@ -23,19 +20,12 @@ let () =
                          ua (match cl with Some v -> v | None -> "none")))
   in
   let post_echo body =
-    let hdrs =
-      match
-        Headers.of_list
-          [ ("content-type", "text/plain")
-          ; ("x-custom", "abc")
-          ]
-      with
-      | Ok h -> h
-      | Error e -> failwith e
-    in
-    Request.make Method.Post
-      (Request.Target.make "/echo")
-      Version.Http11 hdrs (Body.of_bytes body)
+    Request.post "/echo"
+      ~headers:(Headers.of_list_exn
+                  [ ("content-type", "text/plain")
+                  ; ("x-custom", "abc")
+                  ])
+      ~body:(Body.of_bytes body)
   in
   let resp = App.handle app (post_echo "hello ax") in
   let body =
@@ -47,16 +37,11 @@ let () =
      | Some v -> v
      | None -> "<absent>");
   assert (Status.code (Response.status resp) = 202);
-  let req =
-    Request.make Method.Get
-      (Request.Target.make "/agent")
-      Version.Http11
-      (match Headers.of_list [ ("user-agent", "example/1.0") ] with
-       | Ok h -> h
-       | Error e -> failwith e)
-      Body.empty
+  let resp2 =
+    App.handle app
+      (Request.get "/agent"
+         ~headers:(Headers.of_list_exn [ ("user-agent", "example/1.0") ]))
   in
-  let resp2 = App.handle app req in
   let body2 =
     match Body.take (Response.body resp2) with Some s -> s | None -> "?"
   in

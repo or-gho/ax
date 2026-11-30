@@ -52,23 +52,20 @@ let () =
   let tracer name (next : Handler.t) : Handler.t =
     fun ctx -> Printf.printf "enter %s\n%!" name; next ctx
   in
-  let app = App.use app (tracer "auth") in
-  let app = App.use app (tracer "log") in
+  let app = App.use (tracer "auth") app in
+  let app = App.use (tracer "log") app in
   let app =
-    App.get app "/hello/:name"
+    App.get "/hello/:name"
       (fun ctx ->
         let name = match Context.param ctx "name" with Some n -> n | None -> "?" in
         let ctx = Context.set ctx user_key name in
         let user = match Context.get ctx user_key with Some u -> u | None -> "?" in
         Response.make Status.ok Headers.empty
           (Body.of_bytes (Printf.sprintf "hello %s (%s)" name user)))
+      app
   in
 
-  let req =
-    Request.make Method.Get
-      (Request.Target.make "/hello/bob")
-      Version.Http11 Headers.empty Body.empty
-  in
+  let req = Request.get "/hello/bob" in
   let resp = App.handle app req in
   assert (Status.code (Response.status resp) = 200);
 

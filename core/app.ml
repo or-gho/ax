@@ -9,21 +9,21 @@ let create () =
      without locks. *)
   { routes = Router.Radix.create (); middlewares = [] }
 
-let use t middleware =
+let use middleware t =
   { t with middlewares = t.middlewares @ [ middleware ] }
 
-let route t m path handler =
+let route m path handler t =
   (match Router.Radix.add t.routes m path handler with
    | Ok routes -> { t with routes }
    | Error msg -> invalid_arg msg)
 
-let get t path handler = route t Ax_types.Method.Get path handler
+let get path handler t = route Ax_types.Method.Get path handler t
 
-let post t path handler = route t Ax_types.Method.Post path handler
+let post path handler t = route Ax_types.Method.Post path handler t
 
-let put t path handler = route t Ax_types.Method.Put path handler
+let put path handler t = route Ax_types.Method.Put path handler t
 
-let delete t path handler = route t Ax_types.Method.Delete path handler
+let delete path handler t = route Ax_types.Method.Delete path handler t
 
 let dispatch t handler params req =
   let ctx = Context.create req params in
