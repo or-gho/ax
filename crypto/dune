@@ -6,4 +6,4 @@
 (mdx
  (package ax-crypto)
  (files README.md)
- (libraries ax ax_crypto myframework core ax_types router extract middleware io http1 unix))
+ (libraries ax ax_crypto core ax_types router extract middleware io http1 unix))

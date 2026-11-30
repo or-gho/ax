@@ -4,9 +4,15 @@ let get ctx = Core.Context.get ctx key
 
 let counter = Atomic.make 0
 
+(* Immutable startup prefix (pid ^ time) + domain-safe atomic counter: no
+   per-request PRNG state, so the default generator stays portable. *)
+let boot_prefix =
+  let t = int_of_float (Unix.gettimeofday () *. 1000.) in
+  Printf.sprintf "%04x" ((Unix.getpid () lxor t) land 0xffff)
+
 let generate_id () =
   let n = Atomic.fetch_and_add counter 1 in
-  Printf.sprintf "req-%x-%08x" n (Random.bits ())
+  Printf.sprintf "req-%s-%x" boot_prefix n
 
 (* Safe printable token: 1..128 chars, all in ASCII 33..126 (no CTLs,
    whitespace, or DEL) — safe to echo into a response header. *)

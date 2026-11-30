@@ -17,7 +17,7 @@
 **Outputs:** Test results and coverage reports
 
 **Depends on:**
-- All framework boxes (`io/`, `http1/`, `core/`, `router/`, `middleware/`, `extract/`, `myframework`)
+- All framework boxes (`io/`, `http1/`, `core/`, `router/`, `middleware/`, `extract/`, `lib/`)
 - Testing framework (e.g., QCheck, Alcotest, etc.)
 
 **Depended on by:** CI/CD pipeline

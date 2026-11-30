@@ -13,7 +13,7 @@ Sockets, byte parsing, wire formats, or knowing which router implementation is u
 `Request` (from `types/`) → `Response` (from `types/`). Registers routes against the router interface.
 
 ## Depends on / Depended on by
-Depends on: `types/` and `router/` interface only. Depended on by: `io/`, `middleware/`, `extract/`, `myframework/`.
+Depends on: `types/` and `router/` interface only. Depended on by: `io/`, `middleware/`, `extract/`, `lib/` (`ax`).
 
 ## Invariants
 - Every request produces exactly one response, even when a handler fails.

@@ -13,7 +13,7 @@ HTTP parsing or serialization, HTTP-semantic decisions, routing, middleware, or 
 Socket byte streams → incremental `http1/` parse entry; serialized response bytes from the `http1/` serialize entry → socket writes. A completed `Request` → exactly one direct-style `core/` entry point (`Request -> Response`), with the resulting `Response` passed to the `http1/` serialize entry.
 
 ## Depends on / Depended on by
-Depends on: `http1/` (one incremental parse entry and one response serialize entry), `core/` (one direct-style request-to-response entry point), and the platform/runtime socket and event facilities. Depended on by: `myframework/`, which wires `io/` to `core/`.
+Depends on: `http1/` (one incremental parse entry and one response serialize entry), `core/` (one direct-style request-to-response entry point), and the platform/runtime socket and event facilities. Depended on by: `lib/` (`ax`), which wires `io/` to `core/`.
 
 ## Invariants
 - `io/` interprets no HTTP semantics; it drives byte transfer, parser progress, and connection state only.

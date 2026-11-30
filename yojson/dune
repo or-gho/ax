@@ -6,4 +6,4 @@
 (mdx
  (package ax-yojson)
  (files README.md)
- (libraries ax ax_yojson yojson myframework core ax_types router extract middleware io http1 unix))
+ (libraries ax ax_yojson yojson core ax_types router extract middleware io http1 unix))

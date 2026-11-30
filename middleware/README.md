@@ -24,7 +24,7 @@
 - `types/` (for `Request`, `Response`, `Headers`, `Method`, and `Status`)
 
 **Depended on by:**
-- `myframework/` (public re-export and server wiring)
+- `lib/` (public `ax` facade re-export)
 - User applications through the public `Middleware` API
 
 **Invariants:**
@@ -44,8 +44,6 @@
 
 ```ocaml
 open Ax_types
-module MW = Middleware
-open Core
 
 let headers l =
   match Headers.of_list l with Ok h -> h | Error e -> failwith e
@@ -63,7 +61,7 @@ let () =
       (headers [ ("origin", "https://example.com") ])
       (Body.of_string big_body)
   in
-  let ctx = Context.create req (params []) in
+  let ctx = Core.Context.create req (params []) in
   let handler _ctx =
     Response.make
       Status.ok
@@ -71,11 +69,12 @@ let () =
       (Body.of_string big_body)
   in
   let corsed =
-    MW.Cors.make
-      ~config:{ MW.Cors.default with allowed_origins = [ "https://example.com" ] }
+    Middleware.Cors.make
+      ~config:{ Middleware.Cors.default with
+                allowed_origins = [ "https://example.com" ] }
       ()
   in
-  let logged = MW.Logger.make ~sink:(fun _ -> ()) () in
+  let logged = Middleware.Logger.make ~sink:(fun _ -> ()) () in
   let app = Core.Middleware.chain [ corsed; logged ] handler in
   let resp = app ctx in
   let opt = function Some s -> s | None -> "<none>" in
@@ -96,10 +95,10 @@ let () =
   let app =
     Core.Middleware.chain
       [
-        Ax.Recover.default;
-        Ax.Request_id.default;
-        Ax.Security_headers.default;
-        Ax.Static.serve ~prefix:"/assets" ~root:"/nonexistent-ax-public";
+        Middleware.Recover.default;
+        Middleware.Request_id.default;
+        Middleware.Security_headers.default;
+        Middleware.Static.serve ~prefix:"/assets" ~root:"/nonexistent-ax-public";
       ]
       handler
   in
