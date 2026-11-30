@@ -37,6 +37,9 @@ val get : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
 val post : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
 val put : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
 val delete : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
+val patch : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
+val head : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
+val options : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
 (** Smart constructors for in-memory requests: [Version.Http11], empty
     headers/body by default. Intended for tests and examples driving
     [Core.App.handle] directly. *)

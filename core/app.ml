@@ -25,6 +25,12 @@ let put path handler t = route Ax_types.Method.Put path handler t
 
 let delete path handler t = route Ax_types.Method.Delete path handler t
 
+let patch path handler t = route Ax_types.Method.Patch path handler t
+
+let head path handler t = route Ax_types.Method.Head path handler t
+
+let options path handler t = route Ax_types.Method.Options path handler t
+
 let dispatch t handler params req =
   let ctx = Context.create req params in
   let responder =

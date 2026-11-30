@@ -5,6 +5,7 @@ let make ?version status headers body =
 
 let version t = t.version
 let status t = t.status
+let status_code t = Status.code t.status
 let headers t = t.headers
 let body t = t.body
 

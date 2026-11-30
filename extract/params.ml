@@ -5,18 +5,18 @@ let string name ctx =
 
 let string_opt name ctx = Ok (Core.Context.param ctx name)
 
-let parse_int source name raw =
-  match (try Ok (int_of_string raw) with _ -> Error ()) with
-  | Ok n -> Ok n
-  | Error () ->
-    Error
-      (Extractor.Invalid_format
-         { source; name; expected = "int"; raw })
-
 let int name ctx =
   match string name ctx with
   | Error e -> Error e
-  | Ok raw -> parse_int "params" name raw
+  | Ok raw -> Internal.parse_int ~source:"params" name raw
+
+let int_opt name ctx =
+  match Core.Context.param ctx name with
+  | None -> Ok None
+  | Some raw ->
+    match Internal.parse_int ~source:"params" name raw with
+    | Ok n -> Ok (Some n)
+    | Error e -> Error e
 
 let is_hex c =
   (c >= '0' && c <= '9')
@@ -31,12 +31,22 @@ let is_uuid s =
   in
   n = 36 && (let rec go i = i = n || (ok i && go (i + 1)) in go 0)
 
+let check_uuid name raw =
+  if is_uuid raw then Ok raw
+  else
+    Error
+      (Extractor.Invalid_format
+         { source = "params"; name; expected = "uuid"; raw })
+
 let uuid name ctx =
   match string name ctx with
   | Error e -> Error e
-  | Ok raw ->
-    if is_uuid raw then Ok raw
-    else
-      Error
-        (Extractor.Invalid_format
-           { source = "params"; name; expected = "uuid"; raw })
+  | Ok raw -> check_uuid name raw
+
+let uuid_opt name ctx =
+  match Core.Context.param ctx name with
+  | None -> Ok None
+  | Some raw ->
+    match check_uuid name raw with
+    | Ok v -> Ok (Some v)
+    | Error e -> Error e

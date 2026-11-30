@@ -64,6 +64,64 @@ let%expect_test "params extraction: int, string, opt, uuid" =
     int nonnumeric: Error(Invalid_format(params,uid,int,"not-a-uuid"))
     |}]
 
+let%expect_test "optional typed extractors: int_opt, uuid_opt" =
+  let ctx =
+    get_ctx "/u/42" "page=7&bad=" (rparams [ ("id", "42") ])
+  in
+  Printf.printf "params int_opt id: %s\n"
+    (show_opt string_of_int (Extract.Params.int_opt "id" ctx));
+  Printf.printf "params int_opt missing: %s\n"
+    (show_opt string_of_int (Extract.Params.int_opt "nope" ctx));
+  Printf.printf "params uuid_opt missing: %s\n"
+    (show_opt (fun s -> s) (Extract.Params.uuid_opt "nope" ctx));
+  Printf.printf "query int_opt page: %s\n"
+    (show_opt string_of_int (Extract.Query.int_opt "page" ctx));
+  Printf.printf "query int_opt missing: %s\n"
+    (show_opt string_of_int (Extract.Query.int_opt "nope" ctx));
+  Printf.printf "query int_opt bad: %s\n"
+    (show_opt string_of_int (Extract.Query.int_opt "bad" ctx));
+  [%expect {|
+    params int_opt id: Ok(Some 42)
+    params int_opt missing: Ok(None)
+    params uuid_opt missing: Ok(None)
+    query int_opt page: Ok(Some 7)
+    query int_opt missing: Ok(None)
+    query int_opt bad: Error(Invalid_format(query,bad,int,""))
+    |}]
+
+let%expect_test "Extract.handle collapses run/match boilerplate" =
+  let ctx = get_ctx "/u/1" "page=2" Router.Params.empty in
+  let body_of r =
+    match Body.take (Response.body r) with Some s -> s | None -> "<taken>"
+  in
+  let ok =
+    Extract.handle (Extract.Query.int "page")
+      (fun page _ -> Response.text (Printf.sprintf "page=%d" page))
+      ctx
+  in
+  Printf.printf "ok: %d %s\n" (Response.status_code ok) (body_of ok);
+  let missing =
+    Extract.handle (Extract.Query.int "missing")
+      (fun _ _ -> Response.text "unreachable")
+      ctx
+  in
+  Printf.printf "missing: %d %s\n"
+    (Response.status_code missing) (body_of missing);
+  let custom =
+    Extract.handle
+      ~on_error:(fun _ -> Response.text ~status:Status.payload_too_large "teapot")
+      (Extract.Query.int "missing")
+      (fun _ _ -> Response.text "unreachable")
+      ctx
+  in
+  Printf.printf "custom: %d %s\n"
+    (Response.status_code custom) (body_of custom);
+  [%expect {|
+    ok: 200 page=2
+    missing: 400 query: missing field "missing"
+    custom: 413 teapot
+    |}]
+
 let%expect_test "query extraction with percent-decoding" =
   let ctx =
     get_ctx "/s" "page=2&name=alice%20smith&empty=&plus=a+b&flag"

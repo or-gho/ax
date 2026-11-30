@@ -11,6 +11,14 @@ let error_response e =
   in
   Ax_types.Response.text ~status (Extractor.to_string e)
 
+let handle ?on_error extract k ctx =
+  let on_error =
+    match on_error with Some f -> f | None -> error_response
+  in
+  match run extract ctx with
+  | Ok v -> k v ctx
+  | Error e -> on_error e
+
 module Extractor = Extractor
 module Params = Params
 module Query = Query

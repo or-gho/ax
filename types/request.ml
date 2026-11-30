@@ -67,6 +67,15 @@ let put ?query ?headers ?body path =
 let delete ?query ?headers ?body path =
   request Method.Delete ?query ?headers ?body path
 
+let patch ?query ?headers ?body path =
+  request Method.Patch ?query ?headers ?body path
+
+let head ?query ?headers ?body path =
+  request Method.Head ?query ?headers ?body path
+
+let options ?query ?headers ?body path =
+  request Method.Options ?query ?headers ?body path
+
 let method_ t = t.meth
 let target t = t.target
 let version t = t.version

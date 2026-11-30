@@ -5,7 +5,7 @@ open Ax_types
 
 let mk_request m path =
   Request.make m
-    (Request.Target.make path ~query:"")
+    (Request.Target.make path)
     Version.Http11 Headers.empty Body.empty
 
 let empty_params =
@@ -91,6 +91,48 @@ let%expect_test "uncaught handler exception becomes 500" =
   let resp = App.handle app (mk_request Method.Get "/boom") in
   Printf.printf "status=%d body=%S\n" (status_code resp) (body_string resp);
   [%expect {|status=500 body="500 Internal Server Error"|}]
+
+let%expect_test "patch/head/options routes and request constructors" =
+  let app =
+    App.create ()
+    |> App.patch "/p" (fun _ -> Response.text "patched")
+    |> App.head "/h" (fun _ -> Response.text "headed")
+    |> App.options "/o" (fun _ -> Response.text "opts")
+  in
+  let show label req =
+    let resp = App.handle app req in
+    Printf.printf "%s: %d %s\n" label (status_code resp) (body_string resp)
+  in
+  show "PATCH /p" (Request.patch "/p");
+  show "HEAD /h" (Request.head "/h");
+  show "OPTIONS /o" (Request.options "/o");
+  show "GET /p (405)" (Request.get "/p");
+  [%expect {|
+    PATCH /p: 200 patched
+    HEAD /h: 200 headed
+    OPTIONS /o: 200 opts
+    GET /p (405): 405 405 Method Not Allowed
+    |}]
+
+let%expect_test "create_key stamps unique across worker domains" =
+  let per_worker = 50 in
+  let groups =
+    Io.Server.spawn_workers 4 (fun () ->
+        List.init per_worker (fun i -> Context.create_key (string_of_int i)))
+  in
+  let keys = List.concat (Array.to_list groups) in
+  let indexed = List.mapi (fun i k -> (i, k)) keys in
+  let ctx =
+    List.fold_left
+      (fun c (i, k) -> Context.set c k i)
+      (Context.create (mk_request Method.Get "/") empty_params)
+      indexed
+  in
+  let all_ok =
+    List.for_all (fun (i, k) -> Context.get ctx k = Some i) indexed
+  in
+  Printf.printf "keys=%d all_unique=%b\n" (List.length keys) all_ok;
+  [%expect {|keys=200 all_unique=true|}]
 
 (* ---------- QCheck generators ---------- *)
 

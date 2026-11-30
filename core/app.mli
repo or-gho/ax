@@ -10,6 +10,9 @@ val get : string -> Handler.t -> t -> t
 val post : string -> Handler.t -> t -> t
 val put : string -> Handler.t -> t -> t
 val delete : string -> Handler.t -> t -> t
+val patch : string -> Handler.t -> t -> t
+val head : string -> Handler.t -> t -> t
+val options : string -> Handler.t -> t -> t
 val route : Ax_types.Method.t -> string -> Handler.t -> t -> t
 (** Builders are [t]-last so apps compose with [|>]:
     [App.create () |> App.get "/" h |> App.use mw]. *)
