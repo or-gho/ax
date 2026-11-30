@@ -3,7 +3,8 @@
 **Purpose:** Optional independent wrappers that transform handlers to add functionality like CORS, logging, auth.
 
 **Owns:**
-- Concrete middleware wrappers: `cors`, `logger`, `auth`
+- Concrete middleware wrappers: `cors`, `logger`, `auth`, `recover`,
+  `request_id`, `security_headers`, `static`
 - Per-middleware configuration records
 - Documentation of each wrapper's pre-handler and post-handler behavior
 
@@ -36,6 +37,10 @@
 - `cors/` - CORS middleware
 - `logger/` - Request logging middleware
 - `auth/` - Authentication middleware
+- `recover/` - unhandled-exception guard (500 safety net)
+- `request_id/` - `X-Request-Id` correlation
+- `security_headers/` - safe default security headers
+- `static/` - hardened directory file server
 
 ```ocaml
 open Ax_types
@@ -77,6 +82,41 @@ let () =
   Printf.printf "status=%d cors=%s\n"
     (Status.code (Response.status resp))
     (opt (Headers.get (Response.headers resp) "access-control-allow-origin"))
+```
+
+Production batteries compose the same way — `Recover` outermost so it sees
+handler exceptions, `Request_id` early for correlation, `Security_headers` and
+`Static` decorating responses:
+
+```ocaml
+open Ax_types
+
+let () =
+  let handler _ctx = Response.text "ok" in
+  let app =
+    Core.Middleware.chain
+      [
+        Ax.Recover.default;
+        Ax.Request_id.default;
+        Ax.Security_headers.default;
+        Ax.Static.serve ~prefix:"/assets" ~root:"/nonexistent-ax-public";
+      ]
+      handler
+  in
+  let req =
+    Request.get "/assets/app.js"
+      ~headers:(Headers.of_list_exn [ ("x-request-id", "req-42") ])
+  in
+  let ctx = Core.Context.create req Router.Params.empty in
+  let resp = app ctx in
+  Printf.printf "status=%d rid=%s nosniff=%s\n"
+    (Status.code (Response.status resp))
+    (match Headers.get (Response.headers resp) "x-request-id" with
+     | Some s -> s
+     | None -> "<none>")
+    (match Headers.get (Response.headers resp) "x-content-type-options" with
+     | Some s -> s
+     | None -> "<none>")
 ```
 
 **Decisions:**

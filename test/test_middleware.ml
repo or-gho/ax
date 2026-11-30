@@ -25,6 +25,13 @@ let rh resp name = Headers.get (Response.headers resp) name
 
 let opt = function Some s -> s | None -> "<none>"
 
+let contains_sub s sub =
+  let n = String.length sub in
+  let rec go i =
+    i + n <= String.length s && (String.sub s i n = sub || go (i + 1))
+  in
+  n > 0 && go 0
+
 (* ---------- snapshot tests ---------- *)
 
 let%expect_test "cors preflight short-circuits inner handler" =
@@ -205,6 +212,238 @@ let%expect_test "cors preserves inner status on non-OPTIONS requests" =
          assert (Status.code (Response.status resp) >= 100);
          assert (Status.code (Response.status resp) <= 599);
          assert (resp_body resp = "payload");
+         true));
+  [%expect {| |}]
+
+(* ---------- E3: Recover / Request_id / Security_headers / Static ---------- *)
+
+let%expect_test "recover catches handler exceptions -> 500" =
+  let mw = MW.Recover.default in
+  let boom _ = failwith "boom-secret-detail" in
+  let ctx = mk_ctx Method.Get "/" "" Headers.empty Body.empty empty_params in
+  let resp = mw boom ctx in
+  let body = resp_body resp in
+  Printf.printf "status=%d body=%S leak=%b\n" (status_code resp) body
+    (contains_sub body "boom");
+  let custom =
+    MW.Recover.layer ~on_error:(fun _ctx e _bt ->
+        Response.make Status.internal_error Headers.empty
+          (Body.of_string ("custom:" ^ Printexc.to_string e))) ()
+  in
+  let resp2 = custom boom ctx in
+  Printf.printf "custom: status=%d body=%S\n" (status_code resp2)
+    (resp_body resp2);
+  [%expect {|
+    status=500 body="Internal Server Error" leak=false
+    custom: status=500 body="custom:Failure(\"boom-secret-detail\")"
+    |}]
+
+let%expect_test "request_id generates, preserves, sanitizes" =
+  let n = ref 0 in
+  let mw =
+    MW.Request_id.layer ~generate:(fun () -> incr n; "gen-" ^ string_of_int !n) ()
+  in
+  let inner ctx =
+    let rid = MW.Request_id.get ctx in
+    Response.make Status.ok Headers.empty
+      (Body.of_string (match rid with Some s -> "rid=" ^ s | None -> "none"))
+  in
+  let run hdrs =
+    let ctx = mk_ctx Method.Get "/" "" (headers hdrs) Body.empty empty_params in
+    let resp = mw inner ctx in
+    let rid = rh resp "x-request-id" in
+    Printf.printf "in=%S -> hdr=%S body=%S\n"
+      (String.concat "," (List.map fst hdrs))
+      (opt rid)
+      (resp_body resp)
+  in
+  run [];
+  run [ ("x-request-id", "abc-123") ];
+  run [ ("x-request-id", "abc def") ];
+  run [ ("x-request-id", "a\tb") ];
+  [%expect {|
+    in="" -> hdr="gen-1" body="rid=gen-1"
+    in="x-request-id" -> hdr="abc-123" body="rid=abc-123"
+    in="x-request-id" -> hdr="gen-2" body="rid=gen-2"
+    in="x-request-id" -> hdr="gen-3" body="rid=gen-3"
+    |}]
+
+let%expect_test "security_headers adds defaults, keeps handler overrides" =
+  let mw = MW.Security_headers.default in
+  let ctx = mk_ctx Method.Get "/" "" Headers.empty Body.empty empty_params in
+  let resp = mw (fun _ -> Response.text "ok") ctx in
+  Printf.printf "defaults: nosniff=%s frame=%s referrer=%s perms=%s\n"
+    (opt (rh resp "x-content-type-options"))
+    (opt (rh resp "x-frame-options"))
+    (opt (rh resp "referrer-policy"))
+    (opt (rh resp "permissions-policy"));
+  let override =
+    mw
+      (fun _ ->
+        Response.with_header "x-frame-options" "SAMEORIGIN" (Response.text "ok"))
+      ctx
+  in
+  Printf.printf "override frame=%s nosniff=%s\n"
+    (opt (rh override "x-frame-options"))
+    (opt (rh override "x-content-type-options"));
+  [%expect {|
+    defaults: nosniff=nosniff frame=DENY referrer=strict-origin-when-cross-origin perms=geolocation=(), microphone=(), camera=()
+    override frame=SAMEORIGIN nosniff=nosniff
+    |}]
+
+(* ---------- Static file server ---------- *)
+
+let write_file path s =
+  let oc = open_out_bin path in
+  output_string oc s;
+  close_out oc
+
+let static_dir_pid = Printf.sprintf "ax-e3-%d" (Unix.getpid ())
+
+let with_static_dir (f : string -> unit) : unit =
+  let base = Filename.get_temp_dir_name () in
+  let dir = Filename.concat base static_dir_pid in
+  let outside = Filename.concat base (static_dir_pid ^ "-outside.txt") in
+  (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
+  write_file (Filename.concat dir "index.html") "<h1>hi</h1>";
+  write_file (Filename.concat dir "style.css") "body{}";
+  write_file (Filename.concat dir "app.js") "let x=1;";
+  write_file (Filename.concat dir "data.json") "{\"a\":1}";
+  write_file (Filename.concat dir "icon.svg") "<svg/>";
+  write_file outside "top-secret";
+  Unix.symlink outside (Filename.concat dir "escape");
+  let cleanup () =
+    List.iter
+      (fun n ->
+        try Unix.unlink (Filename.concat dir n) with Unix.Unix_error _ -> ())
+      [ "index.html"; "style.css"; "app.js"; "data.json"; "icon.svg"; "escape" ];
+    (try Unix.unlink outside with Unix.Unix_error _ -> ());
+    (try Unix.rmdir dir with Unix.Unix_error _ -> ())
+  in
+  let result = try Ok (f dir) with e -> Error e in
+  cleanup ();
+  match result with Ok () -> () | Error e -> raise e
+
+let static_mw dir = MW.Static.serve ~prefix:"/assets" ~root:dir
+
+let static_ctx m path hdrs =
+  mk_ctx m path "" (headers hdrs) Body.empty empty_params
+
+let%expect_test "static serves mime types, etag, head, 304, traversal blocked" =
+  with_static_dir (fun dir ->
+      let mw = static_mw dir in
+      let show m path hdrs =
+        let ctx = static_ctx m path hdrs in
+        let resp = mw (fun _ -> Response.text "PASSTHROUGH") ctx in
+        Printf.printf "%s %s -> %d ct=%s len=%s etag=%b body=%S\n"
+          (Method.to_string m) path (status_code resp)
+          (opt (rh resp "content-type"))
+          (opt (rh resp "content-length"))
+          (rh resp "etag" <> None)
+          (resp_body resp)
+      in
+      show Method.Get "/assets/app.js" [];
+      show Method.Get "/assets/style.css" [];
+      show Method.Get "/assets/data.json" [];
+      show Method.Get "/assets/icon.svg" [];
+      show Method.Get "/assets" [];
+      show Method.Head "/assets/app.js" [];
+      show Method.Post "/assets/app.js" [];
+      show Method.Get "/other/app.js" [];
+      show Method.Get "/assets/../secret.txt" [];
+      show Method.Get "/assets/%2e%2e/secret.txt" [];
+      show Method.Get "/assets/escape" [];
+      show Method.Get "/assets/a\x00b" [];
+      show Method.Get "/assets/missing.txt" []);
+  [%expect {|
+    GET /assets/app.js -> 200 ct=text/javascript; charset=utf-8 len=8 etag=true body="let x=1;"
+    GET /assets/style.css -> 200 ct=text/css; charset=utf-8 len=6 etag=true body="body{}"
+    GET /assets/data.json -> 200 ct=application/json len=7 etag=true body="{\"a\":1}"
+    GET /assets/icon.svg -> 200 ct=image/svg+xml len=6 etag=true body="<svg/>"
+    GET /assets -> 200 ct=text/html; charset=utf-8 len=11 etag=true body="<h1>hi</h1>"
+    HEAD /assets/app.js -> 200 ct=text/javascript; charset=utf-8 len=8 etag=true body=""
+    POST /assets/app.js -> 405 ct=text/plain len=<none> etag=false body="405 Method Not Allowed"
+    GET /other/app.js -> 200 ct=text/plain; charset=utf-8 len=<none> etag=false body="PASSTHROUGH"
+    GET /assets/../secret.txt -> 400 ct=text/plain len=<none> etag=false body="400 Bad Request"
+    GET /assets/%2e%2e/secret.txt -> 404 ct=text/plain len=<none> etag=false body="404 Not Found"
+    GET /assets/escape -> 403 ct=text/plain len=<none> etag=false body="403 Forbidden"
+    GET /assets/a b -> 400 ct=text/plain len=<none> etag=false body="400 Bad Request"
+    GET /assets/missing.txt -> 404 ct=text/plain len=<none> etag=false body="404 Not Found"
+    |}]
+
+let%expect_test "static etag 304 on if-none-match" =
+  with_static_dir (fun dir ->
+      let mw = static_mw dir in
+      let ctx = static_ctx Method.Get "/assets/app.js" [] in
+      let resp = mw (fun _ -> Response.text "PT") ctx in
+      let etag = opt (rh resp "etag") in
+      let etag_len = match rh resp "etag" with Some e -> String.length e | None -> 0 in
+      Printf.printf "first: %d etag_len=%d\n" (status_code resp) etag_len;
+      let ctx2 = static_ctx Method.Get "/assets/app.js" [ ("if-none-match", etag) ] in
+      let resp2 = mw (fun _ -> Response.text "PT") ctx2 in
+      Printf.printf "cached: %d etag_match=%b body=%S\n" (status_code resp2)
+        (rh resp2 "etag" = rh resp "etag") (resp_body resp2));
+  [%expect {|
+    first: 200 etag_len=22
+    cached: 304 etag_match=true body=""
+    |}]
+
+(* ---------- E3 QCheck properties ---------- *)
+
+let gen_char = QCheck.map (fun i -> Char.chr (i land 0xFF)) gen_natural
+
+let gen_bytes =
+  QCheck.map
+    (fun cs -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list_size (QCheck.Gen.int_range 0 60) gen_char)
+
+let gen_bad_path =
+  let toks = [ ".."; "\\"; "\x00"; "a/../b"; "..\\"; "../" ] in
+  QCheck.map
+    (fun (i, s) -> "/assets/" ^ List.nth toks (i mod List.length toks) ^ s)
+    (QCheck.pair gen_natural gen_bytes)
+
+let%expect_test "static traversal never returns 200" =
+  with_static_dir (fun dir ->
+      let mw = static_mw dir in
+      QCheck.Test.check_exn
+        (QCheck.Test.make ~name:"static traversal negative" ~count:500
+           gen_bad_path
+           (fun path ->
+             let ctx = static_ctx Method.Get path [] in
+             let resp = mw (fun _ -> Response.text "PT") ctx in
+             assert (status_code resp <> 200);
+             assert (status_code resp <> 304);
+             true)));
+  [%expect {| |}]
+
+let gen_incoming_id =
+  QCheck.map
+    (fun cs -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list_size (QCheck.Gen.int_range 0 140) gen_char)
+
+let%expect_test "request_id response header always wire-safe" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"request id wire safety" ~count:500
+       gen_incoming_id
+       (fun incoming ->
+         let hs =
+           match Headers.of_list [ ("x-request-id", incoming) ] with
+           | Ok h -> h
+           | Error _ -> Headers.empty
+         in
+         let ctx = mk_ctx Method.Get "/" "" hs Body.empty empty_params in
+         let resp = MW.Request_id.default (fun _ -> Response.text "ok") ctx in
+         (match rh resp "x-request-id" with
+          | Some v ->
+            assert (String.length v > 0);
+            assert (String.length v <= 128);
+            assert
+              (not
+                 (String.exists
+                    (fun c -> c = '\r' || c = '\n' || c = '\x00')
+                    v))
+          | None -> assert false);
          true));
   [%expect {| |}]
 

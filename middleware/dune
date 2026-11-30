@@ -5,4 +5,4 @@
 
 (mdx
  (files README.md)
- (libraries ax_types router core middleware))
+ (libraries ax_types router core middleware ax myframework))
