@@ -292,11 +292,31 @@ let%expect_test "radix_simple_oracle_equivalence" =
   [%expect {||}]
 
 let%expect_test "radix router plugs into core app" =
-  let app = Core.App.create ~router:(module Router.Radix : Router.S) () in
+  let app = Core.App.create () in
   let app =
-    Core.App.get app "/users/:id"
-      (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "ok"))
+    Core.App.get app "/users/:id" (fun ctx ->
+        let id =
+          match Core.Context.param ctx "id" with
+          | Some s -> s
+          | None -> "?"
+        in
+        Response.make Status.ok Headers.empty
+          (Body.of_bytes (Printf.sprintf "user=%s" id)))
   in
-  ignore app;
-  print_endline "radix app created";
-  [%expect {| radix app created |}]
+  let req path =
+    Request.make Method.Get
+      (Request.Target.make ~path ~query:"")
+      Version.Http11 Headers.empty Body.empty
+  in
+  let show resp =
+    Printf.sprintf "status=%d body=%S" (Status.code (Response.status resp))
+      (match Body.take (Response.body resp) with
+       | Some s -> s
+       | None -> "<taken>")
+  in
+  print_endline ("GET /users/42 -> " ^ show (Core.App.handle app (req "/users/42")));
+  print_endline ("GET /missing -> " ^ show (Core.App.handle app (req "/missing")));
+  [%expect
+    {|GET /users/42 -> status=200 body="user=42"
+      GET /missing -> status=404 body="404 Not Found"
+    |}]

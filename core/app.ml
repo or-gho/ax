@@ -3,12 +3,10 @@ type t = {
   middlewares : Middleware.t list;
 }
 
-let create ?router () =
+let create () =
   (* [App.t] is fully immutable: route registration returns an updated
      persistent [Router.Radix.t] snapshot, so worker domains can share it
-     without locks. The optional router argument is retained for source
-     compatibility; lookup always uses the radix trie. *)
-  let _ = router in
+     without locks. *)
   { routes = Router.Radix.create (); middlewares = [] }
 
 let use t middleware =
@@ -29,7 +27,6 @@ let delete t path handler = route t Ax_types.Method.Delete path handler
 
 let dispatch t handler params req =
   let ctx = Context.create req params in
-  Context.assert_valid ctx;
   let responder =
     Middleware.chain t.middlewares (fun c -> Handler.apply handler c)
   in

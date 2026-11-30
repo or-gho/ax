@@ -10,7 +10,9 @@ module type S = sig
 
   val add : 'h t -> Ax_types.Method.t -> string -> 'h -> ('h t, string) result
   (** Registers [value] for [method pattern]. Duplicate (method, pattern)
-      registrations are rejected. *)
+      registrations are rejected. Implementations may be mutable or
+      persistent: callers MUST use the returned ['h t] — for persistent
+      implementations (e.g. [Router.Radix]) the input router is unchanged. *)
 
   val lookup : 'h t -> Ax_types.Method.t -> string -> 'h outcome
   (** Postcondition: [Match] carries params produced by the matched pattern;

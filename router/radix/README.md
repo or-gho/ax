@@ -13,7 +13,7 @@ Run handlers, construct responses, modify request data, or perform socket I/O.
 Route registrations and (`Method`, path) lookups → the interface outcomes `Match`, `No_match`, or `Method_not_allowed`.
 
 ## Depends on / Depended on by
-Depends on: `router/interface/`, `router/path_pattern/`, `router/params/`, `types/method/`. Depended on by: application assembly through the router interface (`Core.App.create ~router:(module Router.Radix)`).
+Depends on: `router/interface/`, `router/path_pattern/`, `router/params/`, `types/method/`. Depended on by: `Core.App.t`, which stores a persistent `Radix.t` snapshot as its immutable route table.
 
 ## Invariants
 - Lookup conforms exactly to `router/interface/` outcomes and preserves its generic stored value type.
@@ -25,6 +25,7 @@ None; leaf implementation module (`router/radix.ml`).
 
 ## Decisions
 - The trie is keyed by path segments, not characters: static children are name-indexed, parameter children are kept per-name (multiple `:param` spellings may coexist at one position), and wildcard routes terminate at the node they follow.
+- `add` is persistent: nodes and the `t` record are immutable, `insert` path-copies, and the duplicate-registration set is an association list — a snapshot can be shared across worker domains without locks.
 - Lookup gathers every matching terminal and selects by registration sequence number, reproducing `Simple`'s insertion-order semantics without relying on static-before-param precedence.
 
 ## Open questions

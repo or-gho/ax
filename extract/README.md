@@ -41,7 +41,7 @@
 - `headers/` - Header extraction
 - `cookies/` - Cookie extraction
 - `json/` - JSON body extraction with an injected decoder
-- `combinators/` - Extractor composition (`let*`, `let+`, `and+`)
+- `combinators.ml` - Extractor composition (`let*`, `let+`, `and+`), re-exported at the `Extract` top level
 
 ```ocaml
 open Extract

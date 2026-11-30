@@ -101,7 +101,7 @@ let bench_serialize () =
 
 let bench_pipeline () =
   let app =
-    App.create ~router:(module Router.Radix : Router.S) ()
+    App.create ()
     |> fun a -> App.use a (Logger.make ~sink:(fun _ -> ()) ())
     |> fun a -> App.use a (Cors.make ())
     |> fun a ->
@@ -169,7 +169,7 @@ let bench_tcp () =
   | Ok lst ->
     let port = Io.Listener.port lst in
     let app =
-      App.create ~router:(module Router.Radix : Router.S) ()
+      App.create ()
       |> fun a ->
       App.get a "/items/:id" (fun ctx ->
           let id =
@@ -260,7 +260,7 @@ let bench_tcp_concurrent () =
       p
   in
   let app =
-    App.create ~router:(module Router.Radix : Router.S) ()
+    App.create ()
     |> fun a ->
     App.get a "/items/:id" (fun ctx ->
         let id =
