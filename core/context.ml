@@ -37,6 +37,9 @@ let set t key value =
   { t with state = (key.stamp, Obj.magic value) :: state }
 
 let assert_valid t =
-  let stamps = List.map fst t.state in
-  assert (List.for_all (fun s -> s > 0) stamps);
-  assert (List.length stamps = List.length (List.sort_uniq compare stamps))
+  match t.state with
+  | [] -> ()
+  | _ ->
+    let stamps = List.map fst t.state in
+    assert (List.for_all (fun s -> s > 0) stamps);
+    assert (List.length stamps = List.length (List.sort_uniq compare stamps))

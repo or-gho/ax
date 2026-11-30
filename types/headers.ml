@@ -162,6 +162,10 @@ let add n v t =
   | Ok (), Ok () -> Ok { fields = t.fields @ [Fstr (n, v)] }
   | Error e, _ | _, Error e -> Error e
 
+(* Both inputs are already validated by construction, so the merge is a
+   single append with no re-validation. *)
+let append t1 t2 = { fields = t1.fields @ t2.fields }
+
 let get t name =
   let rec find = function
     | [] -> None

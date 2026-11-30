@@ -112,7 +112,8 @@ let bench_pipeline () =
           match Extract.Query.int "page" ctx with Ok n -> n | Error _ -> -1
         in
         Response.json
-          (Printf.sprintf "{\"id\":\"%s\",\"page\":%d,\"ok\":true}" id page))
+          ("{\"id\":\"" ^ id ^ "\",\"page\":" ^ string_of_int page
+           ^ ",\"ok\":true}"))
   in
   let req =
     Request.get "/api/v1/users/42" ~query:"page=3"
