@@ -5,6 +5,8 @@ let of_bytes s = { data = s; taken = Atomic.make false }
 let length b = String.length b.data
 let is_empty b = length b = 0
 
+let contents b = b.data
+
 let take b =
   if b.data = "" then Some b.data
   (* [empty] is a shared constant: never mark it taken, or every later

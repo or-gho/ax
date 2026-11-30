@@ -26,6 +26,7 @@ module Headers = Headers
 module Cookies = Cookies
 module Body = Body
 module Json = Json
+module Form = Form
 module Combinators = Combinators
 
 include Combinators

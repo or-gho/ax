@@ -406,3 +406,162 @@ let%expect_test "int extraction matches int_of_string oracle" =
   QCheck.Test.check_exn
     (QCheck.Test.make ~name:"int oracle" gen_string check_int_oracle);
   [%expect {| |}]
+
+(* ---------- Form extraction ---------- *)
+
+let form_ctx ?ct body =
+  let req_headers =
+    match ct with
+    | Some c -> headers [ ("content-type", c) ]
+    | None -> Headers.empty
+  in
+  mk_ctx Method.Post "/login" "" req_headers (Body.of_bytes body)
+    Router.Params.empty
+
+let%expect_test "form extraction: fields, decoding, combinators" =
+  let ctx =
+    form_ctx ~ct:"application/x-www-form-urlencoded"
+      "email=a%40b.com&remember=on&n=42&flag&q=a+b&x=a%20b"
+  in
+  Printf.printf "email: %s\n" (show_str (Extract.Form.string "email" ctx));
+  Printf.printf "remember opt: %s\n"
+    (show_opt_str (Extract.Form.string_opt "remember" ctx));
+  Printf.printf "n int: %s\n" (show_int (Extract.Form.int "n" ctx));
+  Printf.printf "flag bare: %s\n" (show_str (Extract.Form.string "flag" ctx));
+  Printf.printf "q plus: %s\n" (show_str (Extract.Form.string "q" ctx));
+  Printf.printf "x pct20: %s\n" (show_str (Extract.Form.string "x" ctx));
+  Printf.printf "missing opt: %s\n"
+    (show_opt_str (Extract.Form.string_opt "nope" ctx));
+  Printf.printf "missing req: %s\n" (show_str (Extract.Form.string "nope" ctx));
+  let both =
+    Extract.( and+ ) (Extract.Form.string "email")
+      (Extract.Form.string_opt "remember")
+  in
+  Printf.printf "and+ reuse same ctx: %s\n"
+    (show (fun (a, b) -> a ^ "|" ^ (match b with Some s -> s | None -> "-"))
+       (both ctx));
+  [%expect {|
+    email: Ok(a@b.com)
+    remember opt: Ok(Some on)
+    n int: Ok(42)
+    flag bare: Ok()
+    q plus: Ok(a b)
+    x pct20: Ok(a b)
+    missing opt: Ok(None)
+    missing req: Error(Missing_field(form,nope))
+    and+ reuse same ctx: Ok(a@b.com|on)
+    |}]
+
+let%expect_test "form content-type gate and errors" =
+  let charset =
+    form_ctx ~ct:"application/x-www-form-urlencoded; charset=UTF-8" "a=1"
+  in
+  Printf.printf "charset ok: %s\n" (show_str (Extract.Form.string "a" charset));
+  let upper =
+    form_ctx ~ct:"Application/X-WWW-Form-Urlencoded" "a=2"
+  in
+  Printf.printf "case ok: %s\n" (show_str (Extract.Form.string "a" upper));
+  let json = form_ctx ~ct:"application/json" "a=1" in
+  Printf.printf "json ct: %s\n" (show_str (Extract.Form.string "a" json));
+  let missing = form_ctx "a=1" in
+  Printf.printf "no ct: %s\n" (show_str (Extract.Form.string "a" missing));
+  let bad_int =
+    form_ctx ~ct:"application/x-www-form-urlencoded" "n=abc" in
+  Printf.printf "bad int: %s\n" (show_int (Extract.Form.int "n" bad_int));
+  let opt_bad_int =
+    form_ctx ~ct:"application/x-www-form-urlencoded" "n=abc" in
+  Printf.printf "opt bad int: %s\n"
+    (show_opt string_of_int (Extract.Form.int_opt "n" opt_bad_int));
+  let small =
+    form_ctx ~ct:"application/x-www-form-urlencoded" "abcdef=1" in
+  Printf.printf "too small: %s\n"
+    (show_str (Extract.Form.string ~max_bytes:4 "abcdef" small));
+  [%expect {|
+    charset ok: Ok(1)
+    case ok: Ok(2)
+    json ct: Error(Invalid_format(form,content-type,application/x-www-form-urlencoded,"application/json"))
+    no ct: Error(Missing_field(form,content-type))
+    bad int: Error(Invalid_format(form,n,int,"abc"))
+    opt bad int: Error(Invalid_format(form,n,int,"abc"))
+    too small: Error(Body_too_large(8>4))
+    |}]
+
+(* ---------- Form + Cookie QCheck properties ---------- *)
+
+let check_form_roundtrip pairs =
+  let form =
+    String.concat "&"
+      (List.map (fun (k, v) -> enc k ^ "=" ^ enc v) pairs)
+  in
+  let ctx =
+    mk_ctx Method.Post "/f" ""
+      (headers [ ("content-type", "application/x-www-form-urlencoded") ])
+      (Body.of_bytes form) Router.Params.empty
+  in
+  List.iter
+    (fun (k, _) ->
+      let expected = List.assoc k pairs in
+      match Extract.Form.string k ctx with
+      | Ok v -> assert (v = expected)
+      | Error _ -> assert false)
+    pairs;
+  true
+
+let%expect_test "form urlencoded round-trip property" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"form round-trip" gen_pairs check_form_roundtrip);
+  [%expect {| |}]
+
+(* Cookie names drop '%' so the Set-Cookie name=value prefix survives
+   Extract.Cookies' percent-decoding of keys; values exclude '%', ';', and
+   whitespace for the same reason. *)
+let cookie_name_chars =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$&'*+-.^_`|~"
+
+let gen_cookie_name =
+  QCheck.map
+    (fun cs ->
+      match cs with
+      | [] -> "n"
+      | _ -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list
+       (QCheck.map
+          (fun i -> cookie_name_chars.[i])
+          (QCheck.int_range 0 (String.length cookie_name_chars - 1))))
+
+let cookie_value_chars =
+  "!\"#$&'()*+,-./0123456789:<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+let gen_cookie_value =
+  QCheck.map
+    (fun cs -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list
+       (QCheck.map
+          (fun i -> cookie_value_chars.[i])
+          (QCheck.int_range 0 (String.length cookie_value_chars - 1))))
+
+let check_set_cookie_roundtrip (name, value) =
+  match Cookie.make name value with
+  | Error _ -> false
+  | Ok c ->
+    let line = Cookie.to_set_cookie_header c in
+    let prefix =
+      match String.index_opt line ';' with
+      | Some i -> String.sub line 0 i
+      | None -> line
+    in
+    let ctx =
+      mk_ctx Method.Get "/" "" (headers [ ("cookie", prefix) ]) Body.empty
+        Router.Params.empty
+    in
+    (match Extract.Cookies.get name ctx with
+     | Ok v -> assert (v = value)
+     | Error _ -> assert false);
+    true
+
+let%expect_test "set-cookie to Extract.Cookies round-trip" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"set-cookie round-trip"
+       (QCheck.pair gen_cookie_name gen_cookie_value)
+       check_set_cookie_roundtrip);
+  [%expect {| |}]

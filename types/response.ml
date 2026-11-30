@@ -45,6 +45,19 @@ let with_header name value t =
 
 let with_status status t = make ~version:t.version status t.headers t.body
 
+let with_cookie cookie t =
+  let value = Cookie.to_set_cookie_header cookie in
+  let headers =
+    match Headers.add "set-cookie" value t.headers with
+    | Ok h -> h
+    | Error msg -> invalid_arg ("Response.with_cookie: " ^ msg)
+  in
+  assert (Headers.mem headers "set-cookie");
+  make ~version:t.version t.status headers t.body
+
+let clear_cookie ?path ?domain name t =
+  with_cookie (Cookie.clearing ?path ?domain name) t
+
 let redirect ?status location =
   assert (location <> "");
   let s = match status with Some s -> s | None -> Status.found in

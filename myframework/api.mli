@@ -9,6 +9,7 @@ module Status = Ax_types.Status
 module Version = Ax_types.Version
 module Body = Ax_types.Body
 module Error = Ax_types.Error
+module Cookie = Ax_types.Cookie
 module Router = Router
 module Extract = Extract
 module Cors = Middleware.Cors

@@ -69,7 +69,15 @@ let () =
   assert (Headers.get (Response.headers r) "x-request-id" = Some "abc-123");
   let redir = Response.redirect "/login" in
   assert (Status.to_int (Response.status redir) = 302);
-  assert (Headers.get (Response.headers redir) "location" = Some "/login")
+  assert (Headers.get (Response.headers redir) "location" = Some "/login");
+  let cookie = Cookie.session ~max_age:3600 "sid" "tok_123" in
+  let resp = Response.redirect "/dashboard" |> Response.with_cookie cookie in
+  assert (List.length (Headers.get_all (Response.headers resp) "set-cookie") = 1);
+  assert (Cookie.name cookie = "sid" && Cookie.value cookie = "tok_123");
+  assert
+    (match Cookie.make ~same_site:Cookie.None_ "n" "v" with
+     | Error _ -> true
+     | Ok _ -> false)
 ```
 
 **Open questions:**

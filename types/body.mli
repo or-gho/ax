@@ -8,6 +8,13 @@ val of_bytes : string -> t
 val length : t -> int
 val is_empty : t -> bool
 
+val contents : t -> string
+(** [contents body] returns the buffered bytes without consuming the body —
+    idempotent and safe to call any number of times. Unlike [take], it does
+    not mark the body consumed, so several extractors can inspect the same
+    buffered payload. (Bodies are always fully buffered in memory; there is
+    no streaming variant.) *)
+
 val take : t -> string option
 (** [take body] returns the buffered bytes at most once — body reads are
     destructive/single-use by contract, so middleware cannot inspect a body

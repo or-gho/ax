@@ -37,5 +37,12 @@ val with_header : string -> string -> t -> t
 val with_status : Status.t -> t -> t
 (** Returns a copy of the response with a new status code. *)
 
+val with_cookie : Cookie.t -> t -> t
+(** Appends a [Set-Cookie] header to [t] without overwriting previously added
+    cookies (header multimaps keep every [set-cookie] line). *)
+
+val clear_cookie : ?path:string -> ?domain:string -> string -> t -> t
+(** Convenience for [with_cookie (Cookie.clearing ?path ?domain name) t]. *)
+
 val pp : Format.formatter -> t -> unit
 val to_debug_string : t -> string

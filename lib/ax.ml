@@ -10,6 +10,7 @@ module Status = Myframework.Status
 module Version = Myframework.Version
 module Body = Myframework.Body
 module Error = Myframework.Error
+module Cookie = Myframework.Cookie
 module Router = Myframework.Router
 module Extract = Myframework.Extract
 module Cors = Myframework.Cors
