@@ -57,6 +57,21 @@ let%expect_test "context key isolation and overwrite" =
     (opt (Context.get ctx3 k1)) (opt (Context.get ctx3 k2)) (opt (Context.get ctx0 k1));
   [%expect {|k1="second" k2="other" ctx0_k1="<none>"|}]
 
+let%expect_test "context GADT keys isolate across types and updates" =
+  let user_s : string Context.key = Context.create_key "user" in
+  let user_i : int Context.key = Context.create_key "user" in
+  let ctx0 = Context.create (mk_request Method.Get "/") empty_params in
+  let ctx1 = Context.set ctx0 user_s "alice" in
+  let ctx2 = Context.set ctx1 user_i 42 in
+  let ctx3 = Context.set ctx2 user_s "bob" in
+  let show_int = function Some i -> string_of_int i | None -> "<none>" in
+  Printf.printf "s=%S i=%s ctx1_s=%S ctx1_i=%s ctx0_s=%S names=%S/%S\n"
+    (opt (Context.get ctx3 user_s)) (show_int (Context.get ctx3 user_i))
+    (opt (Context.get ctx1 user_s)) (show_int (Context.get ctx1 user_i))
+    (opt (Context.get ctx0 user_s))
+    (Context.key_name user_s) (Context.key_name user_i);
+  [%expect {| s="bob" i=42 ctx1_s="alice" ctx1_i=<none> ctx0_s="<none>" names="user"/"user" |}]
+
 let%expect_test "middleware onion order" =
   let events = ref [] in
   let mw name (next : Handler.t) : Handler.t =
@@ -81,7 +96,7 @@ let%expect_test "404 and 405 responses" =
   let r405 = App.handle app (mk_request Method.Put "/only-get") in
   Printf.printf "404=%d 405=%d allow=%S\n" (status_code r404) (status_code r405)
     (opt (Headers.get (Response.headers r405) "allow"));
-  [%expect {|404=404 405=405 allow="GET, POST"|}]
+  [%expect {|404=404 405=405 allow="GET, POST, HEAD"|}]
 
 let%expect_test "uncaught handler exception becomes 500" =
   let app = App.create () in
@@ -91,6 +106,115 @@ let%expect_test "uncaught handler exception becomes 500" =
   let resp = App.handle app (mk_request Method.Get "/boom") in
   Printf.printf "status=%d body=%S\n" (status_code resp) (body_string resp);
   [%expect {|status=500 body="500 Internal Server Error"|}]
+
+(* ---------- App.scope / merge / not_found / auto-HEAD ---------- *)
+
+let%expect_test "nested App.scope middleware ordering and sibling isolation" =
+  let events = ref [] in
+  let mw name (next : Handler.t) : Handler.t =
+    fun ctx ->
+      events := ("enter-" ^ name) :: !events;
+      let resp = next ctx in
+      events := ("exit-" ^ name) :: !events;
+      resp
+  in
+  let hit tag body =
+    fun _ -> events := tag :: !events; Response.text body
+  in
+  let inner =
+    App.create ()
+    |> App.use (mw "inner")
+    |> App.get "/thing" (hit "handler" "thing")
+  in
+  let mid = App.create () |> App.use (mw "mid") |> App.scope "/v1" inner in
+  let app =
+    App.create ()
+    |> App.use (mw "outer")
+    |> App.get "/health" (hit "health" "ok")
+    |> App.scope "/api" mid
+  in
+  let show label path =
+    events := [];
+    let resp = App.handle app (mk_request Method.Get path) in
+    Printf.printf "%s: %d %s trace=%s\n" label (status_code resp)
+      (body_string resp) (String.concat "," (List.rev !events))
+  in
+  show "scoped" "/api/v1/thing";
+  show "health" "/health";
+  [%expect {|
+    scoped: 200 thing trace=enter-outer,enter-mid,enter-inner,handler,exit-inner,exit-mid,exit-outer
+    health: 200 ok trace=enter-outer,health,exit-outer
+    |}]
+
+let%expect_test "App.merge and App.not_found run through outer middleware" =
+  let events = ref [] in
+  let mw name (next : Handler.t) : Handler.t =
+    fun ctx ->
+      events := ("enter-" ^ name) :: !events;
+      let resp = next ctx in
+      events := ("exit-" ^ name) :: !events;
+      resp
+  in
+  let sub =
+    App.create ()
+    |> App.use (mw "sub")
+    |> App.get "/merged" (fun _ -> events := "sub-handler" :: !events; Response.text "merged")
+  in
+  let custom_404 _ =
+    events := "nf" :: !events;
+    Response.make Status.not_found Headers.empty (Body.of_string "custom-404")
+  in
+  let app =
+    App.create ()
+    |> App.use (mw "outer")
+    |> App.merge sub
+    |> App.not_found custom_404
+  in
+  let show label path =
+    events := [];
+    let resp = App.handle app (mk_request Method.Get path) in
+    Printf.printf "%s: %d %s trace=%s\n" label (status_code resp)
+      (body_string resp) (String.concat "," (List.rev !events))
+  in
+  show "merged" "/merged";
+  show "missing" "/nope";
+  [%expect {|
+    merged: 200 merged trace=enter-outer,enter-sub,sub-handler,exit-sub,exit-outer
+    missing: 404 custom-404 trace=enter-outer,nf,exit-outer
+    |}]
+
+let%expect_test "automatic HEAD fallback to GET" =
+  let get_data _ = Response.text "hello" in
+  let app = App.create () |> App.get "/data" get_data in
+  let head_resp = App.handle app (mk_request Method.Head "/data") in
+  let get_resp = App.handle app (mk_request Method.Get "/data") in
+  Printf.printf "head: %d body=%S cl=%S ct=%S\n" (status_code head_resp)
+    (body_string head_resp)
+    (opt (Headers.get (Response.headers head_resp) "content-length"))
+    (opt (Headers.get (Response.headers head_resp) "content-type"));
+  Printf.printf "get:  %d body=%S\n" (status_code get_resp) (body_string get_resp);
+  let app_h =
+    App.create ()
+    |> App.get "/h" (fun _ -> Response.text "get-body")
+    |> App.head "/h" (fun _ -> Response.text "head-body")
+  in
+  let explicit = App.handle app_h (mk_request Method.Head "/h") in
+  Printf.printf "explicit-head: %d body=%S\n" (status_code explicit)
+    (body_string explicit);
+  let put_resp = App.handle app (mk_request Method.Put "/data") in
+  Printf.printf "put-allow: %d allow=%S\n" (status_code put_resp)
+    (opt (Headers.get (Response.headers put_resp) "allow"));
+  let app_post = App.create () |> App.post "/only" (fun _ -> Response.text "p") in
+  let put_post = App.handle app_post (mk_request Method.Put "/only") in
+  Printf.printf "post-only-allow: %d allow=%S\n" (status_code put_post)
+    (opt (Headers.get (Response.headers put_post) "allow"));
+  [%expect {|
+    head: 200 body="" cl="5" ct="text/plain; charset=utf-8"
+    get:  200 body="hello"
+    explicit-head: 200 body="head-body"
+    put-allow: 405 allow="GET, HEAD"
+    post-only-allow: 405 allow="POST"
+    |}]
 
 (* ---------- QCheck generators ---------- *)
 
@@ -342,6 +466,69 @@ let%expect_test "app precomposition equals naive chain oracle" =
              let t2 = List.rev !oracle_events in
              o1 = o2 && t1 = t2)
            queries));
+  [%expect {||}]
+
+(* ---------- App.scope QCheck oracles ---------- *)
+
+let scope_join prefix path =
+  if prefix = "/" then path
+  else if path = "/" then prefix
+  else prefix ^ path
+
+let gen_scope_prefix =
+  QCheck.map
+    (fun s -> if s = "" then "/" else s)
+    (pick_from [ ""; "/a"; "/a/b" ])
+
+let scope_route_cases =
+  [| ("/", "/"); ("/items", "/items"); ("/items/:id", "/items/42") |]
+
+let pick_scope_route =
+  QCheck.map (fun i -> scope_route_cases.(i mod 3)) gen_natural
+
+let scope_handler ctx =
+  let id = match Context.param ctx "id" with Some s -> s | None -> "-" in
+  Response.text ("id=" ^ id)
+
+let%expect_test "App.scope equivalence oracle" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"scope equivalence" ~count:60
+       (QCheck.pair gen_scope_prefix pick_scope_route)
+       (fun (prefix, (pat, conc)) ->
+         let sub = App.get pat scope_handler (App.create ()) in
+         let scoped = App.scope prefix sub (App.create ()) in
+         let direct =
+           App.get (scope_join prefix pat) scope_handler (App.create ())
+         in
+         let req_path = scope_join prefix conc in
+         let r1 = App.handle scoped (mk_request Method.Get req_path) in
+         let r2 = App.handle direct (mk_request Method.Get req_path) in
+         status_code r1 = status_code r2
+         && Headers.to_debug_string (Response.headers r1)
+            = Headers.to_debug_string (Response.headers r2)
+         && body_string r1 = body_string r2));
+  [%expect {||}]
+
+let bad_scope_prefixes =
+  [|""; "api"; "api/"; "/api/"; "a/b"; "//"; "/a//"|]
+
+let gen_bad_scope_prefix =
+  QCheck.map
+    (fun i -> bad_scope_prefixes.(i mod Array.length bad_scope_prefixes))
+    gen_natural
+
+let%expect_test "App.scope rejects malformed prefixes" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"bad scope prefix" ~count:40
+       gen_bad_scope_prefix
+       (fun prefix ->
+         let app = App.get "/" (fun _ -> Response.text "x") (App.create ()) in
+         match
+           (try ignore (App.scope prefix app (App.create ())); false
+            with Invalid_argument _ -> true)
+         with
+         | true -> true
+         | false -> false));
   [%expect {||}]
 
 (* ---------- minor_words hot-path snapshot ---------- *)
