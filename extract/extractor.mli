@@ -8,4 +8,3 @@ type error =
 type 'a t = Core.Context.t -> ('a, error) result
 
 val run : 'a t -> Core.Context.t -> ('a, error) result
-val map : ('a -> 'b) -> 'a t -> 'b t

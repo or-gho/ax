@@ -13,8 +13,3 @@ type error =
 type 'a t = Core.Context.t -> ('a, error) result
 
 let run t ctx = t ctx
-
-let map f t ctx =
-  match t ctx with
-  | Ok v -> Ok (f v)
-  | Error e -> Error e
