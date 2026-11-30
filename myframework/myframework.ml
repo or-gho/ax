@@ -11,6 +11,7 @@ module Status = Api.Status
 module Version = Api.Version
 module Body = Api.Body
 module Error = Api.Error
+module Cookie = Api.Cookie
 module Router = Api.Router
 module Extract = Api.Extract
 module Cors = Api.Cors

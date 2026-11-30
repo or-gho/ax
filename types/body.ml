@@ -6,6 +6,8 @@ let of_bytes b = of_string (Bytes.to_string b)
 let length b = String.length b.data
 let is_empty b = length b = 0
 
+let contents b = b.data
+
 let take b =
   if b.taken then None
   else if b.data = "" then Some b.data

@@ -83,6 +83,37 @@ let () =
    | Error _ -> print_endline "combined: error")
 ```
 
+`Extract.Form` reads `application/x-www-form-urlencoded` bodies; several field
+extractors can be composed on one request because the body is parsed once:
+
+```ocaml
+open Extract
+open Core
+open Ax_types
+
+let () =
+  let body = Body.of_string "email=a%40b.com&remember=on" in
+  let req =
+    Request.make Method.Post (Request.Target.make "/login" ~query:"")
+      Version.Http11
+      (Headers.of_list_exn
+         [ ("content-type", "application/x-www-form-urlencoded") ])
+      body
+  in
+  let ctx = Context.create req Router.Params.empty in
+  let login =
+    let open Extract in
+    (let*) (Form.string "email") (fun email ->
+        (let+) (Form.string_opt "remember") (fun remember ->
+            (email, remember)))
+  in
+  (match login ctx with
+   | Ok (email, remember) ->
+     Printf.printf "login %s remember=%s\n" email
+       (match remember with Some r -> r | None -> "-")
+   | Error _ -> print_endline "login: error")
+```
+
 **Decisions:**
 - Extractors are ordinary functions from `Core.Context.t` to `('a, error) result`; they run when the handler asks for them.
 - Required fields fail with `Missing_field`; malformed values fail with `Invalid_format`; oversized bodies fail with `Body_too_large`; malformed JSON fails with `Malformed_json`.

@@ -257,3 +257,163 @@ let%expect_test "headers append preserves order and get precedence" =
                    | None -> Headers.get b n))
               (fa @ fb)));
   [%expect {||}]
+
+(* ---------- Cookie ---------- *)
+
+let show_cookie = function
+  | Ok c -> Cookie.to_set_cookie_header c
+  | Error e -> "ERR:" ^ e
+
+let%expect_test "cookie builders: make/session/clearing/same_site" =
+  let p s = Printf.printf "%s\n" s in
+  p ("make bare: " ^ show_cookie (Cookie.make "sid" "abc"));
+  p
+    ("make full: "
+    ^ show_cookie
+        (Cookie.make ~path:"/app" ~domain:"ex.com" ~max_age:3600
+           ~secure:true ~http_only:true ~same_site:Cookie.Strict "sid" "abc"));
+  p ("make max_age 0: " ^ show_cookie (Cookie.make ~max_age:0 "n" "v"));
+  p ("make max_age neg: " ^ show_cookie (Cookie.make ~max_age:(-1) "n" "v"));
+  p ("session: " ^ Cookie.to_set_cookie_header (Cookie.session "sid" "tok"));
+  p
+    ("session secure None: "
+    ^ Cookie.to_set_cookie_header
+        (Cookie.session ~secure:true ~same_site:Cookie.None_ "sid" "tok"));
+  p
+    ("session path+samesite: "
+    ^ Cookie.to_set_cookie_header
+        (Cookie.session ~path:"/x" ~same_site:Cookie.Strict "s" "v"));
+  p ("clearing: " ^ Cookie.to_set_cookie_header (Cookie.clearing "sid"));
+  p
+    ("clearing path: "
+    ^ Cookie.to_set_cookie_header (Cookie.clearing ~path:"/app" "sid"));
+  p
+    ("make_exn ok: "
+    ^ Cookie.to_set_cookie_header (Cookie.make_exn "n" "v"));
+  p ("none insecure: " ^ show_cookie (Cookie.make ~same_site:Cookie.None_ "n" "v"));
+  p ("bad name space: " ^ show_cookie (Cookie.make "bad name" "v"));
+  p ("bad name empty: " ^ show_cookie (Cookie.make "" "v"));
+  p ("bad name sep: " ^ show_cookie (Cookie.make "a;b" "v"));
+  p ("bad value semi: " ^ show_cookie (Cookie.make "n" "a;b"));
+  p ("bad value crlf: " ^ show_cookie (Cookie.make "n" "a\rb\nc"));
+  p ("bad path semi: " ^ show_cookie (Cookie.make ~path:"/a;b" "n" "v"));
+  p ("bad domain ctl: " ^ show_cookie (Cookie.make ~domain:"a\x7fb" "n" "v"));
+  p
+    (Printf.sprintf "accessors: %s=%s" (Cookie.name (Cookie.session "u" "v"))
+       (Cookie.value (Cookie.session "u" "v")));
+  [%expect {|
+    make bare: sid=abc
+    make full: sid=abc; Path=/app; Domain=ex.com; Max-Age=3600; Secure; HttpOnly; SameSite=Strict
+    make max_age 0: n=v; Max-Age=0
+    make max_age neg: n=v; Max-Age=-1
+    session: sid=tok; Path=/; HttpOnly; SameSite=Lax
+    session secure None: sid=tok; Path=/; Secure; HttpOnly; SameSite=None
+    session path+samesite: s=v; Path=/x; HttpOnly; SameSite=Strict
+    clearing: sid=; Path=/; Max-Age=0
+    clearing path: sid=; Path=/app; Max-Age=0
+    make_exn ok: n=v
+    none insecure: ERR:SameSite=None requires Secure
+    bad name space: ERR:invalid cookie name "bad name"
+    bad name empty: ERR:invalid cookie name ""
+    bad name sep: ERR:invalid cookie name "a;b"
+    bad value semi: ERR:invalid cookie value "a;b"
+    bad value crlf: ERR:invalid cookie value "a\rb\nc"
+    bad path semi: ERR:invalid cookie path "/a;b"
+    bad domain ctl: ERR:invalid cookie domain "a\127b"
+    accessors: u=v
+    |}]
+
+let%expect_test "response with_cookie/clear_cookie keeps every set-cookie" =
+  let c1 = Cookie.session "a" "1" in
+  let c2 = Cookie.session ~max_age:60 "b" "2" in
+  let resp =
+    Response.text "ok"
+    |> Response.with_cookie c1
+    |> Response.with_cookie c2
+    |> Response.clear_cookie "old"
+  in
+  let sc = Headers.get_all (Response.headers resp) "set-cookie" in
+  List.iter (fun s -> Printf.printf "set-cookie: %s\n" s) sc;
+  Printf.printf "count=%d ct=%s\n" (List.length sc) (show_hdr resp "content-type");
+  [%expect {|
+    set-cookie: a=1; Path=/; HttpOnly; SameSite=Lax
+    set-cookie: b=2; Path=/; Max-Age=60; HttpOnly; SameSite=Lax
+    set-cookie: old=; Path=/; Max-Age=0
+    count=3 ct=text/plain; charset=utf-8
+    |}]
+
+(* ---------- Cookie QCheck properties ---------- *)
+
+let cookie_name_chars =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~"
+
+let gen_cookie_name =
+  QCheck.map
+    (fun cs ->
+      match cs with
+      | [] -> "n"
+      | _ -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list
+       (QCheck.map
+          (fun i -> cookie_name_chars.[i])
+          (QCheck.int_range 0 (String.length cookie_name_chars - 1))))
+
+(* Printable ASCII excluding CTLs, DEL, space, '%', and ';' so generated
+   values survive Cookie.make, Headers validation, and Set-Cookie parsing. *)
+let cookie_value_chars =
+  "!\"#$&'()*+,-./0123456789:<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+let gen_cookie_value =
+  QCheck.map
+    (fun cs -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list
+       (QCheck.map
+          (fun i -> cookie_value_chars.[i])
+          (QCheck.int_range 0 (String.length cookie_value_chars - 1))))
+
+let gen_nat = QCheck.map (fun i -> i land max_int) QCheck.int
+
+let check_cookie_wire_safe (name, value) =
+  match Cookie.make name value with
+  | Error _ -> false
+  | Ok c ->
+    let h = Cookie.to_set_cookie_header c in
+    String.length h >= String.length name + 1
+    && String.sub h 0 (String.length name) = name
+    && h.[String.length name] = '='
+    && not (String.exists (fun ch -> ch = '\r' || ch = '\n' || ch = '\x00') h)
+
+let bad_cookie_chars = [ '\r'; '\n'; '\x00'; ';' ]
+
+let gen_adversarial_cookie =
+  QCheck.map
+    (fun ((which, base), c) ->
+      (which mod 3, String.make 1 c ^ base))
+    (QCheck.pair
+       (QCheck.pair gen_nat gen_cookie_value)
+       (QCheck.map
+          (fun i -> List.nth bad_cookie_chars (i mod 4))
+          gen_nat))
+
+let check_cookie_adversarial (which, bad) =
+  let r =
+    match which with
+    | 0 -> Cookie.make "n" bad
+    | 1 -> Cookie.make ~path:bad "n" "v"
+    | _ -> Cookie.make ~domain:bad "n" "v"
+  in
+  (match r with Error _ -> true | Ok _ -> false)
+  &&
+  (match Cookie.make ~same_site:Cookie.None_ "n" "v" with
+   | Error _ -> true
+   | Ok _ -> false)
+
+let%expect_test "cookie wire safety and adversarial rejection" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"cookie wire safe"
+       (QCheck.pair gen_cookie_name gen_cookie_value)
+       check_cookie_wire_safe);
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"cookie adversarial" gen_adversarial_cookie
+       check_cookie_adversarial);
+  [%expect {||}]
