@@ -95,3 +95,34 @@ Notes:
   the numbers are the baseline to beat, not a target.
 - `words/op` is the OxCaml comparison metric: the zero-allocation branch
   should drive parser/serializer/router numbers toward ~0.
+
+## OxCaml branch results (`5.4.0-ox9`, this machine)
+
+Batch 9A landed the zero-allocation hot path: span-backed
+`Request`/`Headers` fields (`int16#` offset+length into the caller's
+buffer, >32 KiB falls back to heap strings), `while`-loop byte scanners
+guarded by paired slice-bounds `assert`s, `[@zero_alloc]`-verified leaf
+helpers under `-zero-alloc-check default`, and direct-to-buffer response
+serialization. Public `Ax` API and `.mli` contracts are unchanged.
+
+| Benchmark | ops/sec (main) | ops/sec (oxcaml) | ns/op (main) | ns/op (oxcaml) | words/op (main) | words/op (oxcaml) | Δ words |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| http1.parse.get | 941,592 | 1,890,391 | 1062.0 | 529.0 | 319.81 | 131.00 | −59% |
+| http1.parse.post | 313,586 | 673,506 | 3188.9 | 1484.8 | 884.72 | 279.00 | −69% |
+| http1.serialize.alloc | 1,436,573 | 3,417,060 | 696.1 | 292.6 | 157.27 | 72.00 | −54% |
+| http1.serialize_into | 1,379,805 | 4,241,426 | 724.7 | 235.8 | 159.90 | 42.00 | −74% |
+| pipeline.app_handle | 473,750 | 605,470 | 2110.8 | 1651.6 | 508.56 | 422.00 | −17% |
+
+Residual `words/op` is dominated by the `Request.t`/`Response.t` values
+themselves (method, target spans, header pairs) — parsing can no longer
+avoid materializing the result record, only the intermediate substrings
+and header-block cons cells are gone.
+
+Zero-allocation is enforced, not just measured: `types/dune` and
+`http1/dune` compile with `-zero-alloc-check default`, and
+`test/test_http1.ml` / `test/test_io.ml` carry a `zero-alloc hot path`
+`ppx_expect` block asserting `minor_words` deltas — `Headers.mem`,
+`Io.Buffers.{write,read,consume}` measure exactly `0`; `feed`,
+`serialize_into`, `Target.path`, and `Connection.{feed,read_out}`
+snapshot their exact residual allocations so any regression fails the
+suite.

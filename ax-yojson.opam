@@ -10,6 +10,8 @@ depends: [
   "dune" {>= "3.25"}
   "ocaml"
   "yojson"
+  "ppx_expect" {with-test}
+  "qcheck-core" {with-test}
   "odoc" {with-doc}
 ]
 build: [

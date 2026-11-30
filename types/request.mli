@@ -5,6 +5,17 @@ module Target : sig
   (** [path] is the origin-form path beginning with ["/"]; [query] excludes
       the leading ["?"]. Precondition: [String.length path > 0 && path.[0] = '/']. *)
 
+  val of_bytes : bytes -> int -> int -> int -> int -> t
+  (** [of_bytes b poff plen qoff qlen] builds a target whose [path] and
+      [query] are lazily materialized slices of [b] ([path = b[poff..poff+plen)]
+      [query = b[qoff..qoff+qlen)]).
+      Precondition: [0 <= poff], [plen > 0], [poff + plen <= 32767],
+      [0 <= qoff], [qlen >= 0], [qoff + qlen <= 32767],
+      [poff + plen <= Bytes.length b], [qoff + qlen <= Bytes.length b], and
+      [Bytes.get b poff = '/']. Spans are stored as signed 16-bit offsets, so
+      callers must use [make] when the region can exceed 32767 bytes.
+      Internal airlock for [Http1.Request_parser]; users should use [make]. *)
+
   val path : t -> string
   val query : t -> string
   val pp : Format.formatter -> t -> unit

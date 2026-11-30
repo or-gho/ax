@@ -1,14 +1,40 @@
+external of_int16_sharp : int -> int16# = "%int16#_of_int"
+external int16_sharp_to_int : int16# -> int = "%int_of_int16#"
+
 module Target = struct
-  type t = { path : string; query : string }
+  (* Lazily materialized span into a parser-owned [bytes] backing store.
+     Signed 16-bit fields: [span_field]-style airlock asserts
+     [off + len <= 32767]; oversized regions use the [T] string form. *)
+  type tspan = #{ off : int16#; len : int16# }
+  type t = T of string * string | S of bytes * tspan * tspan
 
   let make ~path ~query =
     assert (String.length path > 0 && path.[0] = '/');
-    { path; query }
+    T (path, query)
 
-  let path t = t.path
-  let query t = t.query
-  let pp ppf t = Format.fprintf ppf "%s%s" t.path (if t.query = "" then "" else "?" ^ t.query)
-  let to_debug_string t = Printf.sprintf "Target.make %S %S" t.path t.query
+  let of_bytes b poff plen qoff qlen =
+    assert (poff >= 0 && plen > 0 && poff + plen <= 32767);
+    assert (qoff >= 0 && qlen >= 0 && qoff + qlen <= 32767);
+    assert (poff + plen <= Bytes.length b && qoff + qlen <= Bytes.length b);
+    assert (Bytes.unsafe_get b poff = '/');
+    S
+      ( b,
+        #{ off = of_int16_sharp poff; len = of_int16_sharp plen },
+        #{ off = of_int16_sharp qoff; len = of_int16_sharp qlen } )
+
+  let path = function
+    | T (p, _) -> p
+    | S (b, #{ off; len }, _) ->
+      Bytes.sub_string b (int16_sharp_to_int off) (int16_sharp_to_int len)
+
+  let query = function
+    | T (_, q) -> q
+    | S (b, _, #{ off; len }) ->
+      Bytes.sub_string b (int16_sharp_to_int off) (int16_sharp_to_int len)
+
+  let pp ppf t =
+    Format.fprintf ppf "%s%s" (path t) (if query t = "" then "" else "?" ^ query t)
+  let to_debug_string t = Printf.sprintf "Target.make %S %S" (path t) (query t)
 end
 
 type t = { meth : Method.t; target : Target.t; version : Version.t; headers : Headers.t; body : Body.t }

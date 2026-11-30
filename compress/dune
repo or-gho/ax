@@ -4,5 +4,6 @@
  (libraries ax zip))
 
 (mdx
+ (package ax-compress)
  (files README.md)
  (libraries ax compress myframework core ax_types router extract middleware io http1 unix))

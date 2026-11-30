@@ -89,7 +89,7 @@ A box has "descended" once its Children section is filled in. Each child then ge
 | `ax-tls` (optional) | ✅ Complete | TLS termination (`tls`/`x509`/`tls.unix`) outside the core dependency cone |
 | `bench/` | ✅ Complete | Dependency-free harness (`Unix.gettimeofday` + `Gc.quick_stat`): router/http1/pipeline/TCP benchmarks with ops/sec, ns/op, and words/op for OxCaml comparison — `dune build @bench` |
 | `TLA+` spec | ✅ Complete | `spec/connection.tla` models `Io.Connection` states, keep-alive pipelining, buffer bounds, timeouts, and shutdown; TLC-verified invariants + `EventuallyCloses` liveness — 203 distinct states, 0 errors (`spec/connection.cfg`) |
-| OxCaml branch | ⬜ Planned | Zero-allocation path: slice-based `http1/` over abstract `Ax_types` ready for unboxed spans / `@ local` |
+| OxCaml branch | ✅ Complete | Zero-allocation HTTP/1.1 path on `5.4.0-ox9`: `int16#` span-backed `Request`/`Headers` fields over the caller's buffer, `while`-loop byte scanners, `[@zero_alloc]` + `-zero-alloc-check default` in `types/`/`http1/`, direct-to-buffer serializer. words/op: parse.get 319.81→131.00, parse.post 884.72→279.00, serialize_into 159.90→42.00 (see `bench/README.md`) |
 
 ## Feature Completeness: `ax` vs Axum, Hono, Dream, and FastAPI
 
@@ -117,7 +117,6 @@ A box has "descended" once its Children section is filled in. Each child then ge
 
 - Streaming/SSE response bodies (Phase 1 bodies are buffered).
 - HTTP/2 and request pipelining (Phase 1 is sequential keep-alive per connection).
-- The OxCaml zero-allocation branch.
 
 ## Quick Start
 

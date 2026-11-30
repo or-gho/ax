@@ -21,3 +21,4 @@ Before writing low-level `.ml` implementations, execute in this exact order:
 - `.agents/skills/ocaml-testing/SKILL.md` — How to write `ppx_expect` and `QCheck` suites in `test/`.
 - `.agents/skills/layer-descent/SKILL.md` — Checklist for descending into remaining boxes (`extract/`, `middleware/`, `myframework/`).
 - `.agents/skills/code-audit/SKILL.md` — Anti-bloat and abstraction-quality audit required before each box is marked complete.
+- `.agents/skills/oxcaml-idioms/SKILL.md` — Idiomatic OxCaml syntax, unboxed layouts, `@ local`/`exclave_` modes, and `[@zero_alloc]` verification rules (oxcaml workspace only).

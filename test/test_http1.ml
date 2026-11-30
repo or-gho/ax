@@ -374,3 +374,92 @@ let%expect_test "adversarial negatives never produce a request" =
           | ORequest _ -> false
           | OError _ | OIncomplete -> true)));
   [%expect {| |}]
+
+(* ---------- zero-allocation hot path (OxCaml) ---------- *)
+
+(* [Gc.quick_stat] allocates its own stats record (~24 words) after sampling
+   [minor_words], so every raw delta carries that constant phantom offset.
+   [alloc_delta] brackets the call with a second null measurement and
+   subtracts it, yielding the true allocation of [f]. *)
+let alloc_delta f =
+  let a = (Gc.quick_stat ()).Gc.minor_words in
+  f ();
+  let b = (Gc.quick_stat ()).Gc.minor_words in
+  let c = (Gc.quick_stat ()).Gc.minor_words in
+  let d = (Gc.quick_stat ()).Gc.minor_words in
+  int_of_float (b -. a) - int_of_float (d -. c)
+
+let%expect_test "zero-alloc hot path" =
+  let wire =
+    "GET /users/42?id=1 HTTP/1.1\r\nHost: example.com\r\nAccept: text/html\r\n\r\n"
+  in
+  let buf = Bytes.of_string wire in
+  (* warmup: parser/serializer first-call caches *)
+  let p0 = Request_parser.create () in
+  ignore (fst (Request_parser.feed p0 ~buf ~off:0 ~len:(Bytes.length buf)));
+  let headers =
+    match Headers.of_list [ ("Content-Type", "text/plain"); ("X-Id", "7") ] with
+    | Ok h -> h
+    | Error _ -> Headers.empty
+  in
+  let resp0 =
+    Response.make ~version:Version.Http11 Status.ok headers (Body.of_bytes "hello")
+  in
+  let obuf0 = Bytes.create 256 in
+  ignore (Response_serializer.serialize_into resp0 ~buf:obuf0 ~off:0 ~len:256);
+
+  let parser = Request_parser.create () in
+  let feed_out =
+    ref (Request_parser.Error (Ax_types.Error.Internal { message = "unrun" }), 0)
+  in
+  let feed_words =
+    alloc_delta (fun () ->
+        feed_out := Request_parser.feed parser ~buf ~off:0 ~len:(Bytes.length buf))
+  in
+  Printf.printf "feed.minor_words=%d\n" feed_words;
+
+  let res, _ = !feed_out in
+  let req =
+    match res with
+    | Request_parser.Request (r, _) -> r
+    | _ -> failwith "expected complete request"
+  in
+  let hdrs = Request.headers req in
+
+  let mem_hit = alloc_delta (fun () -> assert (Headers.mem hdrs "host")) in
+  let mem_miss = alloc_delta (fun () -> assert (not (Headers.mem hdrs "x-missing"))) in
+  Printf.printf "headers.mem_hit.minor_words=%d headers.mem_miss.minor_words=%d\n"
+    mem_hit mem_miss;
+  assert (mem_hit = 0 && mem_miss = 0);
+
+  let path_words, path =
+    let p = ref "" in
+    let w =
+      alloc_delta (fun () -> p := Request.Target.path (Request.target req))
+    in
+    (w, !p)
+  in
+  Printf.printf "target.path.minor_words=%d path=%s\n" path_words path;
+
+  let resp =
+    Response.make ~version:Version.Http11 Status.ok headers (Body.of_bytes "hello")
+  in
+  let obuf = Bytes.create 256 in
+  let ser_words, ser_res =
+    let r = ref (Error (Ax_types.Error.Internal { message = "unrun" })) in
+    let w =
+      alloc_delta (fun () ->
+          r := Response_serializer.serialize_into resp ~buf:obuf ~off:0 ~len:256)
+    in
+    (w, !r)
+  in
+  (match ser_res with
+   | Ok n ->
+     Printf.printf "serialize_into.minor_words=%d wrote=%d\n" ser_words n
+   | Error _ -> print_endline "serialize_into error");
+  [%expect {|
+    feed.minor_words=120
+    headers.mem_hit.minor_words=0 headers.mem_miss.minor_words=0
+    target.path.minor_words=3 path=/users/42
+    serialize_into.minor_words=20 wrote=78
+    |}]

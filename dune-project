@@ -28,7 +28,7 @@
  (name ax-compress)
  (synopsis "Optional compression middleware for ax (camlzip)")
  (description "Deflate response-compression middleware for ax, isolated so the core ax package has zero third-party runtime dependencies.")
- (depends ocaml zip)
+ (depends ocaml zip (ppx_expect :with-test))
  (tags
   ("web" "framework" "middleware")))
 
@@ -36,12 +36,12 @@
 
 (package
  (name ax-yojson)
- (depends ocaml yojson))
+ (depends ocaml yojson (ppx_expect :with-test) (qcheck-core :with-test)))
 
 (package
  (name ax-crypto)
- (depends ocaml digestif mirage-crypto-rng))
+ (depends ocaml digestif mirage-crypto-rng (ppx_expect :with-test) (qcheck-core :with-test)))
 
 (package
  (name ax-tls)
- (depends ocaml tls x509 mirage-crypto-rng unix))
+ (depends ocaml tls x509 mirage-crypto-rng unix (ppx_expect :with-test)))

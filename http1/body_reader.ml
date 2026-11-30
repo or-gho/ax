@@ -6,7 +6,7 @@ type framing =
 type t = {
   framing : framing;
   limits : Limits.t;
-  mutable raw : Buffer.t;
+  mutable raw : Buffer.t option;
   mutable finished : bool;
 }
 
@@ -83,42 +83,58 @@ let create ?framing ?limits () =
   (match framing with
    | Content_length n when n < 0 -> invalid_arg "Content_length requires n >= 0"
    | _ -> ());
-  {
-    framing;
-    limits = Option.value ~default:Limits.default limits;
-    raw = Buffer.create 256;
-    finished = false;
-  }
+  { framing; limits = Option.value ~default:Limits.default limits; raw = None; finished = false }
 
 let malformed message = Ax_types.Error.Malformed_request { message }
+
+let ensure_raw st =
+  match st.raw with
+  | Some b -> b
+  | None ->
+    let b = Buffer.create 256 in
+    st.raw <- Some b;
+    b
 
 let feed st ~buf ~off ~len =
   assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
   if st.finished then
     (Error (Ax_types.Error.Internal { message = "body reader already complete" }), 0)
   else begin
-    let prev = Buffer.length st.raw in
+    let prev = match st.raw with Some b -> Buffer.length b | None -> 0 in
     (match st.framing with
      | None ->
        st.finished <- true;
        (Body (Ax_types.Body.empty, st), 0)
      | Content_length n ->
-       Buffer.add_subbytes st.raw buf off len;
-       let have = Buffer.length st.raw in
-       let have_body = min have n in
-       (match Limits.check_body st.limits have_body (Some n) with
-        | Some e -> (Error e, len)
-        | None ->
-          if have_body = n then begin
-            let bytes = Buffer.to_bytes st.raw in
-            let s = Bytes.to_string (Bytes.sub bytes 0 n) in
-            st.finished <- true;
-            (Body (Ax_types.Body.of_bytes s, st), max 0 (n - prev))
-          end
-          else (Need_more_bytes st, len))
+       (match st.raw, n <= len with
+        | None, true ->
+          (* Fast path: the entire declared body is inside this slice, so the
+             body string is materialized directly with no accumulation
+             buffer. *)
+          (match Limits.check_body st.limits n (Some n) with
+           | Some e -> (Error e, len)
+           | None ->
+             st.finished <- true;
+             (Body (Ax_types.Body.of_bytes (Bytes.sub_string buf off n), st), n))
+        | _ ->
+          let raw = ensure_raw st in
+          Buffer.add_subbytes raw buf off len;
+          let have = Buffer.length raw in
+          let have_body = min have n in
+          (match Limits.check_body st.limits have_body (Some n) with
+           | Some e -> (Error e, len)
+           | None ->
+             if have_body = n then begin
+               let bytes = Buffer.to_bytes raw in
+               let s = Bytes.sub_string bytes 0 n in
+               st.finished <- true;
+               (Body (Ax_types.Body.of_bytes s, st), max 0 (n - prev))
+             end
+             else (Need_more_bytes st, len)))
      | Chunked ->
-       Buffer.add_subbytes st.raw buf off len;
-       let bytes = Buffer.to_bytes st.raw in
+       let raw = ensure_raw st in
+       Buffer.add_subbytes raw buf off len;
+       let bytes = Buffer.to_bytes raw in
        match parse_chunked bytes with
        | CNeed -> (Need_more_bytes st, len)
        | CErr message -> (Error (malformed message), len)

@@ -13,6 +13,7 @@ depends: [
   "x509"
   "mirage-crypto-rng"
   "unix"
+  "ppx_expect" {with-test}
   "odoc" {with-doc}
 ]
 build: [

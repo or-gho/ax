@@ -1,9 +1,4 @@
-let make ?sink () =
-  let sink =
-    match sink with
-    | Some f -> f
-    | None -> print_endline
-  in
+let make ?(sink : string -> unit = print_endline) () =
   fun inner ctx ->
     let req = Core.Context.request ctx in
     let target = Ax_types.Request.target req in

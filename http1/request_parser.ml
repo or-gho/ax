@@ -2,7 +2,7 @@ type phase = Line | Head | Body
 
 type t = {
   limits : Limits.t;
-  mutable line : Buffer.t;
+  mutable line : Buffer.t option;
   mutable line_cr : bool;
   mutable phase : phase;
   mutable method_ : Ax_types.Method.t option;
@@ -21,43 +21,125 @@ type result =
 
 type step = S_need of int | S_ok of int | S_error of Ax_types.Error.t
 
-let is_token_char c =
-  (c >= 'a' && c <= 'z')
-  || (c >= 'A' && c <= 'Z')
-  || (c >= '0' && c <= '9')
-  || String.contains "!#$%&'*+-.^_`|~" c
+(* Byte-level token predicate, identical to the string version it replaces. *)
+let[@inline] [@zero_alloc] token_code_ok c =
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+  || c = 33 || c = 35 || c = 36 || c = 37 || c = 38 || c = 39 || c = 42
+  || c = 43 || c = 45 || c = 46 || c = 94 || c = 95 || c = 96 || c = 124
+  || c = 126
 
-let token_valid s = String.length s > 0 && String.for_all is_token_char s
+let[@inline] [@zero_alloc] token_valid_bytes b off len =
+  assert (off >= 0 && len >= 0 && off + len <= Bytes.length b);
+  if len <= 0 then false
+  else begin
+    let mutable i = 0 in
+    while i < len && token_code_ok (Char.code (Bytes.unsafe_get b (off + i))) do
+      i <- i + 1
+    done;
+    i = len
+  end
 
-let has_ctl s = String.exists (fun c -> Char.code c < 0x20 || Char.code c = 0x7f) s
+let[@inline] [@zero_alloc] has_ctl_bytes b off len =
+  let stop = off + len in
+  let mutable i = off in
+  let mutable found = false in
+  while (not found) && i < stop do
+    let c = Char.code (Bytes.unsafe_get b i) in
+    if c < 0x20 || c = 0x7f then found <- true else i <- i + 1
+  done;
+  found
 
-let parse_target t =
-  if String.length t = 0 || t.[0] <> '/' || has_ctl t then None
-  else
-    match String.index_opt t '?' with
-    | None -> Some (Ax_types.Request.Target.make ~path:t ~query:"")
-    | Some i ->
-      let path = String.sub t 0 i in
-      let query = String.sub t (i + 1) (String.length t - i - 1) in
-      if String.length path = 0 || path.[0] <> '/' then None
-      else Some (Ax_types.Request.Target.make ~path ~query)
+let[@inline] [@zero_alloc] eq_lit b off len s =
+  if String.length s <> len then false
+  else begin
+    let mutable i = 0 in
+    while i < len && Bytes.unsafe_get b (off + i) = s.[i] do
+      i <- i + 1
+    done;
+    i = len
+  end
 
-let parse_version = function
-  | "HTTP/1.1" -> Some Ax_types.Version.Http11
-  | "HTTP/1.0" -> Some Ax_types.Version.Http10
-  | _ -> None
+(* Classifies a validated method token without allocating for the standard
+   methods; [Custom] materializes the token string exactly once. *)
+let method_of_bytes b off len =
+  if eq_lit b off len "GET" then Ax_types.Method.Get
+  else if eq_lit b off len "POST" then Ax_types.Method.Post
+  else if eq_lit b off len "PUT" then Ax_types.Method.Put
+  else if eq_lit b off len "DELETE" then Ax_types.Method.Delete
+  else if eq_lit b off len "PATCH" then Ax_types.Method.Patch
+  else if eq_lit b off len "HEAD" then Ax_types.Method.Head
+  else if eq_lit b off len "OPTIONS" then Ax_types.Method.Options
+  else if eq_lit b off len "CONNECT" then Ax_types.Method.Connect
+  else if eq_lit b off len "TRACE" then Ax_types.Method.Trace
+  else Ax_types.Method.custom (Bytes.sub_string b off len)
 
-let parse_request_line s =
-  match String.split_on_char ' ' s with
-  | [m; target; version] when m <> "" && target <> "" && version <> "" ->
-    if not (token_valid m) then
-      Stdlib.Error (Ax_types.Error.Malformed_request { message = "invalid method token" })
-    else
-      let meth = Ax_types.Method.of_string m in
-      (match parse_target target, parse_version version with
-       | Some t, Some v -> Stdlib.Ok (meth, t, v)
-       | _ -> Stdlib.Error (Ax_types.Error.Malformed_request { message = "malformed request line" }))
-  | _ -> Stdlib.Error (Ax_types.Error.Malformed_request { message = "malformed request line" })
+(* Parses [b[off..off+len)) as an origin-form target into a lazily
+   materialized span target. Mirrors the previous string implementation:
+   leading ["/"], no control octets, first ["?"] splits path/query. *)
+let parse_target_bytes b off len =
+  assert (off >= 0 && len >= 0 && off + len <= Bytes.length b);
+  if len = 0 || Bytes.unsafe_get b off <> '/' || has_ctl_bytes b off len then None
+  else begin
+    let stop = off + len in
+    let rec find_q i = if i >= stop then -1 else if Bytes.unsafe_get b i = '?' then i else find_q (i + 1) in
+    let q = find_q off in
+    if q < 0 then
+      if off + len <= 32767 then Some (Ax_types.Request.Target.of_bytes b off len off 0)
+      else Some
+             (Ax_types.Request.Target.make
+                ~path:(Bytes.sub_string b off len)
+                ~query:"")
+    else begin
+      let plen = q - off in
+      let qoff = q + 1 in
+      let qlen = stop - qoff in
+      if plen = 0 || Bytes.unsafe_get b off <> '/' then None
+      else if off + len <= 32767 then
+        Some (Ax_types.Request.Target.of_bytes b off plen qoff qlen)
+      else
+        Some
+          (Ax_types.Request.Target.make
+             ~path:(Bytes.sub_string b off plen)
+             ~query:(Bytes.sub_string b qoff qlen))
+    end
+  end
+
+let parse_version_bytes b off len =
+  if eq_lit b off len "HTTP/1.1" then Some Ax_types.Version.Http11
+  else if eq_lit b off len "HTTP/1.0" then Some Ax_types.Version.Http10
+  else None
+
+let malformed msg = Stdlib.Error (Ax_types.Error.Malformed_request { message = msg })
+
+(* Parses [b[off..off+len)) as a request line with zero intermediate
+   strings: exactly two spaces yield non-empty method/target/version spans.
+   Error precedence matches the previous split_on_char implementation. *)
+let parse_request_line b off len =
+  assert (off >= 0 && len >= 0 && off + len <= Bytes.length b);
+  let stop = off + len in
+  let rec find_sp i =
+    if i >= stop then -1 else if Bytes.unsafe_get b i = ' ' then i else find_sp (i + 1)
+  in
+  let i1 = find_sp off in
+  if i1 < 0 then malformed "malformed request line"
+  else begin
+    let i2 = find_sp (i1 + 1) in
+    if i2 < 0 then malformed "malformed request line"
+    else begin
+      let i3 = find_sp (i2 + 1) in
+      if i3 >= 0 then malformed "malformed request line"
+      else begin
+        let mlen = i1 - off and tlen = i2 - i1 - 1 and vlen = stop - i2 - 1 in
+        if mlen <= 0 || tlen <= 0 || vlen <= 0 then malformed "malformed request line"
+        else if not (token_valid_bytes b off mlen) then malformed "invalid method token"
+        else
+          let meth = method_of_bytes b off mlen in
+          (match parse_target_bytes b (i1 + 1) tlen, parse_version_bytes b (i2 + 1) vlen with
+           | Some t, Some v -> Stdlib.Ok (meth, t, v)
+           | _ -> malformed "malformed request line")
+      end
+    end
+  end
 
 let parse_content_length v =
   let v = String.trim v in
@@ -93,43 +175,69 @@ let framing_of headers =
          Stdlib.Ok (Body_reader.Content_length n)
        | _ -> Stdlib.Error (Ax_types.Error.Malformed_request { message = "conflicting content-length" }))
 
-let finish_line st bytes pos =
-  (match Limits.check_request_line st.limits (Bytes.length bytes) with
+let finish_line st b blen next =
+  (match Limits.check_request_line st.limits blen with
    | Some e -> S_error e
    | None ->
-     match parse_request_line (Bytes.to_string bytes) with
+     match parse_request_line b 0 blen with
      | Stdlib.Error e -> S_error e
      | Stdlib.Ok (method_, target_, version_) ->
        st.method_ <- Some method_;
        st.target <- Some target_;
        st.version <- Some version_;
-       Buffer.clear st.line;
+       st.line <- None;
        st.line_cr <- false;
        st.head <- Some (Header_parser.create ~limits:st.limits ());
        st.phase <- Head;
-       S_ok pos)
+       S_ok next)
+
+let ensure_line st =
+  match st.line with
+  | Some b -> b
+  | None ->
+    let b = Buffer.create 64 in
+    st.line <- Some b;
+    b
+
+let line_pending st =
+  match st.line with
+  | Some b -> Buffer.length b > 0
+  | None -> false
 
 let line_step st buf pos stop =
+  assert (pos >= 0 && stop >= pos && stop <= Bytes.length buf);
   if st.line_cr then
-    if pos < stop && Bytes.get buf pos = '\n' then begin
-      let bytes = Buffer.to_bytes st.line in
-      let bytes = Bytes.sub bytes 0 (Bytes.length bytes - 1) in
-      finish_line st bytes (pos + 1)
+    if pos < stop && Bytes.unsafe_get buf pos = '\n' then begin
+      let lb = ensure_line st in
+      let bytes = Buffer.to_bytes lb in
+      finish_line st bytes (Bytes.length bytes - 1) (pos + 1)
     end
     else if pos >= stop then S_need stop
     else S_error (Ax_types.Error.Malformed_request { message = "bare CR in request line" })
   else begin
-    let rec find i = if i >= stop then -1 else if Bytes.get buf i = '\n' then i else find (i + 1) in
+    let rec find i = if i >= stop then -1 else if Bytes.unsafe_get buf i = '\n' then i else find (i + 1) in
     let j = find pos in
     if j < 0 then begin
-      Buffer.add_subbytes st.line buf pos (stop - pos);
-      st.line_cr <- stop > pos && Bytes.get buf (stop - 1) = '\r';
+      let lb = ensure_line st in
+      Buffer.add_subbytes lb buf pos (stop - pos);
+      st.line_cr <- stop > pos && Bytes.unsafe_get buf (stop - 1) = '\r';
       S_need stop
     end
     else if j = pos then S_error (Ax_types.Error.Malformed_request { message = "bare LF in request line" })
-    else if Bytes.get buf (j - 1) = '\r' then begin
-      Buffer.add_subbytes st.line buf pos (j - 1 - pos);
-      finish_line st (Buffer.to_bytes st.line) (j + 1)
+    else if Bytes.unsafe_get buf (j - 1) = '\r' then begin
+      if line_pending st then begin
+        let lb = ensure_line st in
+        Buffer.add_subbytes lb buf pos (j - 1 - pos);
+        let bytes = Buffer.to_bytes lb in
+        finish_line st bytes (Bytes.length bytes) (j + 1)
+      end
+      else begin
+        (* Fast path: the whole request line is inside this slice. Copy it
+           once so target spans point into parser-owned bytes, never into
+           the caller's buffer. *)
+        let bytes = Bytes.sub buf pos (j - 1 - pos) in
+        finish_line st bytes (Bytes.length bytes) (j + 1)
+      end
     end
     else S_error (Ax_types.Error.Malformed_request { message = "bare LF in request line" })
   end
@@ -137,7 +245,7 @@ let line_step st buf pos stop =
 let create ?limits () =
   {
     limits = Option.value ~default:Limits.default limits;
-    line = Buffer.create 128;
+    line = None;
     line_cr = false;
     phase = Line;
     method_ = None;
