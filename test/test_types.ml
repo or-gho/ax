@@ -211,3 +211,49 @@ let%expect_test "content-type preservation and with_header round-trip" =
          && Status.code (Response.status resp) = code
          && show_body resp = "{}"));
   [%expect {||}]
+
+(* ---------- Headers.append (paired airlock with middleware/cors) ---------- *)
+
+let hdr_fields h =
+  Headers.fold (fun acc n v -> (n, v) :: acc) [] h |> List.rev
+
+let gen_headers =
+  QCheck.map
+    (fun pairs ->
+      match Headers.of_list pairs with
+      | Ok h -> h
+      | Error _ -> assert false)
+    (QCheck.list_size (QCheck.Gen.int_range 0 6)
+       (QCheck.pair token_string token_string))
+
+let%expect_test "headers append snapshot: order and get precedence" =
+  let a = Headers.of_list_exn [ ("x-a", "1"); ("x-b", "2") ] in
+  let b = Headers.of_list_exn [ ("x-a", "3"); ("x-c", "4") ] in
+  let merged = Headers.append a b in
+  print_endline (Headers.to_debug_string merged);
+  print_endline
+    (string_of_bool (Headers.get merged "x-a" = Some "1"));
+  print_endline
+    (string_of_bool (Headers.get_all merged "x-a" = [ "1"; "3" ]));
+  [%expect {|
+    Headers.of_list [("x-a", "1"); ("x-b", "2"); ("x-a", "3"); ("x-c", "4")]
+    true
+    true
+    |}]
+
+let%expect_test "headers append preserves order and get precedence" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"headers append" ~count:300
+       (QCheck.pair gen_headers gen_headers)
+       (fun (a, b) ->
+         let merged = Headers.append a b in
+         let fa = hdr_fields a and fb = hdr_fields b in
+         hdr_fields merged = fa @ fb
+         && List.for_all
+              (fun (n, _) ->
+                Headers.get merged n
+                = (match Headers.get a n with
+                   | Some _ as r -> r
+                   | None -> Headers.get b n))
+              (fa @ fb)));
+  [%expect {||}]

@@ -164,7 +164,10 @@ let add n v t =
 
 (* Both inputs are already validated by construction, so the merge is a
    single append with no re-validation. *)
-let append t1 t2 = { fields = t1.fields @ t2.fields }
+let append t1 t2 =
+  let fields = t1.fields @ t2.fields in
+  assert (List.length fields = List.length t1.fields + List.length t2.fields);
+  { fields }
 
 let get t name =
   let rec find = function

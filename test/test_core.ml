@@ -221,3 +221,158 @@ let%expect_test "unmatched routes never invoke the handler" =
          let code = status_code resp in
          !calls = 0 && (code = 404 || code = 405)));
   [%expect {| |}]
+
+(* ---------- App precomposition oracle (audit N1/N2) ---------- *)
+
+(* Middleware and handlers record their trace into [events]; the oracle
+   below rebuilds the pre-refactor semantics — a per-request
+   [Middleware.chain] fold over the raw route handler — and requires
+   [App.handle] to produce identical status, body, and trace. *)
+
+let oracle_events = ref []
+
+let oracle_mw i (next : Handler.t) : Handler.t =
+  fun ctx ->
+    oracle_events := ("e" ^ string_of_int i) :: !oracle_events;
+    let resp = next ctx in
+    oracle_events := ("x" ^ string_of_int i) :: !oracle_events;
+    resp
+
+let oracle_handler hid (_ctx : Context.t) : Response.t =
+  oracle_events := ("h" ^ string_of_int hid) :: !oracle_events;
+  Response.make Status.ok Headers.empty
+    (Body.of_bytes ("h" ^ string_of_int hid))
+
+type oracle_op =
+  | OUse of int
+  | ORoute of Method.t * string * int
+
+let oracle_pats = [ "/"; "/a"; "/b/:x"; "/c/*"; "/d/e/:y" ]
+
+let oracle_paths =
+  [| "/"; "/a"; "/b/1"; "/b/x"; "/c/p/q"; "/c"; "/d/e/9"; "/d/e"; "/nope";
+     "/a/b"; "/b/" |]
+
+let pick_from pool =
+  QCheck.map (fun i -> List.nth pool (i mod List.length pool)) gen_natural
+
+let gen_op =
+  QCheck.map
+    (fun ((tag, m), (p, h)) ->
+      if tag land 3 = 0 then OUse (tag land 7) else ORoute (m, p, h land 3))
+    (QCheck.pair
+       (QCheck.pair gen_natural gen_method)
+       (QCheck.pair (pick_from oracle_pats) gen_natural))
+
+let gen_ops = QCheck.list_size (QCheck.Gen.int_range 0 10) gen_op
+
+let gen_queries =
+  QCheck.list_size (QCheck.Gen.int_range 0 15)
+    (QCheck.pair gen_method
+       (QCheck.map
+          (fun i -> oracle_paths.(i mod Array.length oracle_paths))
+          gen_natural))
+
+let oracle_build ops =
+  let seen = ref [] in
+  let app = ref (App.create ()) in
+  let mws = ref [] in
+  let srouter = ref (Router.Simple.create ()) in
+  List.iter
+    (fun op ->
+      match op with
+      | OUse i ->
+        let mw = oracle_mw i in
+        app := App.use mw !app;
+        mws := mw :: !mws
+      | ORoute (m, p, hid) ->
+        if
+          not (List.exists (fun (m2, p2) -> m2 = m && p2 = p) !seen)
+        then begin
+          seen := (m, p) :: !seen;
+          app := App.route m p (oracle_handler hid) !app;
+          (match Router.Simple.add !srouter m p hid with
+           | Ok r -> srouter := r
+           | Error _ -> assert false)
+        end)
+    ops;
+  (!app, List.rev !mws, !srouter)
+
+let oracle_ref_handle mws srouter req m path =
+  match Router.Simple.lookup srouter m path with
+  | Router.Simple.No_match -> Error_handling.not_found ()
+  | Router.Simple.Method_not_allowed ms ->
+    Error_handling.method_not_allowed ms
+  | Router.Simple.Match (hid, params) ->
+    let ctx = Context.create req params in
+    let h = oracle_handler hid in
+    (try Middleware.chain mws (Handler.apply h) ctx
+     with exn -> Error_handling.of_exception exn)
+
+let%expect_test "404 and 405 bypass the middleware pipeline (legacy parity)" =
+  oracle_events := [];
+  let mw (next : Handler.t) (ctx : Context.t) : Response.t =
+    oracle_events := "mw" :: !oracle_events;
+    next ctx
+  in
+  let app =
+    App.create () |> App.use mw |> App.get "/only" (fun _ -> Response.text "ok")
+  in
+  ignore (App.handle app (mk_request Method.Get "/missing"));
+  ignore (App.handle app (mk_request Method.Put "/only"));
+  Printf.printf "events=%d\n" (List.length !oracle_events);
+  [%expect {|events=0|}]
+
+let%expect_test "app precomposition equals naive chain oracle" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"app precomposition oracle" ~count:80
+       (QCheck.pair gen_ops gen_queries)
+       (fun (ops, queries) ->
+         oracle_events := [];
+         let (app, mws, srouter) = oracle_build ops in
+         List.for_all
+           (fun (m, path) ->
+             let req = mk_request m path in
+             oracle_events := [];
+             let r1 = App.handle app req in
+             let o1 = (status_code r1, body_string r1) in
+             let t1 = List.rev !oracle_events in
+             oracle_events := [];
+             let r2 = oracle_ref_handle mws srouter req m path in
+             let o2 = (status_code r2, body_string r2) in
+             let t2 = List.rev !oracle_events in
+             o1 = o2 && t1 = t2)
+           queries));
+  [%expect {||}]
+
+(* ---------- minor_words hot-path snapshot ---------- *)
+
+let%expect_test "minor_words hot path — App.handle" =
+  let events = ref [] in
+  let mw i (next : Handler.t) : Handler.t =
+    fun ctx ->
+      events := i :: !events;
+      next ctx
+  in
+  let app =
+    App.create ()
+    |> App.use (mw 1)
+    |> App.use (mw 2)
+    |> App.get "/users/:id" (fun ctx ->
+           let _ = Context.param ctx "id" in
+           Response.json "{\"ok\":true}")
+  in
+  let req =
+    Request.get "/users/42" ~query:"page=3"
+      ~headers:(Headers.of_list_exn [ ("host", "x") ])
+  in
+  for _ = 1 to 20 do
+    ignore (App.handle app req)
+  done;
+  let w0 = (Gc.quick_stat ()).Gc.minor_words in
+  for _ = 1 to 100 do
+    ignore (App.handle app req)
+  done;
+  let w1 = (Gc.quick_stat ()).Gc.minor_words in
+  Printf.printf "minor_words_delta=%d\n" (int_of_float (w1 -. w0));
+  [%expect {| minor_words_delta=13024 |}]

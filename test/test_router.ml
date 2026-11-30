@@ -320,6 +320,48 @@ let%expect_test "radix router plugs into core app" =
   print_endline ("GET /users/42 -> " ^ show (Core.App.handle app (req "/users/42")));
   print_endline ("GET /missing -> " ^ show (Core.App.handle app (req "/missing")));
   [%expect
-    {|GET /users/42 -> status=200 body="user=42"
-      GET /missing -> status=404 body="404 Not Found"
+    {|
+    GET /users/42 -> status=200 body="user=42"
+    GET /missing -> status=404 body="404 Not Found"
     |}]
+
+(* ---------- split_path oracle (audit: custom splitter vs reference) ---------- *)
+
+let ref_split_path s =
+  match String.split_on_char '/' s with
+  | [] -> []
+  | _ :: rest -> rest
+
+let gen_spath_seg =
+  QCheck.map
+    (fun (empty, s) -> if empty then "" else s)
+    (QCheck.pair QCheck.bool token_string)
+
+let gen_spath =
+  QCheck.map
+    (fun segs -> "/" ^ String.concat "/" segs)
+    (QCheck.list_size (QCheck.Gen.int_range 0 6) gen_spath_seg)
+
+let%expect_test "split_path edge cases" =
+  List.iter
+    (fun p ->
+      Printf.printf "%S -> %s\n" p
+        (String.concat " "
+           (List.map
+              (fun s -> "\"" ^ s ^ "\"")
+              (Path_pattern.split_path p))))
+    [ "/"; "//"; "/a/"; "/a//b"; "/x/y/z"; "/a/b/" ];
+  [%expect {|
+    "/" -> ""
+    "//" -> "" ""
+    "/a/" -> "a" ""
+    "/a//b" -> "a" "" "b"
+    "/x/y/z" -> "x" "y" "z"
+    "/a/b/" -> "a" "b" ""
+    |}]
+
+let%expect_test "split_path matches reference splitter" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"split_path oracle" ~count:500 gen_spath
+       (fun path -> Path_pattern.split_path path = ref_split_path path));
+  [%expect {||}]
