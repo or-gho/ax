@@ -1,32 +1,23 @@
-type route = {
-  method_ : Ax_types.Method.t;
-  source : string;
-  pattern : Router.Path_pattern.t;
-  handler : Handler.t;
-}
-
 type t = {
-  routes : route list;
+  routes : Handler.t Router.Radix.t;
   middlewares : Middleware.t list;
 }
 
 let create ?router () =
-  (* Dispatch matches over the immutable [routes] snapshot, so route state is
-     frozen at registration. The optional router argument is retained for
-     source compatibility. *)
+  (* [App.t] is fully immutable: route registration returns an updated
+     persistent [Router.Radix.t] snapshot, so worker domains can share it
+     without locks. The optional router argument is retained for source
+     compatibility; lookup always uses the radix trie. *)
   let _ = router in
-  { routes = []; middlewares = [] }
+  { routes = Router.Radix.create (); middlewares = [] }
 
 let use t middleware =
   { t with middlewares = t.middlewares @ [ middleware ] }
 
 let route t m path handler =
-  match Router.Path_pattern.compile path with
-  | Error msg -> invalid_arg msg
-  | Ok pattern ->
-    if List.exists (fun r -> r.method_ = m && r.source = path) t.routes then
-      invalid_arg "duplicate route"
-    else { t with routes = t.routes @ [{ method_ = m; source = path; pattern; handler }] }
+  (match Router.Radix.add t.routes m path handler with
+   | Ok routes -> { t with routes }
+   | Error msg -> invalid_arg msg)
 
 let get t path handler = route t Ax_types.Method.Get path handler
 
@@ -50,23 +41,12 @@ let dispatch t handler params req =
    with exn -> Error_handling.of_exception exn)
 
 let handle t req =
-  let method_ = Ax_types.Request.method_ req in
-  let path = Ax_types.Request.Target.path (Ax_types.Request.target req) in
-  let matches =
-    List.filter_map
-      (fun r ->
-        match Router.Path_pattern.match_path r.pattern path with
-        | Some params -> Some (r, params)
-        | None -> None)
-      t.routes
-  in
-  match List.find_opt (fun (r, _) -> r.method_ = method_) matches with
-  | Some (r, params) -> dispatch t r.handler params req
-  | None ->
-    match matches with
-    | [] -> Error_handling.not_found ()
-    | _ ->
-      let allowed =
-        matches |> List.map (fun (r, _) -> r.method_) |> List.sort_uniq compare
-      in
-      Error_handling.method_not_allowed allowed
+  match
+    Router.Radix.lookup t.routes
+      (Ax_types.Request.method_ req)
+      (Ax_types.Request.Target.path (Ax_types.Request.target req))
+  with
+  | Router.Radix.No_match -> Error_handling.not_found ()
+  | Router.Radix.Method_not_allowed methods ->
+    Error_handling.method_not_allowed methods
+  | Router.Radix.Match (handler, params) -> dispatch t handler params req

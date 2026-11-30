@@ -31,7 +31,7 @@ Depends on: `types/` and `router/` interface only. Depended on by: `io/`, `middl
 ## Decisions
 - Use direct style for handlers; OCaml 5 effects can support suspension below core while keeping core independent of the event loop.
 - Use a typed key-value store for per-request state so middleware can pass values without core knowing their types.
-- Hold the router as a first-class module selected at app creation, allowing implementations to be swapped.
+- Hold the route table as a persistent `Router.Radix.t` snapshot inside an immutable `App.t`, so worker domains share it without locks (`~router` remains accepted for compatibility).
 - Use `handler -> handler` middleware so middleware composes with function composition.
 - Choose context-based handlers: a single per-request value can expose request data, route params, and typed middleware state, keeping JSON handlers from needing separate arguments or state lookups. The child specs did not yet contain concrete side-by-side examples; this decision follows their documented responsibilities.
 

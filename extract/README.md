@@ -73,9 +73,10 @@ let () =
   (match Cookies.get "session" ctx with
    | Ok v -> Printf.printf "session=%s\n" v
    | Error _ -> print_endline "session: missing");
+  let open Extract in
   let combined =
-    Combinators.( let* ) (Params.int "id") (fun id ->
-        Combinators.( let+ ) (Query.int "page") (fun page -> id * 100 + page))
+    (let*) (Params.int "id") (fun id ->
+        (let+) (Query.int "page") (fun page -> id * 100 + page))
   in
   (match combined ctx with
    | Ok n -> Printf.printf "combined=%d\n" n

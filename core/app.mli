@@ -1,8 +1,10 @@
 type t
 
 val create : ?router:(module Router.S) -> unit -> t
-(** When [router] is omitted, the app uses the router supplied by the
-    framework's default wiring; core still depends only on [Router.S]. *)
+(** [t] is fully immutable: every registration returns an updated [t] and
+    the route table is a persistent [Router.Radix.t] snapshot shared safely
+    across worker domains. [~router] is accepted for compatibility but
+    dispatch always uses the radix trie. *)
 
 val use : t -> Middleware.t -> t
 val get : t -> string -> Handler.t -> t

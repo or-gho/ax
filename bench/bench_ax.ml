@@ -22,11 +22,16 @@ let probe_names = [| "early"; "middle"; "late"; "param"; "404" |]
 
 let bench_router () =
   let simple = Router.Simple.create () in
-  let radix = Router.Radix.create () in
+  let radix =
+    List.fold_left
+      (fun r (m, p) ->
+        match Router.Radix.add r m p 0 with
+        | Ok r -> r
+        | Error _ -> assert false)
+      (Router.Radix.create ()) route_specs
+  in
   List.iter
-    (fun (m, p) ->
-      ignore (Router.Simple.add simple m p 0);
-      ignore (Router.Radix.add radix m p 0))
+    (fun (m, p) -> ignore (Router.Simple.add simple m p 0))
     route_specs;
   Array.to_list
     (Array.mapi

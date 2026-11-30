@@ -8,16 +8,16 @@ type 'h terminal = {
 }
 
 type 'h node = {
-  mutable statics : 'h node StringMap.t;
-  mutable params : (string * 'h node) list;
-  mutable exact : 'h terminal list;
-  mutable wild : 'h terminal list;
+  statics : 'h node StringMap.t;
+  params : (string * 'h node) list;
+  exact : 'h terminal list;
+  wild : 'h terminal list;
 }
 
 type 'h t = {
-  mutable root : 'h node;
-  mutable next_seq : int;
-  registered : (Ax_types.Method.t * string, unit) Hashtbl.t;
+  root : 'h node;
+  next_seq : int;
+  registered : (Ax_types.Method.t * string) list;
 }
 
 type 'h outcome =
@@ -28,8 +28,7 @@ type 'h outcome =
 let new_node () =
   { statics = StringMap.empty; params = []; exact = []; wild = [] }
 
-let create () =
-  { root = new_node (); next_seq = 0; registered = Hashtbl.create 16 }
+let create () = { root = new_node (); next_seq = 0; registered = [] }
 
 let wildcard_last segs =
   let rec go = function
@@ -47,47 +46,62 @@ let param_names segs =
 
 let rec insert node segs method_ value seq param_count =
   match segs with
-  | [] -> node.exact <- { seq; method_; value; param_count } :: node.exact
+  | [] ->
+    { node with
+      exact = { seq; method_; value; param_count } :: node.exact }
   | Path_pattern.Wildcard :: rest ->
     assert (rest = []);
-    node.wild <- { seq; method_; value; param_count } :: node.wild
+    { node with
+      wild = { seq; method_; value; param_count } :: node.wild }
   | Path_pattern.Static s :: rest ->
     let child =
       match StringMap.find_opt s node.statics with
       | Some child -> child
-      | None ->
-        let child = new_node () in
-        node.statics <- StringMap.add s child node.statics;
-        child
+      | None -> new_node ()
     in
-    insert child rest method_ value seq param_count
+    let child = insert child rest method_ value seq param_count in
+    { node with statics = StringMap.add s child node.statics }
   | Path_pattern.Param name :: rest ->
+    let existing = List.find_opt (fun (n, _) -> n = name) node.params in
     let child =
-      match List.find_opt (fun (n, _) -> n = name) node.params with
+      match existing with
       | Some (_, child) -> child
-      | None ->
-        let child = new_node () in
-        node.params <- (name, child) :: node.params;
-        child
+      | None -> new_node ()
     in
-    insert child rest method_ value seq param_count
+    let child = insert child rest method_ value seq param_count in
+    let params =
+      match existing with
+      | Some _ ->
+        List.map
+          (fun (n, c) -> if n = name then (n, child) else (n, c))
+          node.params
+      | None -> (name, child) :: node.params
+    in
+    { node with params }
 
 let add router method_ source value =
   match Path_pattern.compile source with
   | Error e -> Error e
   | Ok pattern ->
-    if Hashtbl.mem router.registered (method_, source) then Error "duplicate route"
+    if
+      List.exists
+        (fun (m, s) -> m = method_ && s = source)
+        router.registered
+    then Error "duplicate route"
     else begin
       let segs = Path_pattern.segments pattern in
       let names = param_names segs in
       assert
         (List.length names = List.length (List.sort_uniq compare names));
       assert (wildcard_last segs);
-      let seq = router.next_seq in
-      router.next_seq <- seq + 1;
-      insert router.root segs method_ value seq (List.length names);
-      Hashtbl.replace router.registered (method_, source) ();
-      Ok router
+      let root =
+        insert router.root segs method_ value router.next_seq
+          (List.length names)
+      in
+      Ok
+        { root;
+          next_seq = router.next_seq + 1;
+          registered = (method_, source) :: router.registered }
     end
 
 let rec collect node segs acc acc_cands =

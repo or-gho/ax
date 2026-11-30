@@ -172,17 +172,17 @@ let%expect_test "body raw, max_bytes, consumed, json" =
 let%expect_test "combinators let* let+ and+" =
   let ctx = get_ctx "/u/7" "page=3" (rparams [ ("id", "7") ]) in
   let both =
-    Extract.Combinators.( and+ ) (Extract.Params.int "id") (Extract.Query.int "page")
+    Extract.( and+ ) (Extract.Params.int "id") (Extract.Query.int "page")
   in
   Printf.printf "and+: %s\n"
     (show (fun (a, b) -> Printf.sprintf "%d,%d" a b) (both ctx));
   let chained =
-    Extract.Combinators.( let* ) (Extract.Params.int "id") (fun id ->
-        Extract.Combinators.( let+ ) (Extract.Query.int "page") (fun page -> id + page))
+    Extract.( let* ) (Extract.Params.int "id") (fun id ->
+        Extract.( let+ ) (Extract.Query.int "page") (fun page -> id + page))
   in
   Printf.printf "let*+let+: %s\n" (show_int (chained ctx));
   let failing =
-    Extract.Combinators.( let* ) (Extract.Params.int "missing") (fun _ ->
+    Extract.( let* ) (Extract.Params.int "missing") (fun _ ->
         Extract.Query.int "page")
   in
   Printf.printf "let* short-circuit: %s\n" (show_int (failing ctx));

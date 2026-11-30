@@ -103,7 +103,11 @@ Batch 9A landed the zero-allocation hot path: span-backed
 buffer, >32 KiB falls back to heap strings), `while`-loop byte scanners
 guarded by paired slice-bounds `assert`s, `[@zero_alloc]`-verified leaf
 helpers under `-zero-alloc-check default`, and direct-to-buffer response
-serialization. Public `Ax` API and `.mli` contracts are unchanged.
+serialization. Batch 9D made `App.t` a fully immutable record whose route
+table is a persistent `Router.Radix.t` snapshot (path-copying `add`,
+list-based duplicate set — no `Hashtbl`, no mutable nodes), so worker
+domains share it without locks; `pipeline.app_handle` now dispatches
+through the radix trie. Public `Ax` API and `.mli` contracts are unchanged.
 
 | Benchmark | ops/sec (main) | ops/sec (oxcaml) | ns/op (main) | ns/op (oxcaml) | words/op (main) | words/op (oxcaml) | Δ words |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -111,7 +115,7 @@ serialization. Public `Ax` API and `.mli` contracts are unchanged.
 | http1.parse.post | 313,586 | 673,506 | 3188.9 | 1484.8 | 884.72 | 279.00 | −69% |
 | http1.serialize.alloc | 1,436,573 | 3,417,060 | 696.1 | 292.6 | 157.27 | 72.00 | −54% |
 | http1.serialize_into | 1,379,805 | 4,241,426 | 724.7 | 235.8 | 159.90 | 42.00 | −74% |
-| pipeline.app_handle | 473,750 | 605,470 | 2110.8 | 1651.6 | 508.56 | 422.00 | −17% |
+| pipeline.app_handle | 473,750 | 610,624 | 2110.8 | 1637.7 | 508.56 | 428.00 | −16% |
 
 Residual `words/op` is dominated by the `Request.t`/`Response.t` values
 themselves (method, target spans, header pairs) — parsing can no longer

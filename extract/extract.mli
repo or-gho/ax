@@ -12,3 +12,5 @@ module Body = Body
 module Json = Json
 module Combinators = Combinators
 module Syntax = Combinators
+
+include module type of Combinators

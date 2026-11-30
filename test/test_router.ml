@@ -176,15 +176,15 @@ let%expect_test _ =
 
 let%expect_test "radix router lookup snapshot" =
   let router = Radix.create () in
-  let add method_ pattern value =
+  let add router method_ pattern value =
     match Radix.add router method_ pattern value with
-    | Ok _ -> ()
+    | Ok router -> router
     | Error e -> failwith e
   in
-  add Method.Get "/users/new" 1;
-  add Method.Get "/users/:id" 2;
-  add Method.Post "/users/:id" 3;
-  add Method.Get "/files/*" 4;
+  let router = add router Method.Get "/users/new" 1 in
+  let router = add router Method.Get "/users/:id" 2 in
+  let router = add router Method.Post "/users/:id" 3 in
+  let router = add router Method.Get "/files/*" 4 in
   let show method_ path =
     match Radix.lookup router method_ path with
     | Radix.Match (value, params) ->
@@ -271,15 +271,17 @@ let%expect_test "radix_simple_oracle_equivalence" =
        (QCheck.pair gen_routes gen_queries)
        (fun (routes, queries) ->
          let rs = Simple.create () and rr = Radix.create () in
-         List.iteri
-           (fun i (m, pat) ->
-             let sres = Simple.add rs m pat i in
-             let rres = Radix.add rr m pat i in
-             match sres, rres with
-             | Error a, Error b -> assert (a = b)
-             | Ok _, Ok _ -> ()
-             | _ -> assert false)
-           routes;
+         let rr =
+           List.fold_left
+             (fun rr (i, (m, pat)) ->
+               let sres = Simple.add rs m pat i in
+               let rres = Radix.add rr m pat i in
+               match sres, rres with
+               | Error a, Error b -> assert (a = b)
+               | Ok _, Ok r -> r
+               | _ -> assert false)
+             rr (List.mapi (fun i x -> (i, x)) routes)
+         in
          List.iter
            (fun (m, path) ->
              assert
