@@ -19,3 +19,6 @@ pnpm-debug.log*
 # Local toolchain symlink and dune-generated install manifest
 _opam
 ax.install
+
+# Dune-generated compilation database
+compile_commands.json

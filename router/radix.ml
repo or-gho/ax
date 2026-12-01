@@ -1,5 +1,3 @@
-module StringMap = Map.Make (String)
-
 type 'h terminal =
   { seq : int
   ; method_ : Ax_types.Method.t
@@ -8,7 +6,7 @@ type 'h terminal =
   }
 
 type 'h node =
-  { statics : 'h node StringMap.t
+  { statics : (string * 'h node) list
   ; params : (string * 'h node) list
   ; exact : 'h terminal list
   ; wild : 'h terminal list
@@ -25,7 +23,7 @@ type 'h outcome =
   | No_match
   | Method_not_allowed of Ax_types.Method.t list
 
-let new_node () = { statics = StringMap.empty; params = []; exact = []; wild = [] }
+let new_node () = { statics = []; params = []; exact = []; wild = [] }
 let create () = { root = new_node (); next_seq = 0; registered = [] }
 
 let param_names segs =
@@ -36,6 +34,19 @@ let param_names segs =
     segs
 ;;
 
+let rec find_child labels key =
+  match labels with
+  | [] -> None
+  | (k, child) :: rest -> if k = key then Some child else find_child rest key
+;;
+
+let rec put_child labels key child =
+  match labels with
+  | [] -> [ key, child ]
+  | (k, c) :: rest ->
+    if k = key then (k, child) :: rest else (k, c) :: put_child rest key child
+;;
+
 let rec insert node segs method_ value seq param_count =
   match segs with
   | [] -> { node with exact = { seq; method_; value; param_count } :: node.exact }
@@ -43,12 +54,12 @@ let rec insert node segs method_ value seq param_count =
     { node with wild = { seq; method_; value; param_count } :: node.wild }
   | Path_pattern.Static s :: rest ->
     let child =
-      match StringMap.find_opt s node.statics with
+      match find_child node.statics s with
       | Some child -> child
       | None -> new_node ()
     in
     let child = insert child rest method_ value seq param_count in
-    { node with statics = StringMap.add s child node.statics }
+    { node with statics = put_child node.statics s child }
   | Path_pattern.Param name :: rest ->
     let existing = List.find_opt (fun (n, _) -> n = name) node.params in
     let child =
@@ -89,46 +100,110 @@ let add router method_ source value =
         })
 ;;
 
-let rec collect node segs acc acc_cands =
-  let acc_cands = List.fold_left (fun cs t -> (t, acc) :: cs) acc_cands node.wild in
-  match segs with
-  | [] -> List.fold_left (fun cs t -> (t, acc) :: cs) acc_cands node.exact
-  | head :: rest ->
+(* Allocation-free slice equality: [path[pos..pos+len)] vs [key].
+   Callers establish [pos + len <= String.length path] and
+   [len = String.length key] before calling. *)
+let rec slice_eq path pos len key k =
+  k >= len
+  || (String.unsafe_get path (pos + k) = String.unsafe_get key k
+      && slice_eq path pos len key (k + 1))
+;;
+
+(* Static edge lookup over the label list: byte-exact, case-sensitive,
+   no substring allocation. Fan-out per node is small, so a linear scan
+   beats materializing the segment. *)
+let rec find_static labels path pos len =
+  match labels with
+  | [] -> None
+  | (key, child) :: rest ->
+    if String.length key = len && slice_eq path pos len key 0
+    then Some child
+    else find_static rest path pos len
+;;
+
+(* Cursor scan equivalent to [Path_pattern.split_path]: segments are the
+   spans between ["/"] separators starting at index 1, including empty
+   spans for ["//"], a trailing [""] for "/a/", and [""] for "/".
+   [pos > n] ends iteration, matching the old list producer exactly.
+   Manual recursion replaces [List.fold_left] so no closure is allocated
+   per trie node visited. *)
+let rec add_terms terms acc cs =
+  match terms with
+  | [] -> cs
+  | t :: rest -> add_terms rest acc ((t, acc) :: cs)
+;;
+
+let rec collect node path n pos acc acc_cands =
+  let acc_cands = add_terms node.wild acc acc_cands in
+  if pos > n
+  then add_terms node.exact acc acc_cands
+  else (
+    let j =
+      try String.index_from path pos '/' with
+      | Not_found -> n
+    in
+    let len = j - pos in
+    let next = j + 1 in
     let acc_cands =
-      match StringMap.find_opt head node.statics with
-      | Some child -> collect child rest acc acc_cands
+      match find_static node.statics path pos len with
+      | Some child -> collect child path n next acc acc_cands
       | None -> acc_cands
     in
-    if head = ""
+    if len = 0
     then acc_cands
-    else
-      List.fold_left
-        (fun cs (name, child) -> collect child rest ((name, head) :: acc) cs)
-        acc_cands
-        node.params
+    else collect_params node.params path n next pos len acc acc_cands)
+
+and collect_params params path n next pos len acc cs =
+  match params with
+  | [] -> cs
+  | (name, child) :: rest ->
+    collect_params
+      rest
+      path
+      n
+      next
+      pos
+      len
+      acc
+      (collect child path n next ((name, pos, len) :: acc) cs)
+;;
+
+(* Materializes capture triples into (name, value) pairs in route order
+   (captures accumulate deepest-first, so the result is already
+   shallowest-first — no intermediate [List.rev]). *)
+let rec materialize path caps acc =
+  match caps with
+  | [] -> acc
+  | (name, pos, len) :: rest ->
+    materialize path rest ((name, String.sub path pos len) :: acc)
+;;
+
+let rec pick_best method_ best cands =
+  match cands with
+  | [] -> best
+  | (t, caps) :: rest ->
+    let best =
+      if t.method_ <> method_
+      then best
+      else (
+        match best with
+        | Some (bt, _) when bt.seq < t.seq -> best
+        | _ -> Some (t, caps))
+    in
+    pick_best method_ best rest
 ;;
 
 let lookup router method_ path =
   if String.length path = 0 || path.[0] <> '/'
   then No_match
   else (
-    let cands = collect router.root (Path_pattern.split_path path) [] [] in
-    let best =
-      List.fold_left
-        (fun best (t, caps) ->
-           if t.method_ <> method_
-           then best
-           else (
-             match best with
-             | Some (bt, _) when bt.seq < t.seq -> best
-             | _ -> Some (t, caps)))
-        None
-        cands
-    in
+    let n = String.length path in
+    let cands = collect router.root path n 1 [] [] in
+    let best = pick_best method_ None cands in
     match best with
     | Some (t, caps) ->
       let params =
-        match Params.of_list (List.rev caps) with
+        match Params.of_list (materialize path caps []) with
         | Ok params -> params
         (* Unreachable: [Path_pattern.compile] rejects duplicate parameter
            names, so the captured (name, value) pairs are unique. *)
