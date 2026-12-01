@@ -1,4 +1,4 @@
-open Core
+open Ax_core
 open Ax_types
 
 let body_ctx s =
@@ -6,17 +6,17 @@ let body_ctx s =
     Request.make Method.Post (Request.Target.make "/")
       Version.Http11 Headers.empty (Body.of_bytes s)
   in
-  Context.create req Router.Params.empty
+  Context.create req Ax_router.Params.empty
 
 let err_str = function
-  | Extract.Extractor.Missing_field { source; name } ->
+  | Ax_extract.Extractor.Missing_field { source; name } ->
     Printf.sprintf "Missing_field(%s,%s)" source name
-  | Extract.Extractor.Invalid_format { source; name; expected; raw } ->
+  | Ax_extract.Extractor.Invalid_format { source; name; expected; raw } ->
     Printf.sprintf "Invalid_format(%s,%s,%s,%S)" source name expected raw
-  | Extract.Extractor.Body_too_large { max_bytes; actual_bytes } ->
+  | Ax_extract.Extractor.Body_too_large { max_bytes; actual_bytes } ->
     Printf.sprintf "Body_too_large(%d>%d)" actual_bytes max_bytes
-  | Extract.Extractor.Malformed_json m -> Printf.sprintf "Malformed_json(%S)" m
-  | Extract.Extractor.Body_consumed { source } ->
+  | Ax_extract.Extractor.Malformed_json m -> Printf.sprintf "Malformed_json(%S)" m
+  | Ax_extract.Extractor.Body_consumed { source } ->
     Printf.sprintf "Body_consumed(%s)" source
 
 let show f r =

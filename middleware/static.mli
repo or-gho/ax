@@ -16,7 +16,7 @@ val default_config : prefix:string -> root:string -> config
     [If-None-Match], and [Body.empty] on [HEAD]. Non-matching prefixes pass
     through to the next handler; [POST]/[PUT]/[DELETE] under [prefix] return
     [405 Method Not Allowed] with [Allow: GET, HEAD]. *)
-val layer : config -> Core.Middleware.t
+val layer : config -> Ax_core.Middleware.t
 
 (** Convenience shorthand for [layer (default_config ~prefix ~root)]. *)
-val serve : prefix:string -> root:string -> Core.Middleware.t
+val serve : prefix:string -> root:string -> Ax_core.Middleware.t

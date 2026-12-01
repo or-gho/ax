@@ -2,7 +2,7 @@
 type client
 
 (** Creates a stateful test client with an empty cookie jar. *)
-val client : Core.App.t -> client
+val client : Ax_core.App.t -> client
 
 (** Returns current active [(name, value)] entries in the client's cookie jar. *)
 val cookies : client -> (string * string) list
@@ -15,7 +15,7 @@ val clear_cookies : client -> unit
 val request
   :  ?headers:(string * string) list
   -> ?body:Ax_types.Body.t
-  -> Core.App.t
+  -> Ax_core.App.t
   -> Ax_types.Method.t
   -> string
   -> Ax_types.Response.t

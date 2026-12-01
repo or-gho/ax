@@ -1,3 +1,12 @@
 (mdx
  (files README.md)
- (libraries ax core ax_types router extract middleware io http1 unix))
+ (libraries
+  ax
+  ax.types
+  ax.router
+  ax.core
+  ax.extract
+  ax.middleware
+  ax.io
+  ax.http1
+  unix))

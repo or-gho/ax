@@ -8,7 +8,7 @@ let run ?config app =
   | Error msg -> Error msg
   | Ok valid ->
     let io_config =
-      { Io.Server.host = valid.host
+      { Ax_io.Server.host = valid.host
       ; port = valid.port
       ; max_header_bytes = valid.max_header_bytes
       ; max_body_bytes = valid.max_body_bytes
@@ -18,7 +18,7 @@ let run ?config app =
       ; workers = valid.workers
       }
     in
-    (match Io.Server.serve io_config app with
+    (match Ax_io.Server.serve io_config app with
      | Ok () -> Ok ()
      | Error e ->
        Error (Printf.sprintf "%s: %s" (Ax_types.Error.kind e) (Ax_types.Error.message e)))

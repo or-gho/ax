@@ -21,7 +21,7 @@ let json_headers =
 
 let () =
   let create_user ctx =
-    let open Extract in
+    let open Ax_extract in
     let ext =
       (let*) (Json.json decode_user) (fun u ->
           (let+) (Headers.string_opt "x-request-id") (fun rid ->
@@ -33,11 +33,11 @@ let () =
                    (match rid with Some r -> `String r | None -> `Null))
                 ]))
     in
-    match Extract.run ext ctx with
+    match Ax_extract.run ext ctx with
     | Ok json ->
       Response.json ~status:Status.created
         (Yojson.Safe.to_string json)
-    | Error e -> Extract.error_response e
+    | Error e -> Ax_extract.error_response e
   in
   let app = App.create () |> App.post "/users" create_user in
   let show label resp =

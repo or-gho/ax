@@ -1,8 +1,8 @@
 (library
- (package ax)
  (name ax_types)
+ (public_name ax.types)
  (ocamlopt_flags (:standard -zero-alloc-check default)))
 
 (mdx
  (files README.md)
- (libraries ax_types))
+ (libraries ax ax_types))

@@ -1,8 +1,8 @@
 (library
- (package ax)
- (name extract)
- (libraries core ax_types))
+ (name ax_extract)
+ (public_name ax.extract)
+ (libraries ax_core ax_types))
 
 (mdx
  (files README.md)
- (libraries ax_types router core extract))
+ (libraries ax ax_types ax_router ax_core ax_extract))

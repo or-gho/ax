@@ -19,7 +19,7 @@ module Target : sig
       [poff + plen <= Bytes.length b], [qoff + qlen <= Bytes.length b], and
       [Bytes.get b poff = '/']. Spans are stored as signed 16-bit offsets, so
       callers must use [make] when the region can exceed 32767 bytes.
-      Internal airlock for [Http1.Request_parser]; users should use [make]. *)
+      Internal airlock for [Ax_http1.Request_parser]; users should use [make]. *)
 
   val path : t -> string
   val query : t -> string
@@ -42,7 +42,7 @@ val head : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
 val options : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
 (** Smart constructors for in-memory requests: [Version.Http11], empty
     headers/body by default. Intended for tests and examples driving
-    [Core.App.handle] directly. *)
+    [Ax_core.App.handle] directly. *)
 
 val method_ : t -> Method.t
 val target : t -> Target.t

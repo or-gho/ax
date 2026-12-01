@@ -45,7 +45,7 @@ let () =
   in
   let workers = min 4 (Domain.recommended_domain_count ()) in
   let per_worker = 250 in
-  let results = Io.Server.spawn_workers workers (fun () -> handle_n per_worker) in
+  let results = Ax_io.Server.spawn_workers workers (fun () -> handle_n per_worker) in
   let total = Array.fold_left ( + ) 0 results in
   Printf.printf
     "workers=%d requests=%d status200=%d log_events=%d\n"

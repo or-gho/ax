@@ -1,4 +1,4 @@
-open Router
+open Ax_router
 open Ax_types
 
 let%expect_test _ =
@@ -294,11 +294,11 @@ let%expect_test "radix_simple_oracle_equivalence" =
   [%expect {||}]
 
 let%expect_test "radix router plugs into core app" =
-  let app = Core.App.create () in
+  let app = Ax_core.App.create () in
   let app =
-    Core.App.get "/users/:id" (fun ctx ->
+    Ax_core.App.get "/users/:id" (fun ctx ->
         let id =
-          match Core.Context.param ctx "id" with
+          match Ax_core.Context.param ctx "id" with
           | Some s -> s
           | None -> "?"
         in
@@ -317,8 +317,8 @@ let%expect_test "radix router plugs into core app" =
        | Some s -> s
        | None -> "<taken>")
   in
-  print_endline ("GET /users/42 -> " ^ show (Core.App.handle app (req "/users/42")));
-  print_endline ("GET /missing -> " ^ show (Core.App.handle app (req "/missing")));
+  print_endline ("GET /users/42 -> " ^ show (Ax_core.App.handle app (req "/users/42")));
+  print_endline ("GET /missing -> " ^ show (Ax_core.App.handle app (req "/missing")));
   [%expect
     {|
     GET /users/42 -> status=200 body="user=42"

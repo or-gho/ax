@@ -30,15 +30,15 @@ let create_key (type a) (name : string) : a key =
 
 type t =
   { request : Ax_types.Request.t
-  ; params : Router.Params.t
+  ; params : Ax_router.Params.t
   ; state : (int * entry) list
   }
 
 let create request params = { request; params; state = [] }
 let request t = t.request
 let header t name = Ax_types.Headers.get (Ax_types.Request.headers t.request) name
-let param t name = Router.Params.get t.params name
-let params t = Router.Params.to_list t.params
+let param t name = Ax_router.Params.get t.params name
+let params t = Ax_router.Params.to_list t.params
 let key_name key = key.name
 
 let get t key =

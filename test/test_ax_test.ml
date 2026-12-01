@@ -1,4 +1,4 @@
-open Core
+open Ax_core
 open Ax_types
 
 (* ---------- Ax.Test in-memory client ---------- *)
@@ -17,7 +17,7 @@ let demo_app () =
     App.get
       "/items"
       (fun ctx ->
-         match Extract.Query.int_opt "page" ctx with
+         match Ax_extract.Query.int_opt "page" ctx with
          | Ok (Some p) -> Response.text (string_of_int p)
          | _ -> Response.text "no-page")
       app
@@ -34,7 +34,7 @@ let demo_app () =
     App.get
       "/whoami"
       (fun ctx ->
-         match Extract.Cookies.string "session" ctx with
+         match Ax_extract.Cookies.string "session" ctx with
          | Ok v -> Response.text ("session=" ^ v)
          | Error _ -> Response.make Status.unauthorized Headers.empty Body.empty)
       app

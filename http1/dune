@@ -1,9 +1,9 @@
 (library
- (package ax)
- (name http1)
+ (name ax_http1)
+ (public_name ax.http1)
  (libraries ax_types)
  (ocamlopt_flags (:standard -zero-alloc-check default)))
 
 (mdx
  (files README.md)
- (libraries ax_types http1))
+ (libraries ax ax_types ax_http1))

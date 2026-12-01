@@ -60,13 +60,13 @@ let rec find_header (buf @ local) (headers @ local) target =
    - Never annotate every helper with `@ local` just because it compiles; if a value is short-lived and already scalar-replaced or doesn't escape, keep the signature simple.
    - Avoid mode clutter on cold setup paths: do **not** add `@ local` or `exclave_` to route registration (`App.get`), config validation, or startup wiring.
 3. **Domain Safety via Modes (`portable` / `contended`):**
-   - Mark `Router.S` instances and `Core.App.t` handlers safe for multi-domain worker pools (`SO_REUSEPORT` domains) by avoiding shared mutable state—prefer OxCaml `portable` annotations on read-only route tables rather than locks.
+   - Mark `Ax_router.S` instances and `Ax_core.App.t` handlers safe for multi-domain worker pools (`SO_REUSEPORT` domains) by avoiding shared mutable state—prefer OxCaml `portable` annotations on read-only route tables rather than locks.
 
 ## 3. Zero-Allocation Verification Rules (No Guessing!)
 
 - **Enforce `[@zero_alloc]` on Hot-Path Parsers/Serializers (`BLOCKER`):** Annotate core scanning/comparison/serialization helpers in `http1/` with `[@zero_alloc]` (or `[@zero_alloc opt]`) AND assert `minor_words = 0` in `test/test_http1.ml` `ppx_expect` tests.
 - **Never Assume Zero-Alloc—Measure `minor_words` (`BLOCKER`):**
-  - Every zero-allocation hot path (`Http1.Request_parser`, `Http1.Header_parser`, `Http1.Response_serializer.serialize_into`, `Io.Buffers`) **must** have a `ppx_expect` allocation test asserting exact `Gc.allocated_bytes` / `minor_words` delta (`0 words` after warmup).
+  - Every zero-allocation hot path (`Ax_http1.Request_parser`, `Ax_http1.Header_parser`, `Ax_http1.Response_serializer.serialize_into`, `Ax_io.Buffers`) **must** have a `ppx_expect` allocation test asserting exact `Gc.allocated_bytes` / `minor_words` delta (`0 words` after warmup).
   - If an OxCaml change compiles with `@ local` or `#{...}` but `minor_words` in `bench/` does not drop, find where a closure, `option`, or `result` is still boxing on the heap (`#{ tag; payload }` unboxed tuples/records eliminate `Some x` / `Ok x` boxing).
 - **Buffer Lifetime Airlocks (`local_` + Paired Bounds):**
   - When a span points into a `@ local` `bytes` buffer, assert `0 <= off`, `0 <= len`, `off + len <= Bytes.length buf` at entry, and ensure lazy `string` materialization (`Bytes.sub_string`) only runs when a caller explicitly requests an escaping `string`.
@@ -93,7 +93,7 @@ across `Domain`s. Use it wherever `ax` shares state between the
   (`[@alert "-do_not_spawn_domains"]` on the binding); never disable it
   file-wide.
 - **Annotate shared handler contracts `@ portable` (`BLOCKER`):**
-  `Handler.t` and `Middleware.t` are marked `@ portable` so a handler that
+  `Handler.t` and `Ax_middleware.t` are marked `@ portable` so a handler that
   closes over an unsynchronized `ref`/mutable field fails to compile at
   `App.get`/`App.route` registration time. Request-scoped values
   (`Context.t`, `Request.t`, `Response.t`, `Body.t`) stay `@ contended` —

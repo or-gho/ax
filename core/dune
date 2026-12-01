@@ -1,8 +1,8 @@
 (library
- (package ax)
- (name core)
- (libraries ax_types router))
+ (name ax_core)
+ (public_name ax.core)
+ (libraries ax_types ax_router))
 
 (mdx
  (files README.md)
- (libraries ax_types router core))
+ (libraries ax ax_types ax_router ax_core))

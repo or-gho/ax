@@ -99,7 +99,7 @@ let make ?config () =
     else None
   in
   fun inner ctx ->
-    let req = Core.Context.request ctx in
+    let req = Ax_core.Context.request ctx in
     if is_preflight req
     then
       Ax_types.Response.make

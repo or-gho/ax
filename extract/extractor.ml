@@ -16,7 +16,7 @@ type error =
   | Malformed_json of string
   | Body_consumed of { source : string }
 
-type 'a t = Core.Context.t -> ('a, error) result
+type 'a t = Ax_core.Context.t -> ('a, error) result
 
 let run t ctx = t ctx
 

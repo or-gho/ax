@@ -1,5 +1,5 @@
-let key : string Core.Context.key = Core.Context.create_key "ax.request_id"
-let get ctx = Core.Context.get ctx key
+let key : string Ax_core.Context.key = Ax_core.Context.create_key "ax.request_id"
+let get ctx = Ax_core.Context.get ctx key
 let counter = Atomic.make 0
 
 (* Immutable startup prefix (pid ^ time) + domain-safe atomic counter: no
@@ -56,7 +56,7 @@ let layer
       inner
       ctx
   =
-  let incoming = if trust_incoming then Core.Context.header ctx header else None in
+  let incoming = if trust_incoming then Ax_core.Context.header ctx header else None in
   let rid =
     match incoming with
     | Some v when valid_id v -> v
@@ -64,7 +64,7 @@ let layer
       let g = generate () in
       if valid_id g then g else generate_id ()
   in
-  let ctx' = Core.Context.set ctx key rid in
+  let ctx' = Ax_core.Context.set ctx key rid in
   let resp = inner ctx' in
   let h = set_header header rid (Ax_types.Response.headers resp) in
   Ax_types.Response.make

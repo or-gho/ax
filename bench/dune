@@ -1,6 +1,6 @@
 (executable
  (name bench_ax)
- (libraries ax http1 unix threads.posix))
+ (libraries ax ax_http1 unix threads.posix))
 
 (rule
  (alias bench)

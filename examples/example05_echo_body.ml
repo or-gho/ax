@@ -4,14 +4,14 @@ let () =
   let app =
     App.create ()
     |> App.post "/echo" (fun ctx ->
-        match Extract.Body.raw ctx with
+        match Ax_extract.Body.raw ctx with
         | Ok s ->
           Response.text ~status:Status.accepted s
             |> Response.with_header "x-echo" "yes"
-        | Error e -> Extract.error_response e)
+        | Error e -> Ax_extract.error_response e)
     |> App.get "/agent" (fun ctx ->
         let ua =
-          match Extract.Headers.string "user-agent" ctx with
+          match Ax_extract.Headers.string "user-agent" ctx with
           | Ok s -> s
           | Error _ -> "unknown"
         in

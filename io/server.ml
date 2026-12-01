@@ -12,8 +12,8 @@ type config = {
 let default = {
   host = "127.0.0.1";
   port = 8080;
-  max_header_bytes = Http1.Limits.default.max_header_bytes;
-  max_body_bytes = Http1.Limits.default.max_body_bytes;
+  max_header_bytes = Ax_http1.Limits.default.max_header_bytes;
+  max_body_bytes = Ax_http1.Limits.default.max_body_bytes;
   read_timeout_ms = 5000;
   write_timeout_ms = 5000;
   tls = None;
@@ -179,7 +179,7 @@ let rec accept_all listen_fd cfg app conns =
     (try Unix.setsockopt fd Unix.TCP_NODELAY true with _ -> ());
     let limits =
       {
-        Http1.Limits.default with
+        Ax_http1.Limits.default with
         max_header_bytes = cfg.max_header_bytes;
         max_body_bytes = cfg.max_body_bytes;
       }

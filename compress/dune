@@ -8,12 +8,11 @@
  (files README.md)
  (libraries
   ax
-  compress
-  core
-  ax_types
-  router
-  extract
-  middleware
-  io
-  http1
-  unix))
+  ax.types
+  ax.router
+  ax.core
+  ax.extract
+  ax.middleware
+  ax.io
+  ax.http1
+  compress))

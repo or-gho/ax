@@ -5,7 +5,7 @@ type route =
   }
 
 type t =
-  { routes : Handler.t Router.Radix.t
+  { routes : Handler.t Ax_router.Radix.t
   ; (* [pipeline] is the middleware chain pre-composed as a single
      [Handler.t -> Handler.t] transformer; [rev_routes] remembers each
      route's endpoint — the handler fully composed by any nested scopes but
@@ -24,19 +24,19 @@ let build pipeline routes =
   List.fold_left
     (fun r route ->
        match
-         Router.Radix.add r route.method_ route.path (wrap pipeline route.endpoint)
+         Ax_router.Radix.add r route.method_ route.path (wrap pipeline route.endpoint)
        with
        | Ok r -> r
        | Error _ -> assert false (* routes were validated at registration *))
-    (Router.Radix.create ())
+    (Ax_router.Radix.create ())
     routes
 ;;
 
 let create () =
   (* [App.t] is fully immutable: route registration returns an updated
-     persistent [Router.Radix.t] snapshot, so worker domains can share it
+     persistent [Ax_router.Radix.t] snapshot, so worker domains can share it
      without locks. *)
-  { routes = Router.Radix.create ()
+  { routes = Ax_router.Radix.create ()
   ; pipeline = Fun.id
   ; rev_routes = []
   ; not_found = None
@@ -50,7 +50,7 @@ let use middleware t =
 
 let route m path handler t =
   let wrapped = wrap t.pipeline handler in
-  match Router.Radix.add t.routes m path wrapped with
+  match Ax_router.Radix.add t.routes m path wrapped with
   | Ok routes ->
     { t with
       routes
@@ -100,7 +100,7 @@ let scope prefix sub app =
        let path = join prefix sroute.path in
        let endpoint = wrap sub.pipeline sroute.endpoint in
        match
-         Router.Radix.add acc.routes sroute.method_ path (wrap acc.pipeline endpoint)
+         Ax_router.Radix.add acc.routes sroute.method_ path (wrap acc.pipeline endpoint)
        with
        | Ok routes ->
          { acc with
@@ -128,7 +128,7 @@ let dispatch wrapped params req =
 
 let not_found_response t req =
   match t.not_found with
-  | Some handler -> dispatch (wrap t.pipeline handler) Router.Params.empty req
+  | Some handler -> dispatch (wrap t.pipeline handler) Ax_router.Params.empty req
   | None -> Error_handling.not_found ()
 ;;
 
@@ -172,14 +172,14 @@ let head_response resp =
 let handle t req =
   let method_ = Ax_types.Request.method_ req in
   let path = Ax_types.Request.Target.path (Ax_types.Request.target req) in
-  match Router.Radix.lookup t.routes method_ path with
-  | Router.Radix.Match (wrapped, params) -> dispatch wrapped params req
+  match Ax_router.Radix.lookup t.routes method_ path with
+  | Ax_router.Radix.Match (wrapped, params) -> dispatch wrapped params req
   | outcome ->
     let get_fallback =
       match method_ with
       | Ax_types.Method.Head ->
-        (match Router.Radix.lookup t.routes Ax_types.Method.Get path with
-         | Router.Radix.Match (wrapped, params) -> Some (wrapped, params)
+        (match Ax_router.Radix.lookup t.routes Ax_types.Method.Get path with
+         | Ax_router.Radix.Match (wrapped, params) -> Some (wrapped, params)
          | _ -> None)
       | _ -> None
     in
@@ -187,8 +187,8 @@ let handle t req =
      | Some (wrapped, params) -> head_response (dispatch wrapped params req)
      | None ->
        (match outcome with
-        | Router.Radix.No_match -> not_found_response t req
-        | Router.Radix.Method_not_allowed methods ->
+        | Ax_router.Radix.No_match -> not_found_response t req
+        | Ax_router.Radix.Method_not_allowed methods ->
           Error_handling.method_not_allowed (allow_methods methods)
-        | Router.Radix.Match _ -> assert false))
+        | Ax_router.Radix.Match _ -> assert false))
 ;;

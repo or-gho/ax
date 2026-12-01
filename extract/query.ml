@@ -1,6 +1,6 @@
 let pairs ctx =
   let query =
-    Ax_types.Request.Target.query (Ax_types.Request.target (Core.Context.request ctx))
+    Ax_types.Request.Target.query (Ax_types.Request.target (Ax_core.Context.request ctx))
   in
   Internal.parse_pairs
     ~source:"query"
@@ -35,9 +35,5 @@ let int name ctx =
 let int_opt name ctx =
   match string_opt name ctx with
   | Error e -> Error e
-  | Ok None -> Ok None
-  | Ok (Some raw) ->
-    (match Internal.parse_int ~source:"query" name raw with
-     | Ok n -> Ok (Some n)
-     | Error e -> Error e)
+  | Ok raw -> Internal.parse_int_opt ~source:"query" name raw
 ;;

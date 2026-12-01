@@ -4,26 +4,26 @@ let () =
   let app =
     App.create ()
     |> App.get "/search" (fun ctx ->
-        let open Extract in
+        let open Ax_extract in
         let ext =
           (let*) (Query.int "page") (fun page ->
               (let+) (Query.string_opt "q") (fun q ->
                   (page, q)))
         in
-        match Extract.run ext ctx with
+        match Ax_extract.run ext ctx with
         | Ok (page, q) ->
           let q_str = match q with Some s -> s | None -> "" in
           Response.text
             (Printf.sprintf "page=%d q=%s" page q_str)
-        | Error e -> Extract.error_response e)
+        | Error e -> Ax_extract.error_response e)
     |> App.get "/prefs" (fun ctx ->
-        let open Extract in
+        let open Ax_extract in
         let ext =
           (let*) (Cookies.string "session") (fun session ->
               (let+) (Headers.string_opt "x-theme") (fun theme ->
                   (session, theme)))
         in
-        match Extract.run ext ctx with
+        match Ax_extract.run ext ctx with
         | Ok (session, theme) ->
           let theme_str = match theme with Some t -> t | None -> "light" in
           Response.text

@@ -29,10 +29,10 @@ let build_app sink =
   let app =
     App.get "/items/:id" (fun ctx ->
         let id =
-          match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
+          match Ax_extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
         in
         let count =
-          match Extract.Query.int "count" ctx with Ok n -> n | Error _ -> -1
+          match Ax_extract.Query.int "count" ctx with Ok n -> n | Error _ -> -1
         in
         let who =
           match Context.get ctx key with Some p -> p | None -> "anon"
@@ -44,9 +44,9 @@ let build_app sink =
   in
   let app =
     App.post "/echo" (fun ctx ->
-        match Extract.Json.json (fun s -> Ok s) ctx with
+        match Ax_extract.Json.json (fun s -> Ok s) ctx with
         | Ok s -> Response.make Status.ok Headers.empty (Body.of_bytes ("echo:" ^ s))
-        | Error (Extract.Extractor.Malformed_json _) ->
+        | Error (Ax_extract.Extractor.Malformed_json _) ->
           Response.make Status.bad_request Headers.empty (Body.of_bytes "bad:malformed")
         | Error _ ->
           Response.make Status.bad_request Headers.empty (Body.of_bytes "bad:invalid"))
@@ -115,34 +115,34 @@ let%expect_test "json body extraction" =
 let%expect_test "loopback tcp round-trip via Io" =
   let logs = ref [] in
   let app, _ = build_app (fun s -> logs := s :: !logs) in
-  match Io.Listener.create ~host:"127.0.0.1" ~port:0 with
+  match Ax_io.Listener.create ~host:"127.0.0.1" ~port:0 with
   | Error e -> Printf.printf "listen error: %s\n" (Error.to_debug_string e)
   | Ok lst ->
-    let port = Io.Listener.port lst in
+    let port = Ax_io.Listener.port lst in
     let server =
       Thread.create (fun () ->
-          match Io.Listener.accept lst with
-          | Error _ -> Io.Listener.close lst
+          match Ax_io.Listener.accept lst with
+          | Error _ -> Ax_io.Listener.close lst
           | Ok fd ->
-            let conn = Io.Connection.create ~limits:Http1.Limits.default app in
+            let conn = Ax_io.Connection.create ~limits:Ax_http1.Limits.default app in
             let buf = Bytes.create 4096 in
             let rec loop () =
               match Unix.read fd buf 0 4096 with
               | 0 -> Unix.close fd
               | n ->
-                Io.Connection.feed conn buf ~off:0 ~len:n;
+                Ax_io.Connection.feed conn buf ~off:0 ~len:n;
                 let out = Bytes.create 65536 in
                 let rec drain () =
-                  if Io.Connection.readable conn > 0 then begin
-                    let k = Io.Connection.read_out conn out ~off:0 ~len:(Bytes.length out) in
+                  if Ax_io.Connection.readable conn > 0 then begin
+                    let k = Ax_io.Connection.read_out conn out ~off:0 ~len:(Bytes.length out) in
                     ignore (Unix.write fd out 0 k);
                     drain ()
                   end
                 in
                 drain ();
-                if Io.Connection.state conn <> Io.Connection.Closed then loop ()
+                if Ax_io.Connection.state conn <> Ax_io.Connection.Closed then loop ()
                 else Unix.close fd;
-                Io.Listener.close lst
+                Ax_io.Listener.close lst
             in
             loop ()) ()
     in

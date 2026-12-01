@@ -1,4 +1,4 @@
-open Core
+open Ax_core
 open Ax_types
 
 (* ---------- helpers ---------- *)
@@ -9,7 +9,7 @@ let mk_request m path =
     Version.Http11 Headers.empty Body.empty
 
 let empty_params =
-  match Router.Params.of_list [] with
+  match Ax_router.Params.of_list [] with
   | Ok p -> p
   | Error _ -> assert false
 
@@ -328,7 +328,7 @@ let%expect_test "patch/head/options routes and request constructors" =
 let%expect_test "create_key stamps unique across worker domains" =
   let per_worker = 50 in
   let groups =
-    Io.Server.spawn_workers 4 (fun () ->
+    Ax_io.Server.spawn_workers 4 (fun () ->
         List.init per_worker (fun i -> Context.create_key (string_of_int i)))
   in
   let keys = List.concat (Array.to_list groups) in
@@ -400,7 +400,7 @@ let oracle_build ops =
   let seen = ref [] in
   let app = ref (App.create ()) in
   let mws = ref [] in
-  let srouter = ref (Router.Simple.create ()) in
+  let srouter = ref (Ax_router.Simple.create ()) in
   List.iter
     (fun op ->
       match op with
@@ -414,7 +414,7 @@ let oracle_build ops =
         then begin
           seen := (m, p) :: !seen;
           app := App.route m p (oracle_handler hid) !app;
-          (match Router.Simple.add !srouter m p hid with
+          (match Ax_router.Simple.add !srouter m p hid with
            | Ok r -> srouter := r
            | Error _ -> assert false)
         end)
@@ -422,11 +422,11 @@ let oracle_build ops =
   (!app, List.rev !mws, !srouter)
 
 let oracle_ref_handle mws srouter req m path =
-  match Router.Simple.lookup srouter m path with
-  | Router.Simple.No_match -> Error_handling.not_found ()
-  | Router.Simple.Method_not_allowed ms ->
+  match Ax_router.Simple.lookup srouter m path with
+  | Ax_router.Simple.No_match -> Error_handling.not_found ()
+  | Ax_router.Simple.Method_not_allowed ms ->
     Error_handling.method_not_allowed ms
-  | Router.Simple.Match (hid, params) ->
+  | Ax_router.Simple.Match (hid, params) ->
     let ctx = Context.create req params in
     let h = oracle_handler hid in
     (try Middleware.chain mws (Handler.apply h) ctx

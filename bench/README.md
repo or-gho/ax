@@ -48,9 +48,9 @@
   early/middle/late/param/404 probes), HTTP/1.1 request parsing (small GET,
   ~420 B POST), response serialization (`serialize` vs `serialize_into`),
   in-memory `App.handle` pipeline (Radix + Logger + Cors + Extract),
-  single-stream loopback TCP keep-alive (`Io.Listener` port 0 +
-  `Io.Connection`), and `tcp.concurrent_4w` — 8 concurrent keep-alive client
-  domains × 1,000 requests through `Io.Server.serve ~workers:4`
+  single-stream loopback TCP keep-alive (`Ax_io.Listener` port 0 +
+  `Ax_io.Connection`), and `tcp.concurrent_4w` — 8 concurrent keep-alive client
+  domains × 1,000 requests through `Ax_io.Server.serve ~workers:4`
   (SO_REUSEPORT + `poll(2)` worker pool), 8,000 requests total.
 
 Run with `dune build @bench` (or `dune exec bench/bench_ax.exe`).
@@ -79,7 +79,7 @@ Run with `dune build @bench` (or `dune exec bench/bench_ax.exe`).
 
 Notes:
 
-- `Router.Radix` is 17–41× faster than `Router.Simple` across all probe
+- `Ax_router.Radix` is 17–41× faster than `Ax_router.Simple` across all probe
   categories; `Simple` cost grows linearly with route count (early→late),
   `Radix` stays flat.
 - `http1.parse.*` measures a fresh parser per request (alloc included);
@@ -104,7 +104,7 @@ buffer, >32 KiB falls back to heap strings), `while`-loop byte scanners
 guarded by paired slice-bounds `assert`s, `[@zero_alloc]`-verified leaf
 helpers under `-zero-alloc-check default`, and direct-to-buffer response
 serialization. Batch 9D made `App.t` a fully immutable record whose route
-table is a persistent `Router.Radix.t` snapshot (path-copying `add`,
+table is a persistent `Ax_router.Radix.t` snapshot (path-copying `add`,
 list-based duplicate set — no `Hashtbl`, no mutable nodes), so worker
 domains share it without locks; `pipeline.app_handle` now dispatches
 through the radix trie. Public `Ax` API and `.mli` contracts are unchanged.
@@ -126,7 +126,7 @@ Zero-allocation is enforced, not just measured: `types/dune` and
 `http1/dune` compile with `-zero-alloc-check default`, and
 `test/test_http1.ml` / `test/test_io.ml` carry a `zero-alloc hot path`
 `ppx_expect` block asserting `minor_words` deltas — `Headers.mem`,
-`Io.Buffers.{write,read,consume}` measure exactly `0`; `feed`,
+`Ax_io.Buffers.{write,read,consume}` measure exactly `0`; `feed`,
 `serialize_into`, `Target.path`, and `Connection.{feed,read_out}`
 snapshot their exact residual allocations so any regression fails the
 suite.

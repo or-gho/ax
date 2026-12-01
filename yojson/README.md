@@ -19,7 +19,7 @@ open Ax
 let app =
   App.create ()
   |> App.post "/greet" (fun ctx ->
-      match Extract.run
+      match Ax_extract.run
           (Ax_yojson.body (function
              | `Assoc [ ("name", `String name) ] -> Ok name
              | _ -> Error "expected {\"name\": string}"))

@@ -23,10 +23,10 @@ val spawn_workers : int -> (unit -> 'a) -> 'a array
     share across domains (immutable values, [Atomic.t], or domain-local
     state created inside [f]). *)
 
-val serve : ?shutdown:(unit -> bool) -> config -> Core.App.t -> (unit, Ax_types.Error.t) result
+val serve : ?shutdown:(unit -> bool) -> config -> Ax_core.App.t -> (unit, Ax_types.Error.t) result
 (** Wiring airlock: validates [config], binds [workers] non-blocking
     listener sockets via SO_REUSEPORT, spawns one long-lived worker Domain
-    per listener, and passes [Core.App.handle app] as the sole request
+    per listener, and passes [Ax_core.App.handle app] as the sole request
     callback. Each worker multiplexes its listener plus active connections
     through [Unix.poll], enforcing per-connection read/write deadlines.
     [shutdown] is polled each iteration; once it returns [true] no new

@@ -5,7 +5,7 @@ type t
 
 type 'a key
 
-val create : Ax_types.Request.t -> Router.Params.t -> t
+val create : Ax_types.Request.t -> Ax_router.Params.t -> t
 val create_key : string -> 'a key
 val request : t -> Ax_types.Request.t
 

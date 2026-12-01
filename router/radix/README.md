@@ -13,11 +13,11 @@ Run handlers, construct responses, modify request data, or perform socket I/O.
 Route registrations and (`Method`, path) lookups → the interface outcomes `Match`, `No_match`, or `Method_not_allowed`.
 
 ## Depends on / Depended on by
-Depends on: `router/interface/`, `router/path_pattern/`, `router/params/`, `types/method/`. Depended on by: `Core.App.t`, which stores a persistent `Radix.t` snapshot as its immutable route table.
+Depends on: `router/interface/`, `router/path_pattern/`, `router/params/`, `types/method/`. Depended on by: `Ax_core.App.t`, which stores a persistent `Radix.t` snapshot as its immutable route table.
 
 ## Invariants
 - Lookup conforms exactly to `router/interface/` outcomes and preserves its generic stored value type.
-- Matching is outcome-identical to `Router.Simple`: all path-matching routes are collected, the earliest registration wins for `Match`, and `Method_not_allowed` lists the sorted deduplicated methods of every path-matching route.
+- Matching is outcome-identical to `Ax_router.Simple`: all path-matching routes are collected, the earliest registration wins for `Match`, and `Method_not_allowed` lists the sorted deduplicated methods of every path-matching route.
 - Insert asserts the compiled pattern has unique parameter names and wildcard-only-last segment ordering; lookup asserts captured params equal the matched route's declared parameter count.
 
 ## Children

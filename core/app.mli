@@ -1,7 +1,7 @@
 type t
 
 (** [t] is fully immutable: every registration returns an updated [t] and
-    the route table is a persistent [Router.Radix.t] snapshot shared safely
+    the route table is a persistent [Ax_router.Radix.t] snapshot shared safely
     across worker domains. *)
 val create : unit -> t
 

@@ -11,7 +11,7 @@ type segment =
 val compile : string -> (t, string) result
 
 (** Structural view of a compiled pattern, in match order. Lets sibling
-    router implementations ([Router.Radix]) share [compile]'s grammar and
+    router implementations ([Ax_router.Radix]) share [compile]'s grammar and
     validation instead of re-parsing pattern sources. *)
 val segments : t -> segment list
 

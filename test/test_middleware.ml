@@ -1,12 +1,12 @@
 open Ax_types
-module MW = Middleware
-open Core
+module MW = Ax_middleware
+open Ax_core
 
 (* ---------- helpers ---------- *)
 
 let headers l = match Headers.of_list l with Ok h -> h | Error e -> failwith e
 
-let empty_params = Router.Params.empty
+let empty_params = Ax_router.Params.empty
 
 let mk_ctx m path query req_headers body rp =
   let req =

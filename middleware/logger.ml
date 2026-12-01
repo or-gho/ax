@@ -73,7 +73,7 @@ let log_line meth path query frag code =
 
 let make ?(sink : string -> unit = print_endline) () =
   fun inner ctx ->
-  let req = Core.Context.request ctx in
+  let req = Ax_core.Context.request ctx in
   let target = Ax_types.Request.target req in
   let meth = Ax_types.Method.to_string (Ax_types.Request.method_ req) in
   let path = Ax_types.Request.Target.path target in

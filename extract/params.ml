@@ -1,10 +1,10 @@
 let string name ctx =
-  match Core.Context.param ctx name with
+  match Ax_core.Context.param ctx name with
   | Some v -> Ok v
   | None -> Error (Extractor.Missing_field { source = "params"; name })
 ;;
 
-let string_opt name ctx = Ok (Core.Context.param ctx name)
+let string_opt name ctx = Ok (Ax_core.Context.param ctx name)
 
 let int name ctx =
   match string name ctx with
@@ -13,12 +13,7 @@ let int name ctx =
 ;;
 
 let int_opt name ctx =
-  match Core.Context.param ctx name with
-  | None -> Ok None
-  | Some raw ->
-    (match Internal.parse_int ~source:"params" name raw with
-     | Ok n -> Ok (Some n)
-     | Error e -> Error e)
+  Internal.parse_int_opt ~source:"params" name (Ax_core.Context.param ctx name)
 ;;
 
 let is_hex c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
@@ -49,7 +44,7 @@ let uuid name ctx =
 ;;
 
 let uuid_opt name ctx =
-  match Core.Context.param ctx name with
+  match Ax_core.Context.param ctx name with
   | None -> Ok None
   | Some raw ->
     (match check_uuid name raw with

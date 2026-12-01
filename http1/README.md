@@ -56,7 +56,7 @@
 ## Example
 
 ```ocaml
-open Http1
+open Ax_http1
 open Ax_types
 
 let () =
