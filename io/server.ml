@@ -64,9 +64,6 @@ type worker_conn =
   { fd : Unix.file_descr
   ; c : Connection.t
   ; rbuf : bytes
-  ; obuf : bytes
-  ; mutable opos : int
-  ; mutable olen : int
   ; mutable last_read : float
   ; mutable last_write : float
   }
@@ -76,6 +73,14 @@ let io_error msg = Error (Ax_types.Error.Io { message = msg })
 let is_would_block = function
   | Unix.Unix_error (e, _, _) -> e = Unix.EAGAIN || e = Unix.EWOULDBLOCK
   | _ -> false
+;;
+
+(* Disables Nagle on an accepted client socket so small responses are not
+   delayed up to 40 ms waiting for ACK clocking. Unix-domain sockets reject
+   the option; that is ignored. *)
+let configure_client_socket fd =
+  try Unix.setsockopt fd Unix.TCP_NODELAY true with
+  | Unix.Unix_error _ -> ()
 ;;
 
 let bind_socket host port =
@@ -122,49 +127,30 @@ let open_listeners host port workers =
     loop workers []
 ;;
 
-(* Non-blocking write of pending output; [false] on hard error. *)
-let flush_pending kfd =
-  let rec loop () =
-    if kfd.olen <= 0
-    then true
+(* Vectored flush of the Connection's pending slices: a single [writev]
+   per batch, advancing past whatever was written. Returns [false] when
+   the socket is dead. *)
+let drain_conn kfd =
+  let view = Connection.writev_view kfd.c in
+  let rec pull () =
+    let n = Connection.pending_writev kfd.c in
+    if n = 0
+    then (
+      (* Nothing pending: run drain side effects once (stream refill or
+         state advance), then stop if the connection is still empty. *)
+      Connection.out_advance kfd.c 0;
+      if Connection.readable kfd.c > 0 then pull () else true)
     else (
       match
-        try Ok (Unix.write kfd.fd kfd.obuf kfd.opos kfd.olen) with
-        | e when is_would_block e -> Error `Would_block
-        | _ -> Error `Closed
+        try Ok (Writev.writev_arrays kfd.fd view.wv_d view.wv_o view.wv_l n) with
+        | _ -> Error ()
       with
-      | Ok n ->
-        kfd.opos <- kfd.opos + n;
-        kfd.olen <- kfd.olen - n;
+      | Error () -> false
+      | Ok w when w <= 0 -> true
+      | Ok w ->
         kfd.last_write <- Unix.gettimeofday ();
-        loop ()
-      | Error `Would_block -> true
-      | Error `Closed -> false)
-  in
-  loop ()
-;;
-
-(* Pulls serialized responses out of the Connection state machine into the
-   per-connection pending buffer, then flushes non-blockingly. *)
-let drain_conn kfd =
-  let rec pull () =
-    if not (flush_pending kfd)
-    then false
-    else if kfd.olen > 0
-    then true
-    else if Connection.readable kfd.c <= 0 && not (Connection.want_pump kfd.c)
-    then true
-    else (
-      let n = Connection.read_out kfd.c kfd.obuf ~off:0 ~len:(Bytes.length kfd.obuf) in
-      if n <= 0
-      then
-        (* [read_out] may have refilled the output buffer from an active
-           stream without copying anything out; keep draining in that case. *)
-        if Connection.readable kfd.c > 0 then pull () else true
-      else (
-        kfd.opos <- 0;
-        kfd.olen <- n;
-        pull ()))
+        Connection.out_advance kfd.c w;
+        pull ())
   in
   pull ()
 ;;
@@ -201,8 +187,7 @@ let rec accept_all listen_fd cfg app conns =
   | Error _ -> ()
   | Ok (fd, _) ->
     Unix.set_nonblock fd;
-    (try Unix.setsockopt fd Unix.TCP_NODELAY true with
-     | _ -> ());
+    configure_client_socket fd;
     let limits =
       { Ax_http1.Limits.default with
         max_header_bytes = cfg.max_header_bytes
@@ -216,9 +201,6 @@ let rec accept_all listen_fd cfg app conns =
       { fd
       ; c = Connection.create ~limits app
       ; rbuf = Bytes.create 65536
-      ; obuf = Bytes.create 65536
-      ; opos = 0
-      ; olen = 0
       ; last_read = now
       ; last_write = now
       };
@@ -243,7 +225,7 @@ let rec discard_pending listen_fd =
    timeout, actively-pumped streams are exempt, keep-alive-idle connections
    use the (longer) idle timeout, everything else the read timeout. *)
 let conn_timeouts cfg kfd =
-  if kfd.olen > 0
+  if Connection.readable kfd.c > 0
   then kfd.last_write, cfg.write_timeout_ms
   else if Connection.want_pump kfd.c
   then kfd.last_write, max_int
@@ -352,7 +334,7 @@ let step_once cfg listen_fd conns draining app =
   Hashtbl.iter
     (fun fd kfd ->
        poll_fds.(!i) <- fd;
-       poll_ev.(!i) <- (Poll.in_ lor if kfd.olen > 0 then Poll.out else 0);
+       poll_ev.(!i) <- (Poll.in_ lor if Connection.readable kfd.c > 0 then Poll.out else 0);
        incr i)
     conns;
   let _ready = c_poll poll_fds poll_ev !pollto in

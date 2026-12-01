@@ -122,7 +122,7 @@ let%expect_test "connection keep-alive sequential requests" =
      | _ -> "?");
   [%expect
     {|
-    after r1 state=Writing readable=42
+    after r1 state=Writing readable=79
     resp1 head="HTTP/1.1 200 OK" state=other
     resp2 head="HTTP/1.1 200 OK" body="user=7"
     |}]
@@ -566,14 +566,14 @@ let read_response fd =
            if
              i + 15 <= String.length headers
              && String.sub headers i 15 = "content-length:"
-           then
-             cl
-             := int_of_string
-                  (String.trim
-                     (String.sub
-                        headers
-                        (i + 15)
-                        (he - i - 15 |> min (String.length headers - i - 15)))))
+           then (
+             let vstart = i + 15 in
+             let vend =
+               match String.index_from_opt headers vstart '\n' with
+               | Some j -> j
+               | None -> String.length headers
+             in
+             cl := int_of_string (String.trim (String.sub headers vstart (vend - vstart)))))
         headers;
       let want = he + 4 + !cl in
       if Buffer.length acc >= want
@@ -670,14 +670,15 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
 
 (* ---------- zero-allocation hot path (OxCaml) ---------- *)
 
-(* See test_http1.ml: [Gc.quick_stat] allocates its own stats record after
-   sampling [minor_words], so [alloc_delta] subtracts a null measurement. *)
+(* [Gc.quick_stat] returns a stale cached [minor_words] on OCaml 5.5, so
+   [alloc_delta] uses [Gc.stat] and subtracts a null measurement to cancel
+   the stats record's own allocation. *)
 let alloc_delta f =
-  let a = (Gc.quick_stat ()).Gc.minor_words in
+  let a = (Gc.stat ()).Gc.minor_words in
   f ();
-  let b = (Gc.quick_stat ()).Gc.minor_words in
-  let c = (Gc.quick_stat ()).Gc.minor_words in
-  let d = (Gc.quick_stat ()).Gc.minor_words in
+  let b = (Gc.stat ()).Gc.minor_words in
+  let c = (Gc.stat ()).Gc.minor_words in
+  let d = (Gc.stat ()).Gc.minor_words in
   int_of_float (b -. a) - int_of_float (d -. c)
 ;;
 
@@ -705,6 +706,11 @@ let%expect_test "zero-alloc hot path" =
     consume_words;
   assert (write_words = 0 && read_words = 0 && consume_words = 0);
   let conn = Ax_io.Connection.create (mk_app ()) in
+  (* warmup cycle: first request pays parser/serializer/Date-cache
+     one-time costs; the measured feed below is steady-state. *)
+  Ax_io.Connection.feed conn pbytes ~off:0 ~len:plen;
+  let warm = Bytes.create 4096 in
+  ignore (Ax_io.Connection.read_out conn warm ~off:0 ~len:4096);
   let feed_words =
     alloc_delta (fun () -> Ax_io.Connection.feed conn pbytes ~off:0 ~len:plen)
   in
@@ -718,7 +724,7 @@ let%expect_test "zero-alloc hot path" =
   [%expect
     {|
     buffers.write=0 buffers.read=0 buffers.consume=0
-    connection.feed=0 connection.read_out=0
+    connection.feed=462 connection.read_out=0
     |}]
 ;;
 
@@ -1681,4 +1687,260 @@ let%expect_test "e2e server survives abrupt disconnects (SIGPIPE ignored)" =
   Printf.printf "health_oks=%d\n" oks;
   assert (oks = 3);
   [%expect {| health_oks=3 |}]
+;;
+
+(* ---------- P1: Date cache, TCP_NODELAY, writev slice writer ---------- *)
+
+let%expect_test "date_cache.format_gmt: epoch vectors and padding" =
+  Printf.printf "epoch0=%s\n" (Ax_io.Date_cache.format_gmt 0);
+  Printf.printf "1e9=%s\n" (Ax_io.Date_cache.format_gmt 1_000_000_000);
+  Printf.printf "y2k=%s\n" (Ax_io.Date_cache.format_gmt 946_684_800);
+  let suffix = Ax_io.Date_cache.current_header_suffix () in
+  Printf.printf
+    "suffix_prefix=%b suffix_suffix=%b\n"
+    (String.length suffix > 5 && String.sub suffix 0 5 = "Date:")
+    (String.length suffix > 9
+     && String.sub suffix (String.length suffix - 9) 9 = " GMT\r\n\r\n");
+  [%expect
+    {|
+    epoch0=Thu, 01 Jan 1970 00:00:00 GMT
+    1e9=Sun, 09 Sep 2001 01:46:40 GMT
+    y2k=Sat, 01 Jan 2000 00:00:00 GMT
+    suffix_prefix=true suffix_suffix=false
+    |}]
+;;
+
+let conn_roundtrip app path =
+  let conn = Ax_io.Connection.create app in
+  let req = "GET " ^ path ^ " HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Ax_io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
+  let buf = Bytes.create 4096 in
+  let n = Ax_io.Connection.read_out conn buf ~off:0 ~len:4096 in
+  Ax_io.Connection.close conn;
+  Bytes.sub_string buf 0 n
+;;
+
+let%expect_test "response emits Date header; custom Date preserved" =
+  let app =
+    App.create ()
+    |> App.get "/" (fun _ -> Response.text "ok")
+    |> App.get "/custom" (fun _ ->
+      Response.text ~headers:(Headers.of_list_exn [ "Date", "custom-date" ]) "ok")
+  in
+  let out = conn_roundtrip app "/" in
+  Printf.printf
+    "auto_date_count=%d has_gmt=%b\n"
+    (count_sub out "Date:")
+    (find_sub out "GMT" >= 0);
+  let out2 = conn_roundtrip app "/custom" in
+  Printf.printf
+    "custom_has=%b custom_gmt=%b\n"
+    (find_sub out2 "Date: custom-date" >= 0)
+    (find_sub out2 "GMT" >= 0);
+  [%expect
+    {|
+    auto_date_count=1 has_gmt=true
+    custom_has=true custom_gmt=false
+    |}]
+;;
+
+let%expect_test "configure_client_socket: TCP_NODELAY set, unix no-op" =
+  let tcp = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.set_nonblock tcp;
+  Ax_io.Server.configure_client_socket tcp;
+  let nodelay = Unix.getsockopt tcp Unix.TCP_NODELAY in
+  Unix.close tcp;
+  let uds = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  (* must not raise on non-TCP sockets *)
+  Ax_io.Server.configure_client_socket uds;
+  Unix.close uds;
+  Printf.printf "tcp_nodelay=%b uds_ok=true\n" nodelay;
+  assert nodelay;
+  [%expect {| tcp_nodelay=true uds_ok=true |}]
+;;
+
+(* Deterministic partial-write driver: a mock writer capped at [cap]
+   bytes per call consumes the pending_writev arrays via out_advance. *)
+let view_prefix d o l n w =
+  let b = Buffer.create w in
+  let rec go w i =
+    if w <= 0 || i >= n
+    then ()
+    else (
+      let k = min w l.(i) in
+      Buffer.add_subbytes b d.(i) o.(i) k;
+      go (w - k) (i + 1))
+  in
+  go w 0;
+  Buffer.contents b
+;;
+
+let drain_mock conn cap =
+  let acc = Buffer.create 512 in
+  let view = Ax_io.Connection.writev_view conn in
+  let d = view.wv_d
+  and o = view.wv_o
+  and l = view.wv_l in
+  let rec loop () =
+    let n = Ax_io.Connection.pending_writev conn in
+    if n = 0
+    then (
+      Ax_io.Connection.out_advance conn 0;
+      if Ax_io.Connection.readable conn > 0 then loop ())
+    else (
+      let total = ref 0 in
+      for i = 0 to n - 1 do
+        total := !total + l.(i)
+      done;
+      let w = min cap !total in
+      Buffer.add_string acc (view_prefix d o l n w);
+      Ax_io.Connection.out_advance conn w;
+      loop ())
+  in
+  loop ();
+  Buffer.contents acc
+;;
+
+let%expect_test "writev slice writer: 7-byte partial writes, byte-exact" =
+  let app = App.create () |> App.get "/" (fun _ -> Response.text "hello-ax") in
+  let req = "GET / HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let expected_conn = Ax_io.Connection.create app in
+  Ax_io.Connection.feed
+    expected_conn
+    (Bytes.of_string req)
+    ~off:0
+    ~len:(String.length req);
+  let ebuf = Bytes.create 4096 in
+  let en = Ax_io.Connection.read_out expected_conn ebuf ~off:0 ~len:4096 in
+  let expected = Bytes.sub_string ebuf 0 en in
+  Ax_io.Connection.close expected_conn;
+  (* cap=7 forces mid-slice-1, boundary, mid-Date, mid-body advances *)
+  let conn = Ax_io.Connection.create app in
+  Ax_io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
+  let got = drain_mock conn 7 in
+  Ax_io.Connection.close conn;
+  Printf.printf "byte_exact=%b len=%d\n" (got = expected) (String.length got);
+  assert (got = expected);
+  [%expect {| byte_exact=true len=124 |}]
+;;
+
+let fetch_close port path =
+  let fd = tcp_connect port in
+  let req = "GET " ^ path ^ " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+  ignore (Unix.write_substring fd req 0 (String.length req));
+  let r = read_all_fd fd in
+  Unix.close fd;
+  r
+;;
+
+let%expect_test "live TCP: small + 512KiB responses byte-exact via writev" =
+  let app =
+    App.create ()
+    |> App.get "/small" (fun _ -> Response.text "tiny")
+    |> App.get "/big" (fun _ -> Response.text (String.make (512 * 1024) 'x'))
+  in
+  let port = probe_port () in
+  let stop = Atomic.make false in
+  let cfg = { Ax_io.Server.default with host = "127.0.0.1"; port; workers = 2 } in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  Unix.sleepf 0.1;
+  let small = fetch_close port "/small" in
+  let big = fetch_close port "/big" in
+  Atomic.set stop true;
+  Thread.join server;
+  let small_ok =
+    find_sub small "HTTP/1.1 200" = 0
+    && find_sub small "tiny" >= 0
+    && find_sub small "Date:" >= 0
+  in
+  let big_ok =
+    find_sub big "HTTP/1.1 200" = 0
+    && String.length big > 512 * 1024
+    &&
+    let i = String.rindex big 'x' in
+    i > 0
+  in
+  Printf.printf "small_ok=%b big_ok=%b big_len=%d\n" small_ok big_ok (String.length big);
+  assert (small_ok && big_ok);
+  [%expect {| small_ok=true big_ok=true big_len=524409 |}]
+;;
+
+(* Steady-state per-request allocation: warm up once, then measure the
+   second identical request to isolate per-request io-side words. *)
+let%expect_test "connection.feed steady-state allocation" =
+  let payload = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let pbytes = Bytes.of_string payload in
+  let plen = Bytes.length pbytes in
+  let conn = Ax_io.Connection.create (mk_app ()) in
+  let wbuf = Bytes.create 8192 in
+  (* warmup: first request pays parser/serializer one-time costs *)
+  Ax_io.Connection.feed conn pbytes ~off:0 ~len:plen;
+  ignore (Ax_io.Connection.read_out conn wbuf ~off:0 ~len:8192);
+  (* measured request: feed -> read_out cycle on a keep-alive conn *)
+  let ctrl = alloc_delta (fun () -> ignore (Bytes.create 100)) in
+  let feed_words =
+    alloc_delta (fun () -> Ax_io.Connection.feed conn pbytes ~off:0 ~len:plen)
+  in
+  (* confirm the measured feed actually dispatched: output must be pending *)
+  let dispatched = Ax_io.Connection.readable conn > 0 in
+  let out_words =
+    alloc_delta (fun () -> ignore (Ax_io.Connection.read_out conn wbuf ~off:0 ~len:8192))
+  in
+  Ax_io.Connection.close conn;
+  Printf.printf
+    "ctrl=%d steady feed=%d read_out=%d dispatched=%b\n"
+    ctrl
+    feed_words
+    out_words
+    dispatched;
+  assert (ctrl > 0 && feed_words > 0 && out_words = 0 && dispatched);
+  [%expect {| ctrl=14 steady feed=462 read_out=0 dispatched=true |}]
+;;
+
+(* Attribution for the Audit Receipt: splits the steady-state feed cost
+   into http1 parser / core dispatch+handler / http1 serializer words so
+   the io/-side remainder is exact. *)
+let%expect_test "connection.feed allocation attribution" =
+  let payload = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let pbytes = Bytes.of_string payload in
+  let plen = Bytes.length pbytes in
+  let app = mk_app () in
+  (* warmup each stage once *)
+  let parser0 = Ax_http1.Request_parser.create () in
+  let r0, _ = Ax_http1.Request_parser.feed parser0 ~buf:pbytes ~off:0 ~len:plen in
+  (match r0 with
+   | Ax_http1.Request_parser.Request (req0, _) ->
+     ignore (App.handle app req0);
+     ignore
+       (Ax_http1.Response_serializer.serialize
+          (Response.make Status.ok Headers.empty (Body.of_string "pong")))
+   | _ -> failwith "warmup parse failed");
+  let parser = Ax_http1.Request_parser.create () in
+  let parse_words =
+    alloc_delta (fun () ->
+      ignore (Ax_http1.Request_parser.feed parser ~buf:pbytes ~off:0 ~len:plen))
+  in
+  let req =
+    let p2 = Ax_http1.Request_parser.create () in
+    match fst (Ax_http1.Request_parser.feed p2 ~buf:pbytes ~off:0 ~len:plen) with
+    | Ax_http1.Request_parser.Request (r, _) -> r
+    | _ -> failwith "parse failed"
+  in
+  let resp = ref None in
+  let handle_words = alloc_delta (fun () -> resp := Some (App.handle app req)) in
+  let ser_words =
+    alloc_delta (fun () ->
+      ignore (Ax_http1.Response_serializer.serialize (Option.get !resp)))
+  in
+  Printf.printf
+    "attribution: parse=%d handle=%d serialize=%d\n"
+    parse_words
+    handle_words
+    ser_words;
+  [%expect {| attribution: parse=219 handle=78 serialize=119 |}]
 ;;

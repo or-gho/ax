@@ -65,5 +65,30 @@ val want_pump : t -> bool
     Same slice-bounds airlock as [Buffers.write]. *)
 val read_out : t -> bytes -> off:int -> len:int -> int
 
+(** Reusable flat arrays ([data], [off], [len], count) describing up to 64
+    leading pending output slices in wire order — the zero-copy view
+    consumed by the vectored socket writer. The connection stays
+    socket-free; the caller writes the slices (e.g. via
+    [Writev.writev_arrays]) and then calls [out_advance] with the byte
+    count actually written. [pending_writev] refills the arrays on every
+    call; the arrays themselves are allocated once per connection. *)
+type writev_view =
+  { wv_d : bytes array
+  ; wv_o : int array
+  ; wv_l : int array
+  }
+
+val writev_view : t -> writev_view
+
+(** Fills [writev_view t]'s arrays with the leading pending slices and
+    returns the slice count (0 when nothing is pending). Allocation-free. *)
+val pending_writev : t -> int
+
+(** Advances past [n] pending output bytes without copying, triggering the
+    same drain-side effects as [read_out] ([n <= readable t] precondition;
+    [n = 0] is a no-op that still runs the drain check, matching [read_out]
+    with a full buffer). *)
+val out_advance : t -> int -> unit
+
 (** Releases buffers and moves to [Closed]; idempotent. *)
 val close : t -> unit
