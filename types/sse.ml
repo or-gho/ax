@@ -1,27 +1,34 @@
-type event = {
-  data : string;
-  event : string option;
-  id : string option;
-  retry_ms : int option;
-}
+type event =
+  { data : string
+  ; event : string option
+  ; id : string option
+  ; retry_ms : int option
+  }
 
 let bad_char c = c = '\r' || c = '\n' || c = '\x00'
 
 let check_field name v =
-  if String.exists bad_char v then
-    invalid_arg ("Sse.event: " ^ name ^ " must not contain CR, LF, or NUL")
+  if String.exists bad_char v
+  then invalid_arg ("Sse.event: " ^ name ^ " must not contain CR, LF, or NUL")
+;;
 
 let event ?event ?id ?retry_ms data =
-  (match event with Some e -> check_field "event" e | None -> ());
-  (match id with Some i -> check_field "id" i | None -> ());
+  (match event with
+   | Some e -> check_field "event" e
+   | None -> ());
+  (match id with
+   | Some i -> check_field "id" i
+   | None -> ());
   (match retry_ms with
    | Some r when r < 0 -> invalid_arg "Sse.event: retry_ms must be >= 0"
    | _ -> ());
   { data; event; id; retry_ms }
+;;
 
 let strip_cr line =
   let n = String.length line in
   if n > 0 && line.[n - 1] = '\r' then String.sub line 0 (n - 1) else line
+;;
 
 let format ev =
   let b = Buffer.create 64 in
@@ -42,3 +49,4 @@ let format ev =
   let n = String.length out in
   assert (n >= 2 && out.[n - 1] = '\n' && out.[n - 2] = '\n');
   out
+;;

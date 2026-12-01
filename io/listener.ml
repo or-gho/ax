@@ -1,8 +1,8 @@
-type t = {
-  sock : Unix.file_descr;
-  port : int;
-  mutable closed : bool;
-}
+type t =
+  { sock : Unix.file_descr
+  ; port : int
+  ; mutable closed : bool
+  }
 
 let io_error msg = Error (Ax_types.Error.Io { message = msg })
 
@@ -21,20 +21,28 @@ let create ~host ~port =
     in
     Ok { sock; port = actual_port; closed = false }
   with
-  | Unix.Unix_error (e, _, _) -> io_error (Printf.sprintf "%s: %s" (Unix.error_message e) host)
+  | Unix.Unix_error (e, _, _) ->
+    io_error (Printf.sprintf "%s: %s" (Unix.error_message e) host)
   | Invalid_argument _ -> io_error ("invalid host: " ^ host)
+;;
 
 let port t = t.port
 
 let accept t =
-  if t.closed then io_error "listener closed"
-  else
-    match (try Ok (Unix.accept t.sock) with Unix.Unix_error (e, _, _) -> io_error (Unix.error_message e)) with
+  if t.closed
+  then io_error "listener closed"
+  else (
+    match
+      try Ok (Unix.accept t.sock) with
+      | Unix.Unix_error (e, _, _) -> io_error (Unix.error_message e)
+    with
     | Ok (fd, _) -> Ok fd
-    | Error _ as e -> e
+    | Error _ as e -> e)
+;;
 
 let close t =
-  if not t.closed then begin
+  if not t.closed
+  then (
     t.closed <- true;
-    Unix.close t.sock
-  end
+    Unix.close t.sock)
+;;

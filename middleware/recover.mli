@@ -1,11 +1,11 @@
-val layer :
-  ?on_error:(Core.Context.t -> exn -> Printexc.raw_backtrace -> Ax_types.Response.t) ->
-  unit ->
-  Core.Middleware.t
 (** Catches non-fatal exceptions raised by downstream handlers (never catching
     [Out_of_memory], [Stack_overflow], or [Sys.Break]), invokes [on_error] if
     provided, and otherwise returns a safe [500 Internal Server Error]
     plain-text response without leaking stack traces to clients. *)
+val layer
+  :  ?on_error:(Core.Context.t -> exn -> Printexc.raw_backtrace -> Ax_types.Response.t)
+  -> unit
+  -> Core.Middleware.t
 
-val default : Core.Middleware.t
 (** Equivalent to [layer ()]. *)
+val default : Core.Middleware.t

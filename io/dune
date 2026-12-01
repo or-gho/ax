@@ -2,7 +2,9 @@
  (package ax)
  (name io)
  (libraries ax_types http1 core unix)
- (foreign_stubs (language c) (names poll_stub)))
+ (foreign_stubs
+  (language c)
+  (names poll_stub)))
 
 (mdx
  (files README.md)

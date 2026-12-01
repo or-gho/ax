@@ -2,5 +2,18 @@
  (name test_yojson)
  (package ax-yojson)
  (inline_tests)
- (preprocess (pps ppx_expect))
- (libraries qcheck-core ax_types router http1 core extract middleware io ax unix ax_yojson yojson))
+ (preprocess
+  (pps ppx_expect))
+ (libraries
+  qcheck-core
+  ax_types
+  router
+  http1
+  core
+  extract
+  middleware
+  io
+  ax
+  unix
+  ax_yojson
+  yojson))

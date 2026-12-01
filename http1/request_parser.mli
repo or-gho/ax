@@ -7,7 +7,6 @@ type result =
 
 val create : ?limits:Limits.t -> unit -> t
 
-val feed : t -> buf:Bytes.t -> off:int -> len:int -> result * int
 (** Incrementally parses one HTTP/1.x request from the slice [buf[off..off+len)].
     Preconditions: [0 <= off], [0 <= len], [off + len <= Bytes.length buf].
     Postconditions: the returned consumed count satisfies [0 <= consumed <= len];
@@ -16,3 +15,4 @@ val feed : t -> buf:Bytes.t -> off:int -> len:int -> result * int
     Paired airlock: callee asserts slice bounds on entry and consumed<=len on
     return; caller ([io` connection]) asserts the same consumed range before
     reading more bytes or dispatching to core. *)
+val feed : t -> buf:Bytes.t -> off:int -> len:int -> result * int

@@ -2,5 +2,19 @@
  (name test_tls)
  (package ax-tls)
  (inline_tests)
- (preprocess (pps ppx_expect))
- (libraries ax_types router http1 core extract middleware io ax unix ax_tls tls tls.unix x509))
+ (preprocess
+  (pps ppx_expect))
+ (libraries
+  ax_types
+  router
+  http1
+  core
+  extract
+  middleware
+  io
+  ax
+  unix
+  ax_tls
+  tls
+  tls.unix
+  x509))

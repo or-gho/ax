@@ -10,17 +10,19 @@ let pairs ctx =
       ~trim:Internal.trim
       ~skip_empty:true
       header
+;;
 
 let string name ctx =
   match pairs ctx with
   | Error e -> Error e
   | Ok ps ->
-    match Internal.find name ps with
-    | Some v -> Ok v
-    | None ->
-      Error (Extractor.Missing_field { source = "cookies"; name })
+    (match Internal.find name ps with
+     | Some v -> Ok v
+     | None -> Error (Extractor.Missing_field { source = "cookies"; name }))
+;;
 
 let string_opt name ctx =
   match pairs ctx with
   | Error e -> Error e
   | Ok ps -> Ok (Internal.find name ps)
+;;

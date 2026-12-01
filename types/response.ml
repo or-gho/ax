@@ -1,7 +1,20 @@
-type t = { version : Version.t; status : Status.t; headers : Headers.t; body : Body.t }
+type t =
+  { version : Version.t
+  ; status : Status.t
+  ; headers : Headers.t
+  ; body : Body.t
+  }
 
 let make ?version status headers body =
-  { version = (match version with Some v -> v | None -> Http11); status; headers; body }
+  { version =
+      (match version with
+       | Some v -> v
+       | None -> Http11)
+  ; status
+  ; headers
+  ; body
+  }
+;;
 
 let version t = t.version
 let status t = t.status
@@ -10,28 +23,38 @@ let headers t = t.headers
 let body t = t.body
 
 let with_header_if_absent name value headers =
-  if Headers.mem headers name then headers
-  else
+  if Headers.mem headers name
+  then headers
+  else (
     match Headers.add name value headers with
     | Ok h -> h
-    | Error _ -> headers
+    | Error _ -> headers)
+;;
 
 let with_content_type headers content_type =
   with_header_if_absent "content-type" content_type headers
+;;
 
 let respond ?status ?headers content_type body =
-  let s = match status with Some s -> s | None -> Status.ok in
-  let h = match headers with Some h -> h | None -> Headers.empty in
+  let s =
+    match status with
+    | Some s -> s
+    | None -> Status.ok
+  in
+  let h =
+    match headers with
+    | Some h -> h
+    | None -> Headers.empty
+  in
   make s (with_content_type h content_type) (Body.of_string body)
+;;
 
-let text ?status ?headers body =
-  respond ?status ?headers "text/plain; charset=utf-8" body
-
-let html ?status ?headers body =
-  respond ?status ?headers "text/html; charset=utf-8" body
+let text ?status ?headers body = respond ?status ?headers "text/plain; charset=utf-8" body
+let html ?status ?headers body = respond ?status ?headers "text/html; charset=utf-8" body
 
 let json ?status ?headers body =
   respond ?status ?headers "application/json; charset=utf-8" body
+;;
 
 let with_header name value t =
   let h =
@@ -40,6 +63,7 @@ let with_header name value t =
     | Error msg -> invalid_arg ("Response.with_header: " ^ msg)
   in
   make ~version:t.version t.status h t.body
+;;
 
 let with_status status t = make ~version:t.version status t.headers t.body
 
@@ -52,34 +76,64 @@ let with_cookie cookie t =
   in
   assert (Headers.mem headers "set-cookie");
   make ~version:t.version t.status headers t.body
+;;
 
-let clear_cookie ?path ?domain name t =
-  with_cookie (Cookie.clearing ?path ?domain name) t
+let clear_cookie ?path ?domain name t = with_cookie (Cookie.clearing ?path ?domain name) t
 
 let stream ?status ?headers ?content_type pull =
-  let s = match status with Some s -> s | None -> Status.ok in
-  let h = match headers with Some h -> h | None -> Headers.empty in
+  let s =
+    match status with
+    | Some s -> s
+    | None -> Status.ok
+  in
+  let h =
+    match headers with
+    | Some h -> h
+    | None -> Headers.empty
+  in
   let ct =
-    match content_type with Some c -> c | None -> "application/octet-stream"
+    match content_type with
+    | Some c -> c
+    | None -> "application/octet-stream"
   in
   make s (with_content_type h ct) (Body.of_stream pull)
+;;
 
 let sse ?status ?headers events =
-  let s = match status with Some s -> s | None -> Status.ok in
-  let h = match headers with Some h -> h | None -> Headers.empty in
+  let s =
+    match status with
+    | Some s -> s
+    | None -> Status.ok
+  in
+  let h =
+    match headers with
+    | Some h -> h
+    | None -> Headers.empty
+  in
   let h = with_content_type h "text/event-stream; charset=utf-8" in
   let h = with_header_if_absent "cache-control" "no-cache" h in
   let h = with_header_if_absent "x-accel-buffering" "no" h in
   make s h (Body.of_seq (Seq.map Sse.format events))
+;;
 
 let redirect ?status location =
   assert (location <> "");
-  let s = match status with Some s -> s | None -> Status.found in
+  let s =
+    match status with
+    | Some s -> s
+    | None -> Status.found
+  in
   assert (Status.code s >= 300 && Status.code s <= 399);
   with_header "location" location (make s Headers.empty Body.empty)
+;;
 
 let to_debug_string t =
-  Printf.sprintf "Response.make ~version:%s %s %s %s"
-    (Version.to_debug_string t.version) (Status.to_debug_string t.status)
-    (Headers.to_debug_string t.headers) (Body.to_debug_string t.body)
+  Printf.sprintf
+    "Response.make ~version:%s %s %s %s"
+    (Version.to_debug_string t.version)
+    (Status.to_debug_string t.status)
+    (Headers.to_debug_string t.headers)
+    (Body.to_debug_string t.body)
+;;
+
 let pp ppf t = Format.pp_print_string ppf (to_debug_string t)

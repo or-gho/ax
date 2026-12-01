@@ -1,21 +1,21 @@
-val key : string Core.Context.key
 (** Context key storing the active request ID for downstream handlers and
     loggers. *)
+val key : string Core.Context.key
 
-val get : Core.Context.t -> string option
 (** Convenience lookup for [Context.get ctx key]. *)
+val get : Core.Context.t -> string option
 
-val layer :
-  ?header:string ->
-  ?trust_incoming:bool ->
-  ?generate:(unit -> string) ->
-  unit ->
-  Core.Middleware.t
 (** Reads incoming [header] (default ["x-request-id"]) when [trust_incoming]
     (default [true]) is enabled and the value is a safe printable token
     (1..128 ASCII visible chars, no CTLs/whitespace); otherwise generates a
     fresh unique ID (domain-safe via [Atomic] counter + random salt). Stores
     it in [Context.t] under [key] and sets [header] on the outgoing
     [Response.t]. *)
+val layer
+  :  ?header:string
+  -> ?trust_incoming:bool
+  -> ?generate:(unit -> string)
+  -> unit
+  -> Core.Middleware.t
 
 val default : Core.Middleware.t

@@ -1,10 +1,20 @@
 (executables
- (names example01_hello example02_middleware example03_router
-         example04_custom_middleware example05_echo_body
-         example06_query_and_cookies example08_multi_domain)
- (modules example01_hello example02_middleware example03_router
-           example04_custom_middleware example05_echo_body
-           example06_query_and_cookies example08_multi_domain)
+ (names
+  example01_hello
+  example02_middleware
+  example03_router
+  example04_custom_middleware
+  example05_echo_body
+  example06_query_and_cookies
+  example08_multi_domain)
+ (modules
+  example01_hello
+  example02_middleware
+  example03_router
+  example04_custom_middleware
+  example05_echo_body
+  example06_query_and_cookies
+  example08_multi_domain)
  (libraries ax))
 
 (executable
@@ -14,10 +24,15 @@
 
 (rule
  (alias runtest)
- (deps example01_hello.exe example02_middleware.exe example03_router.exe
-       example04_custom_middleware.exe example05_echo_body.exe
-       example06_query_and_cookies.exe example07_json.exe
-       example08_multi_domain.exe)
+ (deps
+  example01_hello.exe
+  example02_middleware.exe
+  example03_router.exe
+  example04_custom_middleware.exe
+  example05_echo_body.exe
+  example06_query_and_cookies.exe
+  example07_json.exe
+  example08_multi_domain.exe)
  (action
   (system
    "./example01_hello.exe && ./example02_middleware.exe && ./example03_router.exe && ./example04_custom_middleware.exe && ./example05_echo_body.exe && ./example06_query_and_cookies.exe && ./example07_json.exe && ./example08_multi_domain.exe")))

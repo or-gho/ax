@@ -1,4 +1,5 @@
-let cert_pem = {|-----BEGIN CERTIFICATE-----
+let cert_pem =
+  {|-----BEGIN CERTIFICATE-----
 MIIDCTCCAfGgAwIBAgIUSDBKS2vFk5/x1KIX/8cgSx3WsH0wDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTEzMDA5MTIwNVoXDTM2MTEy
 NzA5MTIwNVowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
@@ -17,8 +18,10 @@ TClKmus3Aa59Zmd0k2iEYaySvNPCY6eu7s5AzNjs1nIAx8jJ/H7ezRu99DN59Zan
 VGU3XhLukBUzmwui0xeX4o2SYpNrCpV3mSyFDK5RgAgG4/YAp9ebZmK2QX5GSERK
 uQO7eCbRP3A8a7mIoQ==
 -----END CERTIFICATE-----|}
+;;
 
-let key_pem = {|-----BEGIN PRIVATE KEY-----
+let key_pem =
+  {|-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQChkEK/AGv66H38
 Uc9HggmD/0FSpqGMumamnKNsUh30tLwo5KED5iFRtwvhFyTatS4IuDOrgT/+naQJ
 iA8A/o19I8BaZ1Abr9YglsPddmwoDGsWH5V77dNMDa+P0NDDckaLoODwazN6iaAU
@@ -46,20 +49,31 @@ s2Ar9BQcbq321x3czVYmx96C+EFVualLKHaZ0vRAPBXnubFBuTXpzrxsL/rXqAs0
 Ld7uRlkVveuLNi6ibPF94vwEGEcl5nB3K31KQ9uhQO0nQL0LYRPvN4PGzRvd2fn4
 GepKtvocSzHshFstw2x9DJs=
 -----END PRIVATE KEY-----|}
+;;
 
 let%expect_test "ax_tls server_config: invalid PEM rejected, valid PEM accepted" =
   let bad_cert = Ax_tls.server_config ~cert:"not pem" ~key:key_pem in
   let bad_key = Ax_tls.server_config ~cert:cert_pem ~key:"not pem" in
   let ok = Ax_tls.server_config ~cert:cert_pem ~key:key_pem in
-  print_endline (Printf.sprintf "bad_cert=%s\nbad_key=%s\nok=%s"
-    (match bad_cert with Error m -> "Error(" ^ m ^ ")" | Ok _ -> "Ok")
-    (match bad_key with Error m -> "Error(" ^ m ^ ")" | Ok _ -> "Ok")
-    (match ok with Ok _ -> "Ok" | Error m -> "Error(" ^ m ^ ")"));
-  [%expect {|
+  print_endline
+    (Printf.sprintf
+       "bad_cert=%s\nbad_key=%s\nok=%s"
+       (match bad_cert with
+        | Error m -> "Error(" ^ m ^ ")"
+        | Ok _ -> "Ok")
+       (match bad_key with
+        | Error m -> "Error(" ^ m ^ ")"
+        | Ok _ -> "Ok")
+       (match ok with
+        | Ok _ -> "Ok"
+        | Error m -> "Error(" ^ m ^ ")"));
+  [%expect
+    {|
     bad_cert=Error(empty certificate chain)
     bad_key=Error(No private key)
     ok=Ok
     |}]
+;;
 
 let%expect_test "ax_tls server_config: empty chain rejected" =
   print_endline
@@ -67,3 +81,4 @@ let%expect_test "ax_tls server_config: empty chain rejected" =
      | Error m -> "Error(" ^ m ^ ")"
      | Ok _ -> "Ok");
   [%expect {| Error(empty certificate chain) |}]
+;;
