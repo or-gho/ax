@@ -75,6 +75,7 @@ let%expect_test "connection keep-alive sequential requests" =
      | Io.Connection.Reading_body -> "Reading_body"
      | Io.Connection.Handling -> "Handling"
      | Io.Connection.Writing -> "Writing"
+     | Io.Connection.Streaming -> "Streaming"
      | Io.Connection.Keep_alive -> "Keep_alive"
      | Io.Connection.Closing -> "Closing"
      | Io.Connection.Closed -> "Closed")
@@ -599,3 +600,228 @@ let%expect_test "zero-alloc hot path" =
     buffers.write=0 buffers.read=0 buffers.consume=0
     connection.feed=0 connection.read_out=0
     |}]
+
+(* ---------- streaming bodies ---------- *)
+
+let stream_app chunks =
+  let app = mk_app () in
+  let q = Queue.create () in
+  List.iter (fun s -> Queue.add s q) chunks;
+  App.get "/stream"
+    (fun _ ->
+      Response.stream ~content_type:"text/plain" (fun () ->
+          if Queue.is_empty q then None else Some (Queue.pop q)))
+    app
+
+let count_sub s sub =
+  let n = String.length sub and m = String.length s in
+  let rec go i acc =
+    if i + n > m then acc
+    else if String.sub s i n = sub then go (i + 1) (acc + 1)
+    else go (i + 1) acc
+  in
+  go 0 0
+
+let%expect_test "connection streams chunked body then keep-alive" =
+  let conn = Io.Connection.create (stream_app [ "chunk-A"; "chunk-B"; "chunk-C" ]) in
+  let r1 = "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string r1) ~off:0 ~len:(String.length r1);
+  let out1 = drain_all conn in
+  Printf.printf "stream: len=%d te=%b final=%b chunks=%d state=%s\n"
+    (String.length out1)
+    ((find_sub out1 "transfer-encoding: chunked" >= 0))
+    (find_sub out1 "0\r\n\r\n" >= 0)
+    (count_sub out1 "chunk-")
+    (match Io.Connection.state conn with
+     | Io.Connection.Keep_alive -> "Keep_alive"
+     | Io.Connection.Streaming -> "Streaming"
+     | Io.Connection.Reading_head -> "Reading_head"
+     | _ -> "other");
+  let r2 = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string r2) ~off:0 ~len:(String.length r2);
+  let out2 = drain_all conn in
+  Printf.printf "after: head=%S state=%s\n"
+    (String.sub out2 0 15)
+    (match Io.Connection.state conn with Io.Connection.Keep_alive -> "Keep_alive" | _ -> "other");
+  Io.Connection.close conn;
+  [%expect {|
+    stream: len=114 te=true final=true chunks=3 state=Reading_head
+    after: head="HTTP/1.1 200 OK" state=other
+    |}]
+
+let%expect_test "connection drains 512KiB stream incrementally without overflow" =
+  let chunks =
+    List.init 8 (fun i ->
+        Printf.sprintf "chunk-%d-" i ^ String.make 65536 'a')
+  in
+  let conn = Io.Connection.create (stream_app chunks) in
+  let r1 = "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string r1) ~off:0 ~len:(String.length r1);
+  let out = drain_all conn in
+  let tail = String.sub out (String.length out - 5) 5 in
+  Printf.printf "big: len=%d chunks=%d final=%b tail=%S state=%s\n"
+    (String.length out)
+    (count_sub out "chunk-")
+    (tail = "0\r\n\r\n")
+    tail
+    (match Io.Connection.state conn with
+     | Io.Connection.Keep_alive -> "Keep_alive"
+     | Io.Connection.Reading_head -> "Reading_head"
+     | _ -> "other");
+  Io.Connection.close conn;
+  [%expect {| big: len=524598 chunks=8 final=true tail="0\r\n\r\n" state=Reading_head |}]
+
+let%expect_test "stream generator exception truncates without final chunk" =
+  let fail_app =
+    App.create ()
+    |> App.get "/boom-stream"
+         (fun _ ->
+           let state = ref 0 in
+           Response.stream ~content_type:"text/plain" (fun () ->
+               incr state;
+               if !state = 1 then Some "partial-data"
+               else raise (Failure "stream boom")))
+  in
+  let conn = Io.Connection.create fail_app in
+  let r1 = "GET /boom-stream HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string r1) ~off:0 ~len:(String.length r1);
+  let out = drain_all conn in
+  let has_final = find_sub out "0\r\n\r\n" >= 0 in
+  Printf.printf "exc: len=%d has_partial=%b has_final=%b state=%s err=%s\n"
+    (String.length out)
+    (find_sub out "partial-data" >= 0)
+    has_final
+    (match Io.Connection.state conn with
+     | Io.Connection.Closing -> "Closing"
+     | Io.Connection.Closed -> "Closed"
+     | _ -> "other")
+    (match Io.Connection.error conn with
+     | Some e -> Ax_types.Error.kind e
+     | None -> "none");
+  Io.Connection.close conn;
+  [%expect {| exc: len=90 has_partial=true has_final=false state=Closed err=internal |}]
+
+(* ---------- e2e: real TCP server streaming SSE ---------- *)
+
+let%expect_test "e2e server streams three SSE events over TCP" =
+  let app =
+    App.create ()
+    |> App.get "/events"
+         (fun _ ->
+           Response.sse
+             (List.to_seq
+                [ Sse.event ~event:"tick" ~id:"1" "one";
+                  Sse.event "two";
+                  Sse.event ~id:"3" "three" ]))
+  in
+  let port =
+    match Io.Listener.create ~host:"127.0.0.1" ~port:0 with
+    | Ok l ->
+      let p = Io.Listener.port l in
+      Io.Listener.close l;
+      p
+    | Error _ -> failwith "listener probe failed"
+  in
+  let stop = Atomic.make false in
+  let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 1 } in
+  let server =
+    Thread.create
+      (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  Unix.sleepf 0.1;
+  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+  let req =
+    "GET /events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+  in
+  ignore (Unix.write_substring fd req 0 (String.length req));
+  let buf = Bytes.create 4096 in
+  let acc = Buffer.create 1024 in
+  let rec read_all () =
+    match Unix.read fd buf 0 4096 with
+    | 0 -> ()
+    | n -> Buffer.add_subbytes acc buf 0 n; read_all ()
+    | exception _ -> ()
+  in
+  read_all ();
+  Unix.close fd;
+  Atomic.set stop true;
+  Thread.join server;
+  let out = Buffer.contents acc in
+  Printf.printf "e2e: len=%d e1=%b e2=%b e3=%b final=%b\n"
+    (String.length out)
+    (find_sub out "data: one" >= 0)
+    (find_sub out "data: two" >= 0)
+    (find_sub out "data: three" >= 0)
+    (find_sub out "0\r\n\r\n" >= 0);
+  [%expect {| e2e: len=224 e1=true e2=true e3=true final=true |}]
+
+(* ---------- QCheck: chunked reassembly oracle ---------- *)
+
+let gen_stream_chunk =
+  QCheck.map
+    (fun n ->
+      let len = n mod 70000 in
+      String.init len (fun i -> Char.chr (32 + (i + n) mod 95)))
+    (QCheck.int_range 0 70000)
+
+let gen_stream_chunks = QCheck.list_size (QCheck.Gen.int_range 1 12) gen_stream_chunk
+
+let find_sub_from s sub from =
+  let n = String.length sub and m = String.length s in
+  let rec go i =
+    if i + n > m then -1
+    else if String.sub s i n = sub then i
+    else go (i + 1)
+  in
+  go from
+
+(* Parses the body of an HTTP/1.1 chunked response back into payload bytes. *)
+let reassemble_chunked wire =
+  let h_end = find_sub wire "\r\n\r\n" in
+  assert (h_end >= 0);
+  let pos = ref (h_end + 4) in
+  let acc = Buffer.create 1024 in
+  let rec loop () =
+    let line_end = find_sub_from wire "\r\n" !pos in
+    assert (line_end >= 0);
+    let size_str = String.sub wire !pos (line_end - !pos) in
+    let size = int_of_string ("0x" ^ size_str) in
+    pos := line_end + 2;
+    if size = 0 then ()
+    else begin
+      Buffer.add_substring acc wire !pos size;
+      pos := !pos + size + 2;
+      loop ()
+    end
+  in
+  loop ();
+  Buffer.contents acc
+
+let check_chunked_roundtrip chunks =
+  let q = Queue.create () in
+  List.iter (fun s -> Queue.add s q) chunks;
+  let app =
+    App.create ()
+    |> App.get "/s"
+         (fun _ ->
+           Response.stream ~content_type:"application/octet-stream" (fun () ->
+               if Queue.is_empty q then None else Some (Queue.pop q)))
+  in
+  let conn = Io.Connection.create app in
+  let req = "GET /s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
+  let out = drain_all conn in
+  Io.Connection.close conn;
+  let expected =
+    String.concat "" (List.filter (fun s -> s <> "") chunks)
+  in
+  let actual = reassemble_chunked out in
+  actual = expected
+
+let%expect_test "chunked stream reassembly oracle" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"chunked reassembly" ~count:100
+       gen_stream_chunks check_chunked_roundtrip);
+  [%expect {||}]

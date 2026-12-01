@@ -80,6 +80,40 @@ let () =
      | Ok _ -> false)
 ```
 
+Streaming bodies and Server-Sent Events:
+
+```ocaml
+open Ax_types
+
+let () =
+  (* Pull-stream body: Some chunk emits, Some "" yields, None ends. *)
+  let chunks = Queue.create () in
+  List.iter (fun s -> Queue.add s chunks) [ "a"; "b"; "c" ];
+  let resp =
+    Response.stream ~content_type:"text/plain" (fun () ->
+        if Queue.is_empty chunks then None else Some (Queue.pop chunks))
+  in
+  assert (Body.is_stream (Response.body resp));
+  (match Body.take_stream (Response.body resp) with
+   | Ok pull -> assert (pull () = Some "a" && pull () = Some "b")
+   | Error _ -> failwith "stream not takeable");
+  (* SSE: typed events formatted into a text/event-stream response. *)
+  let sse =
+    Response.sse
+      (List.to_seq
+         [ Sse.event ~event:"tick" ~id:"1" "hello";
+           Sse.event "line1\nline2" ])
+  in
+  assert
+    (Headers.get (Response.headers sse) "content-type"
+     = Some "text/event-stream; charset=utf-8");
+  assert
+    (Headers.get (Response.headers sse) "x-accel-buffering" = Some "no");
+  assert (Body.is_stream (Response.body sse));
+  assert
+    (Sse.format (Sse.event "a\nb") = "data: a\ndata: b\n\n")
+```
+
 **Open questions:**
 1. **Buffered body only in Phase 1, or streaming from the start?**
    - Decision: Start with fully buffered bodies for Phase 1, but design the Body type to support streaming as an extension.

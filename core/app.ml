@@ -138,7 +138,10 @@ let head_response resp =
   let code = Ax_types.Status.to_int (Ax_types.Response.status resp) in
   let hdrs = Ax_types.Response.headers resp in
   let synthesize =
-    (not (Ax_types.Headers.mem hdrs "content-length"))
+    (* Streams have unknown length: never call [Body.length] (returns 0)
+       or synthesize [Content-Length: 0] for them. *)
+    (not (Ax_types.Body.is_stream (Ax_types.Response.body resp)))
+    && (not (Ax_types.Headers.mem hdrs "content-length"))
     && (not (Ax_types.Headers.mem hdrs "transfer-encoding"))
     && (not ((code >= 100 && code < 200) || code = 204 || code = 304))
   in

@@ -563,4 +563,29 @@ let%expect_test "minor_words hot path — App.handle" =
   Gc.minor ();
   let w1 = (Gc.quick_stat ()).Gc.minor_words in
   Printf.printf "minor_words_delta=%d\n" (int_of_float (w1 -. w0));
-  [%expect {| minor_words_delta=13225 |}]
+  [%expect {| minor_words_delta=13425 |}]
+
+let%expect_test "automatic HEAD on streaming GET route strips body, keeps headers" =
+  let app =
+    App.create ()
+    |> App.get "/events"
+         (fun _ ->
+           Response.sse (List.to_seq [ Sse.event "tick" ]))
+  in
+  let head_resp = App.handle app (mk_request Method.Head "/events") in
+  let get_resp = App.handle app (mk_request Method.Get "/events") in
+  let hdrs = Response.headers head_resp in
+  Printf.printf "head: %d ct=%s cc=%s cl=%s te=%s body=%S stream=%b\n"
+    (status_code head_resp)
+    (opt (Headers.get hdrs "content-type"))
+    (opt (Headers.get hdrs "cache-control"))
+    (opt (Headers.get hdrs "content-length"))
+    (opt (Headers.get hdrs "transfer-encoding"))
+    (body_string head_resp)
+    (Body.is_stream (Response.body head_resp));
+  Printf.printf "get:  %d stream=%b\n" (status_code get_resp)
+    (Body.is_stream (Response.body get_resp));
+  [%expect {|
+    head: 200 ct=text/event-stream; charset=utf-8 cc=no-cache cl=<none> te=<none> body="" stream=false
+    get:  200 stream=true
+    |}]

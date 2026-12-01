@@ -64,6 +64,38 @@ let () =
   Io.Connection.close conn
 ```
 
+Streaming responses are pumped incrementally: `Connection` serializes the
+headers, then pulls chunks from the `Body` stream whenever the output buffer
+has headroom — inside `read_out` as the socket drains — so bodies larger than
+the buffer never overflow it:
+
+```ocaml
+open Ax_types
+open Core
+
+let () =
+  let chunks = Queue.create () in
+  List.iter (fun s -> Queue.add s chunks) [ "one"; "two"; "three" ];
+  let pull () =
+    if Queue.is_empty chunks then None else Some (Queue.pop chunks)
+  in
+  let app =
+    App.create ()
+    |> App.get "/events"
+         (fun _ -> Response.stream ~content_type:"text/plain" pull)
+  in
+  let conn = Io.Connection.create app in
+  let req = "GET /events HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
+  let buf = Bytes.create 4096 in
+  let total = ref 0 in
+  while Io.Connection.readable conn > 0 do
+    total := !total + Io.Connection.read_out conn buf ~off:0 ~len:4096
+  done;
+  assert (!total > 0);
+  Io.Connection.close conn
+```
+
 ## Decisions
 - `core/` exposes exactly one direct-style entry point, `Request -> Response`; `io/` owns the event loop and installs the effect handler that suspends and resumes handlers.
 - `io/` drives one incremental parse entry and one serialize entry from `http1/`; it passes bytes and parser results through without making HTTP-semantic decisions.

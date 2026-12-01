@@ -382,7 +382,6 @@ let check_cookie_wire_safe (name, value) =
     && String.sub h 0 (String.length name) = name
     && h.[String.length name] = '='
     && not (String.exists (fun ch -> ch = '\r' || ch = '\n' || ch = '\x00') h)
-
 let bad_cookie_chars = [ '\r'; '\n'; '\x00'; ';' ]
 
 let gen_adversarial_cookie =
@@ -416,4 +415,168 @@ let%expect_test "cookie wire safety and adversarial rejection" =
   QCheck.Test.check_exn
     (QCheck.Test.make ~name:"cookie adversarial" gen_adversarial_cookie
        check_cookie_adversarial);
+  [%expect {||}]
+
+(* ---------- streaming bodies and SSE ---------- *)
+
+let%expect_test "Body.of_stream/of_seq single-consumer take_stream" =
+  let pulls = ref [ "a"; "bc"; "def" ] in
+  let body =
+    Body.of_stream (fun () ->
+        match !pulls with
+        | [] -> None
+        | h :: t -> pulls := t; Some h)
+  in
+  print_endline (string_of_bool (Body.is_stream body));
+  print_endline (string_of_int (Body.length body));
+  print_endline (Printf.sprintf "%S" (Body.contents body));
+  print_endline (string_of_bool (Body.is_empty body));
+  print_endline
+    (match Body.take body with Some _ -> "take-some" | None -> "take-none");
+  (match Body.take_stream body with
+   | Ok pull ->
+     let chunks =
+       List.init 5 (fun _ -> pull ())
+       |> List.map (function Some s -> "Some " ^ s | None -> "None")
+       |> String.concat ";"
+     in
+     Printf.printf "chunks=%s\n" chunks;
+     (match Body.take_stream body with
+      | Error `Already_taken -> print_endline "second=Already_taken"
+      | _ -> print_endline "second=unexpected")
+   | Error _ -> print_endline "first=unexpected");
+  let seq_body = Body.of_seq (List.to_seq [ "x"; "yz" ]) in
+  (match Body.take_stream seq_body with
+   | Ok pull ->
+     print_endline
+       (match pull (), pull (), pull () with
+        | Some "x", Some "yz", None -> "seq-eof-ok"
+        | _ -> "seq-bad")
+   | Error _ -> print_endline "seq=unexpected");
+  (match Body.take_stream Body.empty with
+   | Error `Empty -> print_endline "empty=Empty"
+   | _ -> print_endline "empty=unexpected");
+  (match Body.take_stream (Body.of_string "fixed") with
+   | Error `Not_a_stream -> print_endline "fixed=Not_a_stream"
+   | _ -> print_endline "fixed=unexpected");
+  [%expect {|
+    true
+    0
+    ""
+    false
+    take-none
+    chunks=Some a;Some bc;Some def;None;None
+    second=Already_taken
+    seq-eof-ok
+    empty=Empty
+    fixed=Not_a_stream
+    |}]
+
+let%expect_test "Sse.format single and multi-line events" =
+  let ev1 = Sse.event ~event:"tick" ~id:"7" ~retry_ms:250 "hello" in
+  print_string (Sse.format ev1);
+  let ev2 = Sse.event "line1\r\nline2\nline3" in
+  print_string (Sse.format ev2);
+  print_string (Sse.format (Sse.event ""));
+  [%expect {|
+    event: tick
+    id: 7
+    retry: 250
+    data: hello
+
+    data: line1
+    data: line2
+    data: line3
+
+    data: 
+
+    |}]
+
+let%expect_test "Sse.event rejects field injection and bad retry" =
+  let try_event f = try ignore (f ()); "accepted" with Invalid_argument _ -> "rejected" in
+  Printf.printf "id-crlf=%s event-nl=%s retry=%s\n"
+    (try_event (fun () -> Sse.event ~id:"a\r\nb" "x"))
+    (try_event (fun () -> Sse.event ~event:"e\nf" "x"))
+    (try_event (fun () -> Sse.event ~retry_ms:(-1) "x"));
+  [%expect {|id-crlf=rejected event-nl=rejected retry=rejected|}]
+
+let%expect_test "Response.sse and Response.stream builders" =
+  let sse =
+    Response.sse (List.to_seq [ Sse.event "one"; Sse.event ~id:"9" "two" ])
+  in
+  let h = Response.headers sse in
+  Printf.printf "ct=%s cc=%s xab=%s stream=%b\n"
+    (match Headers.get h "content-type" with Some s -> s | None -> "<none>")
+    (match Headers.get h "cache-control" with Some s -> s | None -> "<none>")
+    (match Headers.get h "x-accel-buffering" with Some s -> s | None -> "<none>")
+    (Body.is_stream (Response.body sse));
+  let custom =
+    Response.sse ~headers:(Headers.of_list_exn [ ("cache-control", "max-age=5" ) ])
+      Seq.empty
+  in
+  Printf.printf "override=%s\n"
+    (match Headers.get (Response.headers custom) "cache-control" with
+     | Some s -> s
+     | None -> "<none>");
+  let st = Response.stream ~content_type:"text/event-stream" (fun () -> None) in
+  Printf.printf "stream-ct=%s\n"
+    (match Headers.get (Response.headers st) "content-type" with
+     | Some s -> s
+     | None -> "<none>");
+  [%expect {|
+    ct=text/event-stream; charset=utf-8 cc=no-cache xab=no stream=true
+    override=max-age=5
+    stream-ct=text/event-stream
+    |}]
+
+(* ---------- QCheck: SSE frame safety ---------- *)
+
+let gen_sse_data =
+  QCheck.map
+    (fun n ->
+      let len = n mod 200 in
+      String.init len (fun i ->
+          let c = (i * 31 + n) mod 256 in
+          Char.chr (if c = 0 then 32 else c)))
+    (QCheck.int_range 0 200)
+
+let check_sse_frame_safe data =
+  let frame = Sse.format (Sse.event data) in
+  (* Frame ends with a blank line: last two split elements are empty. *)
+  let lines = String.split_on_char (Char.chr 10) frame in
+  let n = List.length lines in
+  assert (n >= 2 && List.nth lines (n - 1) = "" && List.nth lines (n - 2) = "");
+  let rec all_data_fields acc = function
+    | [] -> acc
+    | l :: tl ->
+      let is_data =
+        String.length l >= 6 && String.sub l 0 6 = "data: "
+      in
+      all_data_fields (acc && is_data) tl
+  in
+  (* Drop the two trailing empty elements; every remaining line is a field. *)
+  let rec take k l =
+    if k = 0 then [] else match l with [] -> [] | x :: t -> x :: take (k - 1) t
+  in
+  all_data_fields true (take (n - 2) lines)
+
+let check_sse_field_rejected s =
+  let bad =
+    String.exists
+      (fun c -> c = Char.chr 13 || c = Char.chr 10 || c = Char.chr 0)
+      s
+  in
+  let raised =
+    try ignore (Sse.event ~id:s "x"); false
+    with Invalid_argument _ -> true
+  in
+  raised = bad
+
+let%expect_test "SSE frame safety properties" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"sse data lines are data fields" ~count:200
+       gen_sse_data check_sse_frame_safe);
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"sse id injection rejected iff bad chars" ~count:200
+       gen_sse_data check_sse_field_rejected);
   [%expect {||}]

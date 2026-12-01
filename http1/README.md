@@ -84,5 +84,28 @@ let () =
    | Ok bytes ->
      assert (Bytes.length bytes > 0);
      Printf.printf "serialized %d bytes\n%!" (Bytes.length bytes)
-   | Error _ -> failwith "serialization failed")
+   | Error _ -> failwith "serialization failed");
+
+  (* Chunked streaming: headers pick the framing mode, chunks are framed
+     incrementally by the caller (io/connection). *)
+  let contains s sub =
+    let n = String.length sub and m = String.length s in
+    let rec go i =
+      i + n <= m
+      && (String.sub s i n = sub || go (i + 1))
+    in
+    go 0
+  in
+  let stream_resp =
+    Response.stream ~content_type:"text/event-stream"
+      (fun () -> Some "data: hi\n\n")
+  in
+  let (head, mode) = Response_serializer.serialize_stream_headers stream_resp in
+  (match mode with
+   | `Chunked -> assert (contains head "transfer-encoding: chunked")
+   | `Close_delimited -> ());
+  assert (not (contains head "content-length"));
+  assert (Response_serializer.encode_chunk "" = "");
+  assert (Response_serializer.encode_chunk "ab" = "2\r\nab\r\n");
+  assert (Response_serializer.final_chunk = "0\r\n\r\n")
 ```
