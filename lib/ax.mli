@@ -25,3 +25,4 @@ module Middleware = Core.Middleware
 module Config = Config
 module Server = Server
 module Io = Io
+module Test = Test_client
