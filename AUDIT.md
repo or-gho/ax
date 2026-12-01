@@ -12,7 +12,7 @@ already fixed on `main` or do not apply.
   `ref` bumped with `incr`; `io/server.ml` runs handlers on `Domain.spawn`
   workers, so concurrent `create_key` calls could hand out duplicate stamps and
   break the type-safe key invariant. Now uses `Atomic.fetch_and_add`.
-- **`core/middleware.ml{,i}` — dead API.** `Middleware.identity` was unused
+- **`core/middleware.ml{,i}` — dead API.** `Ax_middleware.identity` was unused
   anywhere in the repo; removed (`chain []` already is the identity).
 - **`extract/` — duplicated percent-decoding scaffolding.** `query.ml` and
   `cookies.ml` shared ~70 lines of `hex_val`/`decode`/`split_pair`/`find`/
@@ -47,19 +47,19 @@ already fixed on `main` or do not apply.
   middleware-composed result, which middleware may replace. Different seams,
   both required by the paired-contracts discipline.
 - **`Context.assert_valid` in dispatch.** Already present in `App.handle`
-  before `Middleware.chain` (plus the callee-side assert in `Handler.apply`).
-- **`Router.Radix.registered` duplicate check.** Already a `Hashtbl` on `main`
+  before `Ax_middleware.chain` (plus the callee-side assert in `Handler.apply`).
+- **`Ax_router.Radix.registered` duplicate check.** Already a `Hashtbl` on `main`
   (the O(N) assoc list was oxcaml-side only). `Simple`'s linear scan is
   setup-time only.
 - **`Path_pattern.split_path` visibility.** Kept public: third-party
-  `Router.S` implementations (selectable via `App.create ~router`) need it to
+  `Ax_router.S` implementations (selectable via `App.create ~router`) need it to
   implement `lookup`.
 - **`Error_handling.of_exception` discards the exn.** Intentional — handler
   exceptions must not leak internals into responses; `_exn` documents it.
 
 ## Audit receipts
 
-- `core/`: deleted `Middleware.identity`; fixed `create_key` race.
+- `core/`: deleted `Ax_middleware.identity`; fixed `create_key` race.
 - `router/`: docs + unreachability comments only; no dead code found.
 - `extract/`: deleted ~70 duplicated lines into `extract/internal.ml`;
   unified naming; added `int_opt`/`uuid_opt`.

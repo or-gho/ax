@@ -1,5 +1,5 @@
 let pairs ctx =
-  let headers = Ax_types.Request.headers (Core.Context.request ctx) in
+  let headers = Ax_types.Request.headers (Ax_core.Context.request ctx) in
   match Ax_types.Headers.get headers "cookie" with
   | None -> Ok []
   | Some header ->

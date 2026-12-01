@@ -9,4 +9,4 @@ val default : config
 
 (** Contract: preserves handler status/body on non-OPTIONS requests; valid
     preflight OPTIONS requests short-circuit with 204 No Content. *)
-val make : ?config:config -> unit -> Core.Middleware.t
+val make : ?config:config -> unit -> Ax_core.Middleware.t

@@ -1,4 +1,10 @@
 (library
  (name ax)
  (public_name ax)
- (libraries ax_types core router extract middleware io))
+ (libraries
+  (re_export ax.types)
+  (re_export ax.router)
+  (re_export ax.core)
+  (re_export ax.extract)
+  (re_export ax.middleware)
+  (re_export ax.io)))

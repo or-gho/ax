@@ -5,7 +5,7 @@ type t =
   ; max_body_bytes : int
   ; read_timeout_ms : int
   ; write_timeout_ms : int
-  ; tls : Io.Tls.config option
+  ; tls : Ax_io.Tls.config option
   ; workers : int
   }
 

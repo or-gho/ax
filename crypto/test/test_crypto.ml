@@ -1,20 +1,20 @@
 let () = Mirage_crypto_rng_unix.use_default ()
 
-open Core
+open Ax_core
 open Ax_types
 
 let key = "0123456789abcdef0123456789abcdef0123456789abcdef"
 let secret = Ax_crypto.Signed_cookie.secret_of_string key
 
 let err_str = function
-  | Extract.Extractor.Missing_field { source; name } ->
+  | Ax_extract.Extractor.Missing_field { source; name } ->
     Printf.sprintf "Missing_field(%s,%s)" source name
-  | Extract.Extractor.Invalid_format { source; name; expected; raw } ->
+  | Ax_extract.Extractor.Invalid_format { source; name; expected; raw } ->
     Printf.sprintf "Invalid_format(%s,%s,%s,%S)" source name expected raw
-  | Extract.Extractor.Body_too_large { max_bytes; actual_bytes } ->
+  | Ax_extract.Extractor.Body_too_large { max_bytes; actual_bytes } ->
     Printf.sprintf "Body_too_large(%d>%d)" actual_bytes max_bytes
-  | Extract.Extractor.Malformed_json m -> Printf.sprintf "Malformed_json(%S)" m
-  | Extract.Extractor.Body_consumed { source } ->
+  | Ax_extract.Extractor.Malformed_json m -> Printf.sprintf "Malformed_json(%S)" m
+  | Ax_extract.Extractor.Body_consumed { source } ->
     Printf.sprintf "Body_consumed(%s)" source
 ;;
 
@@ -31,12 +31,12 @@ let ctx_with_cookie m cookie_pairs =
     | Error e -> failwith e
   in
   let req = Request.make m (Request.Target.make "/") Version.Http11 hdrs Body.empty in
-  Context.create req Router.Params.empty
+  Context.create req Ax_router.Params.empty
 ;;
 
 let ctx_with m hdrs =
   let req = Request.make m (Request.Target.make "/") Version.Http11 hdrs Body.empty in
-  Context.create req Router.Params.empty
+  Context.create req Ax_router.Params.empty
 ;;
 
 let%expect_test "signed cookie: sign, verify, tamper, extract" =
@@ -99,7 +99,7 @@ let csrf_ctx m cookie token_header =
     | Error e -> failwith e
   in
   let req = Request.make m (Request.Target.make "/") Version.Http11 hdrs Body.empty in
-  Context.create req Router.Params.empty
+  Context.create req Ax_router.Params.empty
 ;;
 
 let inner_counted n =

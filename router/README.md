@@ -55,7 +55,7 @@
 ## Example
 
 ```ocaml
-open Router
+open Ax_router
 open Ax_types
 
 let () =
@@ -82,14 +82,14 @@ let () =
   assert (Simple.lookup router Method.Get "/missing" = Simple.No_match)
 ```
 
-`Router.Radix` is a drop-in alternative to `Router.Simple`: a segment trie
+`Ax_router.Radix` is a drop-in alternative to `Ax_router.Simple`: a segment trie
 that shares `Path_pattern.compile` for grammar and validation, and is
 verified outcome-identical to `Simple` by a `QCheck` oracle. `add` is
 persistent: it returns an updated immutable trie, so a snapshot can be
 shared across worker domains without locks.
 
 ```ocaml
-open Router
+open Ax_router
 open Ax_types
 
 let () =

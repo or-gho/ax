@@ -1,5 +1,5 @@
 open Ax_types
-open Core
+open Ax_core
 
 (* ---------- helpers ---------- *)
 
@@ -9,7 +9,7 @@ let headers l =
   | Error e -> failwith e
 ;;
 
-let empty_params = Router.Params.empty
+let empty_params = Ax_router.Params.empty
 
 let mk_ctx m path query req_headers body rp =
   let req =

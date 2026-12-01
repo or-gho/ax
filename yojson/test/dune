@@ -7,12 +7,12 @@
  (libraries
   qcheck-core
   ax_types
-  router
-  http1
-  core
-  extract
-  middleware
-  io
+  ax_router
+  ax_http1
+  ax_core
+  ax_extract
+  ax_middleware
+  ax_io
   ax
   unix
   ax_yojson

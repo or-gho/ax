@@ -6,7 +6,7 @@ the **entire** state space exhaustively.
 
 ## `connection.tla` / `connection.cfg`
 
-Models one `Io.Connection` plus the server shutdown path from
+Models one `Ax_io.Connection` plus the server shutdown path from
 `io/server.ml`. Wire bytes are abstracted to counts: `ReqLen` buffered bytes
 constitute one complete request; each queued response is one unit of
 `out_bytes`.
@@ -16,13 +16,13 @@ constitute one complete request; each queued response is one unit of
 | TLA+ variable | `io/` counterpart | Paired `assert` airlock |
 |---|---|---|
 | `conn_state` | `Connection.state` (`Reading_head` … `Closed`) | Explicit state machine in `io/connection.ml`; illegal transitions impossible by construction |
-| `in_bytes` | `Io.Buffers` receive occupancy (`feed`) | Slice-bounds asserts on every `Buffers.write`; leftover pipelined bytes never dropped |
-| `out_bytes` | `Io.Buffers` send occupancy (`read_out`) | `read_out` consumes only after `Response_serializer` produced a complete `\r\n\r\n`-terminated response |
-| `reqs_parsed` | Requests dispatched once through `Core.App.handle` | `pump` hands each parsed `Request.t` to `App.handle` exactly once |
+| `in_bytes` | `Ax_io.Buffers` receive occupancy (`feed`) | Slice-bounds asserts on every `Buffers.write`; leftover pipelined bytes never dropped |
+| `out_bytes` | `Ax_io.Buffers` send occupancy (`read_out`) | `read_out` consumes only after `Response_serializer` produced a complete `\r\n\r\n`-terminated response |
+| `reqs_parsed` | Requests dispatched once through `Ax_core.App.handle` | `pump` hands each parsed `Request.t` to `App.handle` exactly once |
 | `resps_sent` | Responses fully drained to the socket | `read_out` advancing `Writing → Keep_alive/Closing` only on complete drain |
 | `fd_open` | `Unix.file_descr` validity | `Listener.accept` returns an owned fd; `CloseSocket` ↔ `Unix.close` |
-| `shutting_down` | `Io.Server` shutdown / `Listener.close` | `ServerShutdown` prevents new keep-alive loops, mirroring accept-loop teardown |
-| `timed_out` | `Io.Timeouts` read/write deadlines (`select` in `server.ml`) | `ReadWriteTimeout` → `Closing`, matching `handle_conn`'s timeout → close path |
+| `shutting_down` | `Ax_io.Server` shutdown / `Listener.close` | `ServerShutdown` prevents new keep-alive loops, mirroring accept-loop teardown |
+| `timed_out` | `Ax_io.Timeouts` read/write deadlines (`select` in `server.ml`) | `ReadWriteTimeout` → `Closing`, matching `handle_conn`'s timeout → close path |
 | `keep_alive` | HTTP/1.1 keep-alive decision (`Connection: close`) | `FlushWrite` chooses `Keep_alive`/`Reading_head`/`Closing` exactly as `connection.ml` does |
 
 ### Action mapping

@@ -20,7 +20,7 @@
 (executable
  (name example07_json)
  (modules example07_json)
- (libraries ax ax_yojson yojson))
+ (libraries ax ax_yojson))
 
 (rule
  (alias runtest)

@@ -24,7 +24,7 @@ Depends on: `types/`, `core/handler/`, `core/middleware/`, router interface. Dep
 None; this is a module-level design area.
 
 ## Decisions
-- Router dependency form is a first-class module selected at app creation (`?router:(module Router.S)`), allowing implementations to be swapped without functors.
+- Router dependency form is a first-class module selected at app creation (`?router:(module Ax_router.S)`), allowing implementations to be swapped without functors.
 - Middleware is registered globally on the app with `use`; it wraps matched handlers in registration order.
 - Minimal app construction is `App.create ?router ()`; routes are added with `get`/`post`/`put`/`delete`/`route`.
 

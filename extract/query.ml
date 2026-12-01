@@ -1,6 +1,6 @@
 let pairs ctx =
   let query =
-    Ax_types.Request.Target.query (Ax_types.Request.target (Core.Context.request ctx))
+    Ax_types.Request.Target.query (Ax_types.Request.target (Ax_core.Context.request ctx))
   in
   Internal.parse_pairs
     ~source:"query"

@@ -13,7 +13,7 @@ let media_type headers =
 ;;
 
 let check_content_type ctx =
-  let headers = Ax_types.Request.headers (Core.Context.request ctx) in
+  let headers = Ax_types.Request.headers (Ax_core.Context.request ctx) in
   match media_type headers with
   | None -> Error (Extractor.Missing_field { source = "form"; name = "content-type" })
   | Some mt when mt <> content_type ->
@@ -29,7 +29,7 @@ let pairs ?max_bytes ctx =
   match check_content_type ctx with
   | Error e -> Error e
   | Ok () ->
-    let body = Ax_types.Request.body (Core.Context.request ctx) in
+    let body = Ax_types.Request.body (Ax_core.Context.request ctx) in
     let limit = Option.value max_bytes ~default:default_max_bytes in
     let actual = Ax_types.Body.length body in
     if actual > limit

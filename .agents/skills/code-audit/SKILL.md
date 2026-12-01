@@ -10,7 +10,7 @@ Run this audit on every box before marking it complete and before starting the n
 ## 1. Abstraction Quality Gates
 - **BLOCKER** — No pass-through wrappers: functions or modules that merely forward arguments without enforcing an invariant or changing the mental model must be deleted or merged into their caller.
 - **BLOCKER** — No speculative generalization: no unused functors, polymorphic variants, GADTs, or extension points that the box `README.md` does not require.
-- **BLOCKER** — Make illegal states unrepresentable: never pass raw `string`/`int` across a boundary where a constrained abstract type exists (e.g., `Types.Method.t`, `Types.Status.t`, `Router.Params.t`).
+- **BLOCKER** — Make illegal states unrepresentable: never pass raw `string`/`int` across a boundary where a constrained abstract type exists (e.g., `Types.Method.t`, `Types.Status.t`, `Ax_router.Params.t`).
 - **SIMPLIFY** — `.mli` self-sufficiency: a reviewer must be able to understand every contract and invariant from the `.mli` alone, without reading the `.ml`.
 
 ## 2. Idiomatic OCaml & Anti-Bloat Rules

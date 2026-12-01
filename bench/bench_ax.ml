@@ -34,24 +34,24 @@ let probes =
 let probe_names = [| "early"; "middle"; "late"; "param"; "404" |]
 
 let bench_router () =
-  let simple = Router.Simple.create () in
+  let simple = Ax_router.Simple.create () in
   let radix =
     List.fold_left
       (fun r (m, p) ->
-         match Router.Radix.add r m p 0 with
+         match Ax_router.Radix.add r m p 0 with
          | Ok r -> r
          | Error _ -> assert false)
-      (Router.Radix.create ())
+      (Ax_router.Radix.create ())
       route_specs
   in
-  List.iter (fun (m, p) -> ignore (Router.Simple.add simple m p 0)) route_specs;
+  List.iter (fun (m, p) -> ignore (Ax_router.Simple.add simple m p 0)) route_specs;
   Array.to_list
     (Array.mapi
        (fun i path ->
           let lookup kind =
             if kind = 0
-            then ignore (Router.Simple.lookup simple Method.Get path)
-            else ignore (Router.Radix.lookup radix Method.Get path)
+            then ignore (Ax_router.Simple.lookup simple Method.Get path)
+            else ignore (Ax_router.Radix.lookup radix Method.Get path)
           in
           [ Bench_harness.measure
               (Printf.sprintf "router.simple.%s" probe_names.(i))
@@ -97,9 +97,9 @@ let bench_parse name req =
   let buf = Bytes.of_string req in
   let len = Bytes.length buf in
   Bench_harness.measure name ~warmup:10_000 ~iters:micro_iters (fun () ->
-    let p = Http1.Request_parser.create () in
-    match Http1.Request_parser.feed p ~buf ~off:0 ~len with
-    | Http1.Request_parser.Request _, _ -> ()
+    let p = Ax_http1.Request_parser.create () in
+    match Ax_http1.Request_parser.feed p ~buf ~off:0 ~len with
+    | Ax_http1.Request_parser.Request _, _ -> ()
     | _ -> assert false)
 ;;
 
@@ -117,7 +117,7 @@ let bench_serialize () =
       ~iters:micro_iters
       (fun () ->
          match
-           Http1.Response_serializer.serialize (Response.json ~status:Status.ok body)
+           Ax_http1.Response_serializer.serialize (Response.json ~status:Status.ok body)
          with
          | Ok _ -> ()
          | Error _ -> assert false)
@@ -129,7 +129,7 @@ let bench_serialize () =
       ~iters:micro_iters
       (fun () ->
          match
-           Http1.Response_serializer.serialize_into
+           Ax_http1.Response_serializer.serialize_into
              (Response.json ~status:Status.ok body)
              ~buf:iobuf
              ~off:0
@@ -150,12 +150,12 @@ let bench_pipeline () =
     |> App.use (Cors.make ())
     |> App.get "/api/v1/users/:id" (fun ctx ->
       let id =
-        match Extract.Params.string "id" ctx with
+        match Ax_extract.Params.string "id" ctx with
         | Ok s -> s
         | Error _ -> "?"
       in
       let page =
-        match Extract.Query.int "page" ctx with
+        match Ax_extract.Query.int "page" ctx with
         | Ok n -> n
         | Error _ -> -1
       in
@@ -211,15 +211,15 @@ let rec read_response fd buf =
 ;;
 
 let bench_tcp () =
-  match Io.Listener.create ~host:"127.0.0.1" ~port:0 with
+  match Ax_io.Listener.create ~host:"127.0.0.1" ~port:0 with
   | Error e -> failwith (Error.to_debug_string e)
   | Ok lst ->
-    let port = Io.Listener.port lst in
+    let port = Ax_io.Listener.port lst in
     let app =
       App.create ()
       |> App.get "/items/:id" (fun ctx ->
         let id =
-          match Extract.Params.string "id" ctx with
+          match Ax_extract.Params.string "id" ctx with
           | Ok s -> s
           | Error _ -> "?"
         in
@@ -228,33 +228,33 @@ let bench_tcp () =
     let server =
       Thread.create
         (fun () ->
-           match Io.Listener.accept lst with
-           | Error _ -> Io.Listener.close lst
+           match Ax_io.Listener.accept lst with
+           | Error _ -> Ax_io.Listener.close lst
            | Ok fd ->
-             let conn = Io.Connection.create app in
+             let conn = Ax_io.Connection.create app in
              let buf = Bytes.create 4096 in
              let rec loop () =
                match Unix.read fd buf 0 4096 with
                | 0 -> Unix.close fd
                | n ->
-                 Io.Connection.feed conn buf ~off:0 ~len:n;
+                 Ax_io.Connection.feed conn buf ~off:0 ~len:n;
                  let out = Bytes.create 65536 in
                  let rec drain () =
-                   if Io.Connection.readable conn > 0
+                   if Ax_io.Connection.readable conn > 0
                    then (
                      let k =
-                       Io.Connection.read_out conn out ~off:0 ~len:(Bytes.length out)
+                       Ax_io.Connection.read_out conn out ~off:0 ~len:(Bytes.length out)
                      in
                      ignore (Unix.write fd out 0 k);
                      drain ())
                  in
                  drain ();
-                 if Io.Connection.state conn <> Io.Connection.Closed
+                 if Ax_io.Connection.state conn <> Ax_io.Connection.Closed
                  then loop ()
                  else Unix.close fd
              in
              loop ();
-             Io.Listener.close lst)
+             Ax_io.Listener.close lst)
         ()
     in
     let cfd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
@@ -310,28 +310,29 @@ let client_run port reqs =
 
 let bench_tcp_concurrent () =
   let port =
-    match Io.Listener.create ~host:"127.0.0.1" ~port:0 with
+    match Ax_io.Listener.create ~host:"127.0.0.1" ~port:0 with
     | Error e -> failwith (Error.to_debug_string e)
     | Ok l ->
-      let p = Io.Listener.port l in
-      Io.Listener.close l;
+      let p = Ax_io.Listener.port l in
+      Ax_io.Listener.close l;
       p
   in
   let app =
     App.create ()
     |> App.get "/items/:id" (fun ctx ->
       let id =
-        match Extract.Params.string "id" ctx with
+        match Ax_extract.Params.string "id" ctx with
         | Ok s -> s
         | Error _ -> "?"
       in
       Response.text ("item " ^ id))
   in
   let stop = Atomic.make false in
-  let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
+  let cfg = { Ax_io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
   let server =
     Thread.create
-      (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
       ()
   in
   let req = "GET /items/7?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n" in

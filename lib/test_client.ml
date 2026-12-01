@@ -1,5 +1,5 @@
 type client =
-  { app : Core.App.t
+  { app : Ax_core.App.t
   ; mutable jar : (string * string) list
   }
 
@@ -41,7 +41,7 @@ let build_request method_ target pairs body_t =
     body_t
 ;;
 
-let dispatch app req = Core.App.handle app req
+let dispatch app req = Ax_core.App.handle app req
 
 (* ---------- cookie jar ---------- *)
 

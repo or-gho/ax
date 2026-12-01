@@ -3,7 +3,7 @@
 **Purpose:** Provides typed access to request data (params, query, headers, cookies, JSON body).
 
 **Owns:**
-- Typed parameter extraction from `Core.Context.t` / `Types.Request.t`
+- Typed parameter extraction from `Ax_core.Context.t` / `Types.Request.t`
 - Query string parsing
 - Header lookup
 - Cookie parsing
@@ -16,7 +16,7 @@
 - Mutating global state
 - Business logic execution
 
-**Inputs:** `Core.Context.t` containing the `Types.Request.t`, route parameters, and typed state
+**Inputs:** `Ax_core.Context.t` containing the `Types.Request.t`, route parameters, and typed state
 
 **Outputs:** `('a, Extract_error.t) result`; never an HTTP response
 
@@ -44,15 +44,15 @@
 - `combinators.ml` - Extractor composition (`let*`, `let+`, `and+`), re-exported at the `Extract` top level
 
 ```ocaml
-open Extract
-open Core
+open Ax_extract
+open Ax_core
 open Ax_types
 
 let headers l =
   match Headers.of_list l with Ok h -> h | Error e -> failwith e
 
 let params l =
-  match Router.Params.of_list l with Ok p -> p | Error e -> failwith e
+  match Ax_router.Params.of_list l with Ok p -> p | Error e -> failwith e
 
 let () =
   let req =
@@ -73,7 +73,7 @@ let () =
   (match Cookies.string "session" ctx with
    | Ok v -> Printf.printf "session=%s\n" v
    | Error _ -> print_endline "session: missing");
-  let open Extract in
+  let open Ax_extract in
   let combined =
     (let*) (Params.int "id") (fun id ->
         (let+) (Query.int "page") (fun page -> id * 100 + page))
@@ -83,12 +83,12 @@ let () =
    | Error _ -> print_endline "combined: error")
 ```
 
-`Extract.Form` reads `application/x-www-form-urlencoded` bodies; several field
+`Ax_extract.Form` reads `application/x-www-form-urlencoded` bodies; several field
 extractors can be composed on one request because the body is parsed once:
 
 ```ocaml
-open Extract
-open Core
+open Ax_extract
+open Ax_core
 open Ax_types
 
 let () =
@@ -100,9 +100,9 @@ let () =
          [ ("content-type", "application/x-www-form-urlencoded") ])
       body
   in
-  let ctx = Context.create req Router.Params.empty in
+  let ctx = Context.create req Ax_router.Params.empty in
   let login =
-    let open Extract in
+    let open Ax_extract in
     (let*) (Form.string "email") (fun email ->
         (let+) (Form.string_opt "remember") (fun remember ->
             (email, remember)))
@@ -115,10 +115,10 @@ let () =
 ```
 
 **Decisions:**
-- Extractors are ordinary functions from `Core.Context.t` to `('a, error) result`; they run when the handler asks for them.
+- Extractors are ordinary functions from `Ax_core.Context.t` to `('a, error) result`; they run when the handler asks for them.
 - Required fields fail with `Missing_field`; malformed values fail with `Invalid_format`; oversized bodies fail with `Body_too_large`; malformed JSON fails with `Malformed_json`.
 - JSON decoding is injected as `(string -> ('a, string) result)` so `extract/` does not depend on a specific JSON library.
-- Path parameters come from `Core.Context.t`; `extract/` never performs route matching.
+- Path parameters come from `Ax_core.Context.t`; `extract/` never performs route matching.
 
 **Open questions:**
 - None for Phase 1; form, multipart, and streaming body extractors can be added later without changing the result contract.

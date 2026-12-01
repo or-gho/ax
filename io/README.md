@@ -32,36 +32,36 @@ Depends on: `http1/` (one incremental parse entry and one response serialize ent
 
 ```ocaml
 open Ax_types
-open Core
+open Ax_core
 
 let headers l =
   match Headers.of_list l with Ok h -> h | Error e -> failwith e
 
 let () =
   (* Buffers: fixed-capacity FIFO *)
-  let b = Io.Buffers.create 16 in
+  let b = Ax_io.Buffers.create 16 in
   let w = Bytes.of_string "hello" in
-  assert (Io.Buffers.write b w ~off:0 ~len:5 = 5);
-  assert (Io.Buffers.length b = 5);
-  assert (Io.Buffers.writable b = 11);
+  assert (Ax_io.Buffers.write b w ~off:0 ~len:5 = 5);
+  assert (Ax_io.Buffers.length b = 5);
+  assert (Ax_io.Buffers.writable b = 11);
   let tmp = Bytes.create 8 in
-  assert (Io.Buffers.read b tmp ~off:0 ~len:8 = 5);
-  Io.Buffers.consume b 5;
-  assert (Io.Buffers.length b = 0);
+  assert (Ax_io.Buffers.read b tmp ~off:0 ~len:8 = 5);
+  Ax_io.Buffers.consume b 5;
+  assert (Ax_io.Buffers.length b = 0);
 
   (* Connection: simulated request/response over byte streams *)
   let app =
     App.create ()
     |> App.get "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_string "pong"))
   in
-  let conn = Io.Connection.create app in
+  let conn = Ax_io.Connection.create app in
   let req = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
-  Io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
-  assert (Io.Connection.state conn = Io.Connection.Writing);
+  Ax_io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
+  assert (Ax_io.Connection.state conn = Ax_io.Connection.Writing);
   let out = Bytes.create 4096 in
-  let n = Io.Connection.read_out conn out ~off:0 ~len:4096 in
+  let n = Ax_io.Connection.read_out conn out ~off:0 ~len:4096 in
   assert (n > 0);
-  Io.Connection.close conn
+  Ax_io.Connection.close conn
 ```
 
 Streaming responses are pumped incrementally: `Connection` serializes the
@@ -71,7 +71,7 @@ the buffer never overflow it:
 
 ```ocaml
 open Ax_types
-open Core
+open Ax_core
 
 let () =
   let chunks = Queue.create () in
@@ -84,22 +84,22 @@ let () =
     |> App.get "/events"
          (fun _ -> Response.stream ~content_type:"text/plain" pull)
   in
-  let conn = Io.Connection.create app in
+  let conn = Ax_io.Connection.create app in
   let req = "GET /events HTTP/1.1\r\nHost: x\r\n\r\n" in
-  Io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
+  Ax_io.Connection.feed conn (Bytes.of_string req) ~off:0 ~len:(String.length req);
   let buf = Bytes.create 4096 in
   let total = ref 0 in
-  while Io.Connection.readable conn > 0 do
-    total := !total + Io.Connection.read_out conn buf ~off:0 ~len:4096
+  while Ax_io.Connection.readable conn > 0 do
+    total := !total + Ax_io.Connection.read_out conn buf ~off:0 ~len:4096
   done;
   assert (!total > 0);
-  Io.Connection.close conn
+  Ax_io.Connection.close conn
 ```
 
 ## Decisions
 - `core/` exposes exactly one direct-style entry point, `Request -> Response`; `io/` owns the event loop and installs the effect handler that suspends and resumes handlers.
 - `io/` drives one incremental parse entry and one serialize entry from `http1/`; it passes bytes and parser results through without making HTTP-semantic decisions.
-- `Io.Server.serve` runs a fixed N-domain worker pool (`config.workers`, default `Domain.recommended_domain_count`): each worker binds its own non-blocking listener socket via `SO_REUSEPORT`/`SO_REUSEADDR` and multiplexes listener + active connections through `poll(2)` (C stub in `poll_stub.c`, since OCaml's `Unix` exposes no `poll`), eliminating `Unix.select`'s FD ceiling.
+- `Ax_io.Server.serve` runs a fixed N-domain worker pool (`config.workers`, default `Domain.recommended_domain_count`): each worker binds its own non-blocking listener socket via `SO_REUSEPORT`/`SO_REUSEADDR` and multiplexes listener + active connections through `poll(2)` (C stub in `poll_stub.c`, since OCaml's `Unix` exposes no `poll`), eliminating `Unix.select`'s FD ceiling.
 - Per-connection `read_timeout_ms`/`write_timeout_ms` are enforced as deadlines in the poll loop; `?shutdown:(unit -> bool)` stops accepts, closes connections through `Connection.Closed` (no fd leaks), and joins all worker domains before `serve` returns `Ok`.
 
 ## Open questions
@@ -115,19 +115,19 @@ let () =
 ## Alternative async runtimes
 
 `eio` is not installed in this switch, so no `ax-eio` package is shipped.
-`Io.Connection`'s interface is deliberately runtime-agnostic: `feed` accepts
+`Ax_io.Connection`'s interface is deliberately runtime-agnostic: `feed` accepts
 arbitrary byte slices and `read_out` drains serialized responses into a
 caller buffer, so any readiness-based runtime can drive the same state
 machine without `io/` knowing about it:
 
 - **Eio**: wrap each accepted `Eio.Flow.two_way` in a small adapter —
-  `Eio.Flow.read` into a `bytes`, `Io.Connection.feed`, then loop
-  `Io.Connection.read_out` + `Eio.Flow.write` until `readable = 0`.
+  `Eio.Flow.read` into a `bytes`, `Ax_io.Connection.feed`, then loop
+  `Ax_io.Connection.read_out` + `Eio.Flow.write` until `readable = 0`.
   Cancellation via `Eio.Fiber` instead of the `?shutdown` flag.
 - **Miou / Picos**: identical shape — their `IO.timeout`/deadline APIs map
   directly onto `last_read`/`last_write` deadline checks already enforced
   in the `poll(2)` worker loop.
 
 A future `ax-eio` package would only need to depend on `ax` + `eio` and
-reuse `Io.Connection` verbatim; core `ax.opam` stays dependency-free either
+reuse `Ax_io.Connection` verbatim; core `ax.opam` stays dependency-free either
 way.

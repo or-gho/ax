@@ -26,7 +26,7 @@ val head : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
 
 (** Smart constructors for in-memory requests: [Version.Http11], empty
     headers/body by default. Intended for tests and examples driving
-    [Core.App.handle] directly. *)
+    [Ax_core.App.handle] directly. *)
 val options : ?query:string -> ?headers:Headers.t -> ?body:Body.t -> string -> t
 
 val method_ : t -> Method.t

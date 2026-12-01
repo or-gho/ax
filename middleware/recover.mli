@@ -3,9 +3,9 @@
     provided, and otherwise returns a safe [500 Internal Server Error]
     plain-text response without leaking stack traces to clients. *)
 val layer
-  :  ?on_error:(Core.Context.t -> exn -> Printexc.raw_backtrace -> Ax_types.Response.t)
+  :  ?on_error:(Ax_core.Context.t -> exn -> Printexc.raw_backtrace -> Ax_types.Response.t)
   -> unit
-  -> Core.Middleware.t
+  -> Ax_core.Middleware.t
 
 (** Equivalent to [layer ()]. *)
-val default : Core.Middleware.t
+val default : Ax_core.Middleware.t

@@ -9,18 +9,18 @@
 - Documentation of each wrapper's pre-handler and post-handler behavior
 
 **Does not do:**
-- Middleware composition or ordering (`core/middleware/` owns `Middleware.t` and `chain`)
+- Middleware composition or ordering (`core/middleware/` owns `Ax_middleware.t` and `chain`)
 - Depending on other middleware implementations
 - Depending on `io/` or `http1/`
 - Routing decisions
 - Business logic execution
 
-**Inputs:** `Core.Handler.t`
+**Inputs:** `Ax_core.Handler.t`
 
-**Outputs:** Wrapped `Core.Handler.t`
+**Outputs:** Wrapped `Ax_core.Handler.t`
 
 **Depends on:**
-- `core/` (for `Handler.t`, `Middleware.t`, and `Context.t`)
+- `core/` (for `Handler.t`, `Ax_middleware.t`, and `Context.t`)
 - `types/` (for `Request`, `Response`, `Headers`, `Method`, and `Status`)
 
 **Depended on by:**
@@ -29,7 +29,7 @@
 
 **Invariants:**
 - Middleware must preserve handler signature (`Context.t -> Response.t`)
-- Middleware must be composable in any order through `Core.Middleware.chain`
+- Middleware must be composable in any order through `Ax_core.Middleware.chain`
 - Middleware must not break handler execution
 - Middleware must not depend on another middleware library
 
@@ -49,7 +49,7 @@ let headers l =
   match Headers.of_list l with Ok h -> h | Error e -> failwith e
 
 let params l =
-  match Router.Params.of_list l with Ok p -> p | Error e -> failwith e
+  match Ax_router.Params.of_list l with Ok p -> p | Error e -> failwith e
 
 let () =
   let big_body = String.make 1500 'a' in
@@ -61,7 +61,7 @@ let () =
       (headers [ ("origin", "https://example.com") ])
       (Body.of_string big_body)
   in
-  let ctx = Core.Context.create req (params []) in
+  let ctx = Ax_core.Context.create req (params []) in
   let handler _ctx =
     Response.make
       Status.ok
@@ -69,13 +69,13 @@ let () =
       (Body.of_string big_body)
   in
   let corsed =
-    Middleware.Cors.make
-      ~config:{ Middleware.Cors.default with
+    Ax_middleware.Cors.make
+      ~config:{ Ax_middleware.Cors.default with
                 allowed_origins = [ "https://example.com" ] }
       ()
   in
-  let logged = Middleware.Logger.make ~sink:(fun _ -> ()) () in
-  let app = Core.Middleware.chain [ corsed; logged ] handler in
+  let logged = Ax_middleware.Logger.make ~sink:(fun _ -> ()) () in
+  let app = Ax_core.Middleware.chain [ corsed; logged ] handler in
   let resp = app ctx in
   let opt = function Some s -> s | None -> "<none>" in
   Printf.printf "status=%d cors=%s\n"
@@ -93,12 +93,12 @@ open Ax_types
 let () =
   let handler _ctx = Response.text "ok" in
   let app =
-    Core.Middleware.chain
+    Ax_core.Middleware.chain
       [
-        Middleware.Recover.default;
-        Middleware.Request_id.default;
-        Middleware.Security_headers.default;
-        Middleware.Static.serve ~prefix:"/assets" ~root:"/nonexistent-ax-public";
+        Ax_middleware.Recover.default;
+        Ax_middleware.Request_id.default;
+        Ax_middleware.Security_headers.default;
+        Ax_middleware.Static.serve ~prefix:"/assets" ~root:"/nonexistent-ax-public";
       ]
       handler
   in
@@ -106,7 +106,7 @@ let () =
     Request.get "/assets/app.js"
       ~headers:(Headers.of_list_exn [ ("x-request-id", "req-42") ])
   in
-  let ctx = Core.Context.create req Router.Params.empty in
+  let ctx = Ax_core.Context.create req Ax_router.Params.empty in
   let resp = app ctx in
   Printf.printf "status=%d rid=%s nosniff=%s\n"
     (Status.code (Response.status resp))
@@ -120,7 +120,7 @@ let () =
 
 **Decisions:**
 - Each child is an independent `handler -> handler` wrapper; shared composition lives in `core/middleware/`.
-- Middleware may read and update `Core.Context.t` typed state, but may not construct routing decisions or socket state.
+- Middleware may read and update `Ax_core.Context.t` typed state, but may not construct routing decisions or socket state.
 - Error responses are represented as `Types.Response.t` values; middleware does not define a separate error channel.
 
 **Open questions:**

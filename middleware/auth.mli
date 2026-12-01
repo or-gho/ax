@@ -2,6 +2,6 @@
     on [Ok principal] it stores [principal] under [key] before calling the
     inner handler. Missing/invalid bearer tokens produce 401 via [resp]. *)
 val bearer
-  :  key:'principal Core.Context.key
+  :  key:'principal Ax_core.Context.key
   -> verify:(string -> ('principal, Ax_types.Response.t) result)
-  -> Core.Middleware.t
+  -> Ax_core.Middleware.t

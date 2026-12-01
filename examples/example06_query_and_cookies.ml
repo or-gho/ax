@@ -5,8 +5,8 @@ let () =
     App.create ()
     |> App.get
          "/search"
-         (Extract.handle
-            (let open Extract in
+         (Ax_extract.handle
+            (let open Ax_extract in
              ( and+ ) (Query.int "page") (Query.string_opt "q"))
             (fun (page, q) _ ->
                let q_str =
@@ -17,10 +17,10 @@ let () =
                Response.text (Printf.sprintf "page=%d q=%s" page q_str)))
     |> App.get
          "/prefs"
-         (Extract.handle
+         (Ax_extract.handle
             ~on_error:(fun _ ->
               Response.text ~status:Status.unauthorized "missing session")
-            (let open Extract in
+            (let open Ax_extract in
              ( and+ ) (Cookies.string "session") (Headers.string_opt "x-theme"))
             (fun (session, theme) _ ->
                let theme_str =

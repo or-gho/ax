@@ -16,9 +16,9 @@ type stream =
   }
 
 type t =
-  { app : Core.App.t
-  ; limits : Http1.Limits.t
-  ; mutable parser : Http1.Request_parser.t
+  { app : Ax_core.App.t
+  ; limits : Ax_http1.Limits.t
+  ; mutable parser : Ax_http1.Request_parser.t
   ; inbuf : Buffers.t
   ; outbuf : Buffers.t
   ; scratch : bytes
@@ -42,11 +42,11 @@ let create ?limits app =
   let lim =
     match limits with
     | Some l -> l
-    | None -> Http1.Limits.default
+    | None -> Ax_http1.Limits.default
   in
   { app
   ; limits = lim
-  ; parser = Http1.Request_parser.create ~limits:lim ()
+  ; parser = Ax_http1.Request_parser.create ~limits:lim ()
   ; inbuf = Buffers.create 65536
   ; outbuf = Buffers.create 262144
   ; scratch = Bytes.create scratch_size
@@ -86,7 +86,7 @@ let write_all c s =
 ;;
 
 let serialize_into_out c resp =
-  match Http1.Response_serializer.serialize resp with
+  match Ax_http1.Response_serializer.serialize resp with
   | Ok bytes -> ignore (Buffers.write c.outbuf bytes ~off:0 ~len:(Bytes.length bytes))
   | Error e ->
     if c.first_error = None then c.first_error <- Some e;
@@ -104,7 +104,7 @@ let enqueue_payload s payload =
       let piece = String.sub payload off n in
       let frame =
         match s.mode with
-        | `Chunked -> Http1.Response_serializer.encode_chunk piece
+        | `Chunked -> Ax_http1.Response_serializer.encode_chunk piece
         | `Close_delimited -> piece
       in
       Queue.add frame s.pending;
@@ -129,7 +129,7 @@ let stream_fail c s e =
 
 let finish_stream c s =
   (match s.mode with
-   | `Chunked -> write_all c Http1.Response_serializer.final_chunk
+   | `Chunked -> write_all c Ax_http1.Response_serializer.final_chunk
    | `Close_delimited -> c.closing <- true);
   c.stream <- None;
   c.st <- Writing
@@ -181,18 +181,18 @@ let pump_stream c =
 let dispatch c req =
   c.st <- Handling;
   c.closing <- not (keep_alive req);
-  let resp = Core.App.handle c.app req in
+  let resp = Ax_core.App.handle c.app req in
   let body = Ax_types.Response.body resp in
   let code = Ax_types.Status.code (Ax_types.Response.status resp) in
   let no_body_status = (code >= 100 && code < 200) || code = 204 || code = 304 in
   if Ax_types.Body.is_stream body && not no_body_status
   then (
-    let head, mode = Http1.Response_serializer.serialize_stream_headers resp in
+    let head, mode = Ax_http1.Response_serializer.serialize_stream_headers resp in
     write_all c head;
     match Ax_types.Body.take_stream body with
     | Ok pull ->
       c.stream <- Some { pull; mode; pending = Queue.create (); yields = 0 };
-      c.parser <- Http1.Request_parser.create ~limits:c.limits ();
+      c.parser <- Ax_http1.Request_parser.create ~limits:c.limits ();
       c.st <- Streaming;
       pump_stream c
     | Error _ ->
@@ -206,19 +206,19 @@ let dispatch c req =
   else if Ax_types.Body.is_stream body
   then (
     (* 1xx/204/304 forbid a body: headers only, stream discarded. *)
-    let head, _ = Http1.Response_serializer.serialize_stream_headers resp in
+    let head, _ = Ax_http1.Response_serializer.serialize_stream_headers resp in
     write_all c head;
     ignore (Ax_types.Body.take_stream body);
     c.st <- Writing)
   else (
     serialize_into_out c resp;
-    c.parser <- Http1.Request_parser.create ~limits:c.limits ();
+    c.parser <- Ax_http1.Request_parser.create ~limits:c.limits ();
     c.st <- Writing)
 ;;
 
 let fail_with c e =
   if c.first_error = None then c.first_error <- Some e;
-  let resp = Core.Error_handling.of_error e in
+  let resp = Ax_core.Error_handling.of_error e in
   serialize_into_out c resp;
   c.closing <- true;
   c.st <- Closing
@@ -233,19 +233,19 @@ let pump c =
       else (
         let n = Buffers.read c.inbuf c.scratch ~off:0 ~len:scratch_size in
         let res, consumed =
-          Http1.Request_parser.feed c.parser ~buf:c.scratch ~off:0 ~len:n
+          Ax_http1.Request_parser.feed c.parser ~buf:c.scratch ~off:0 ~len:n
         in
         Buffers.consume c.inbuf consumed;
         match res with
-        | Http1.Request_parser.Need_more_bytes p ->
+        | Ax_http1.Request_parser.Need_more_bytes p ->
           c.parser <- p;
           if consumed > 0 && Buffers.length c.inbuf > 0 then loop ()
-        | Http1.Request_parser.Request (req, p) ->
+        | Ax_http1.Request_parser.Request (req, p) ->
           c.parser <- p;
           c.st <- Reading_head;
           dispatch c req;
           if c.st <> Writing then loop ()
-        | Http1.Request_parser.Error e -> fail_with c e)
+        | Ax_http1.Request_parser.Error e -> fail_with c e)
     | Keep_alive ->
       c.st <- Reading_head;
       loop ()

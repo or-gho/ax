@@ -195,7 +195,7 @@ let method_not_allowed version =
 let layer config =
   let prefix = normalize_prefix config.prefix in
   fun inner ctx ->
-    let req = Core.Context.request ctx in
+    let req = Ax_core.Context.request ctx in
     let version = Ax_types.Request.version req in
     let path = Ax_types.Request.Target.path (Ax_types.Request.target req) in
     match rel_of_path prefix path with

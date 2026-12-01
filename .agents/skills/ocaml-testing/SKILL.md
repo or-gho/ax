@@ -20,7 +20,7 @@ Every box's `README.md` must include executable ```` ```ocaml ```` blocks that a
 ## 3. Property-Based Testing with `QCheck`
 Use `QCheck` via `qcheck-core` only. **`alcotest` is NOT used** in this project.
 - Standardize property tests as `QCheck.Test.check_exn` calls inside `let%expect_test` blocks so failures print as expect-test diffs and pass/fail counts are promoted with `dune promote`.
-- **Round-Trip Properties:** `Http1.Response_serializer.serialize` followed by `Http1.Request_parser` (for symmetric structures), `Path_pattern` formatting/matching, and `Extract` codec round-trips.
+- **Round-Trip Properties:** `Ax_http1.Response_serializer.serialize` followed by `Ax_http1.Request_parser` (for symmetric structures), `Path_pattern` formatting/matching, and `Extract` codec round-trips.
 - **Chunking Invariance (`http1`):** Splitting any valid raw HTTP/1.1 byte stream at arbitrary chunk boundaries (`1..N` bytes) must yield the exact same `Request.t` and body as feeding the full buffer at once.
 - **Router Equivalence:** Every `router` implementation (`simple`, etc.) must produce identical `(handler, params)` results for generated paths against a reference spec.
 
@@ -36,8 +36,8 @@ let%expect_test "zero-alloc hot path" =
   [%expect {||}]
 ```
 
-- **Snapshot, don't guess:** public entry points that must return heap values (`Http1.Request_parser.feed`, `Http1.Response_serializer.serialize_into`, `Http1.Header_parser.feed`) record their *exact* measured `minor_words` delta in the `[%expect]` snapshot so any allocation regression fails the test immediately.
-- **Hard `= 0` for helpers:** allocation-free helpers reachable from tests (`Ax_types.Headers.mem` on span-backed fields, `Io.Buffers.write`/`read`/`consume`) assert `int_of_float (w1 -. w0) = 0` directly.
+- **Snapshot, don't guess:** public entry points that must return heap values (`Ax_http1.Request_parser.feed`, `Ax_http1.Response_serializer.serialize_into`, `Ax_http1.Header_parser.feed`) record their *exact* measured `minor_words` delta in the `[%expect]` snapshot so any allocation regression fails the test immediately.
+- **Hard `= 0` for helpers:** allocation-free helpers reachable from tests (`Ax_types.Headers.mem` on span-backed fields, `Ax_io.Buffers.write`/`read`/`consume`) assert `int_of_float (w1 -. w0) = 0` directly.
 - Warm up once before measuring (first call may allocate caches/closures); keep the measured region to a single call or tight loop with an exact per-op delta.
 - `ppx_expect` snapshots of float deltas are deterministic for `minor_words` (integer word counts), unlike wall-clock timings.
 

@@ -11,7 +11,7 @@ type state =
 (** [Streaming] means a streaming response body is being pulled incrementally:
     headers are already in the output buffer and chunks are framed
     ([`Chunked]) or raw close-delimited ([`Close_delimited]) as
-    [Http1.Response_serializer.serialize_stream_headers] decided. *)
+    [Ax_http1.Response_serializer.serialize_stream_headers] decided. *)
 
 type t
 
@@ -22,16 +22,16 @@ type t
     Streaming responses ([Ax_types.Body.is_stream]) are pumped lazily whenever
     the output buffer has headroom — both right after dispatch and inside
     [read_out] as the socket drains. *)
-val create : ?limits:Http1.Limits.t -> Core.App.t -> t
+val create : ?limits:Ax_http1.Limits.t -> Ax_core.App.t -> t
 
 val state : t -> state
 
 (** First terminal error encountered (parse or I/O framing failure). *)
 val error : t -> Ax_types.Error.t option
 
-(** Feeds raw socket bytes. Parses incrementally via [Http1.Request_parser];
+(** Feeds raw socket bytes. Parses incrementally via [Ax_http1.Request_parser];
     each completed [Request.t] is dispatched exactly once through
-    [Core.App.handle], serialized via [Http1.Response_serializer], and
+    [Ax_core.App.handle], serialized via [Ax_http1.Response_serializer], and
     appended to the output buffer. A parse [Error] produces one
     [400 Bad Request] response and moves to [Closing].
     During [Streaming], fed bytes are buffered for the next request and

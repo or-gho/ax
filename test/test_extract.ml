@@ -1,4 +1,4 @@
-open Core
+open Ax_core
 open Ax_types
 
 (* ---------- helpers ---------- *)
@@ -10,7 +10,7 @@ let headers l =
 ;;
 
 let rparams l =
-  match Router.Params.of_list l with
+  match Ax_router.Params.of_list l with
   | Ok p -> p
   | Error e -> failwith e
 ;;
@@ -25,14 +25,14 @@ let mk_ctx m path query req_headers body rp =
 let get_ctx path query rp = mk_ctx Method.Get path query Headers.empty Body.empty rp
 
 let err_str = function
-  | Extract.Extractor.Missing_field { source; name } ->
+  | Ax_extract.Extractor.Missing_field { source; name } ->
     Printf.sprintf "Missing_field(%s,%s)" source name
-  | Extract.Extractor.Invalid_format { source; name; expected; raw } ->
+  | Ax_extract.Extractor.Invalid_format { source; name; expected; raw } ->
     Printf.sprintf "Invalid_format(%s,%s,%s,%S)" source name expected raw
-  | Extract.Extractor.Body_too_large { max_bytes; actual_bytes } ->
+  | Ax_extract.Extractor.Body_too_large { max_bytes; actual_bytes } ->
     Printf.sprintf "Body_too_large(%d>%d)" actual_bytes max_bytes
-  | Extract.Extractor.Malformed_json m -> Printf.sprintf "Malformed_json(%S)" m
-  | Extract.Extractor.Body_consumed { source } ->
+  | Ax_extract.Extractor.Malformed_json m -> Printf.sprintf "Malformed_json(%S)" m
+  | Ax_extract.Extractor.Body_consumed { source } ->
     Printf.sprintf "Body_consumed(%s)" source
 ;;
 
@@ -62,16 +62,16 @@ let%expect_test "params extraction: int, string, opt, uuid" =
       ""
       (rparams [ "id", "42"; "uid", "123e4567-e89b-12d3-a456-426614174000" ])
   in
-  Printf.printf "int id: %s\n" (show_int (Extract.Params.int "id" ctx));
-  Printf.printf "int missing: %s\n" (show_int (Extract.Params.int "nope" ctx));
-  Printf.printf "str id: %s\n" (show_str (Extract.Params.string "id" ctx));
+  Printf.printf "int id: %s\n" (show_int (Ax_extract.Params.int "id" ctx));
+  Printf.printf "int missing: %s\n" (show_int (Ax_extract.Params.int "nope" ctx));
+  Printf.printf "str id: %s\n" (show_str (Ax_extract.Params.string "id" ctx));
   Printf.printf
     "str_opt missing: %s\n"
-    (show_opt_str (Extract.Params.string_opt "nope" ctx));
-  Printf.printf "uuid ok: %s\n" (show_str (Extract.Params.uuid "uid" ctx));
+    (show_opt_str (Ax_extract.Params.string_opt "nope" ctx));
+  Printf.printf "uuid ok: %s\n" (show_str (Ax_extract.Params.uuid "uid" ctx));
   let bad = get_ctx "/u/x" "" (rparams [ "uid", "not-a-uuid" ]) in
-  Printf.printf "uuid bad: %s\n" (show_str (Extract.Params.uuid "uid" bad));
-  Printf.printf "int nonnumeric: %s\n" (show_int (Extract.Params.int "uid" bad));
+  Printf.printf "uuid bad: %s\n" (show_str (Ax_extract.Params.uuid "uid" bad));
+  Printf.printf "int nonnumeric: %s\n" (show_int (Ax_extract.Params.int "uid" bad));
   [%expect
     {|
     int id: Ok(42)
@@ -88,22 +88,22 @@ let%expect_test "optional typed extractors: int_opt, uuid_opt" =
   let ctx = get_ctx "/u/42" "page=7&bad=" (rparams [ "id", "42" ]) in
   Printf.printf
     "params int_opt id: %s\n"
-    (show_opt string_of_int (Extract.Params.int_opt "id" ctx));
+    (show_opt string_of_int (Ax_extract.Params.int_opt "id" ctx));
   Printf.printf
     "params int_opt missing: %s\n"
-    (show_opt string_of_int (Extract.Params.int_opt "nope" ctx));
+    (show_opt string_of_int (Ax_extract.Params.int_opt "nope" ctx));
   Printf.printf
     "params uuid_opt missing: %s\n"
-    (show_opt (fun s -> s) (Extract.Params.uuid_opt "nope" ctx));
+    (show_opt (fun s -> s) (Ax_extract.Params.uuid_opt "nope" ctx));
   Printf.printf
     "query int_opt page: %s\n"
-    (show_opt string_of_int (Extract.Query.int_opt "page" ctx));
+    (show_opt string_of_int (Ax_extract.Query.int_opt "page" ctx));
   Printf.printf
     "query int_opt missing: %s\n"
-    (show_opt string_of_int (Extract.Query.int_opt "nope" ctx));
+    (show_opt string_of_int (Ax_extract.Query.int_opt "nope" ctx));
   Printf.printf
     "query int_opt bad: %s\n"
-    (show_opt string_of_int (Extract.Query.int_opt "bad" ctx));
+    (show_opt string_of_int (Ax_extract.Query.int_opt "bad" ctx));
   [%expect
     {|
     params int_opt id: Ok(Some 42)
@@ -117,18 +117,20 @@ let%expect_test "optional typed extractors: int_opt, uuid_opt" =
 
 let%expect_test "query extraction with percent-decoding" =
   let ctx =
-    get_ctx "/s" "page=2&name=alice%20smith&empty=&plus=a+b&flag" Router.Params.empty
+    get_ctx "/s" "page=2&name=alice%20smith&empty=&plus=a+b&flag" Ax_router.Params.empty
   in
-  Printf.printf "int page: %s\n" (show_int (Extract.Query.int "page" ctx));
-  Printf.printf "str name: %s\n" (show_str (Extract.Query.string "name" ctx));
-  Printf.printf "str empty: %s\n" (show_str (Extract.Query.string "empty" ctx));
-  Printf.printf "str plus: %s\n" (show_str (Extract.Query.string "plus" ctx));
-  Printf.printf "str flag(no =): %s\n" (show_str (Extract.Query.string "flag" ctx));
-  Printf.printf "str missing: %s\n" (show_str (Extract.Query.string "nope" ctx));
-  Printf.printf "int bad: %s\n" (show_int (Extract.Query.int "name" ctx));
-  let badq = get_ctx "/s" "x=%ZZ&y=1" Router.Params.empty in
-  Printf.printf "malformed pct: %s\n" (show_str (Extract.Query.string "x" badq));
-  Printf.printf "malformed pct other key: %s\n" (show_str (Extract.Query.string "y" badq));
+  Printf.printf "int page: %s\n" (show_int (Ax_extract.Query.int "page" ctx));
+  Printf.printf "str name: %s\n" (show_str (Ax_extract.Query.string "name" ctx));
+  Printf.printf "str empty: %s\n" (show_str (Ax_extract.Query.string "empty" ctx));
+  Printf.printf "str plus: %s\n" (show_str (Ax_extract.Query.string "plus" ctx));
+  Printf.printf "str flag(no =): %s\n" (show_str (Ax_extract.Query.string "flag" ctx));
+  Printf.printf "str missing: %s\n" (show_str (Ax_extract.Query.string "nope" ctx));
+  Printf.printf "int bad: %s\n" (show_int (Ax_extract.Query.int "name" ctx));
+  let badq = get_ctx "/s" "x=%ZZ&y=1" Ax_router.Params.empty in
+  Printf.printf "malformed pct: %s\n" (show_str (Ax_extract.Query.string "x" badq));
+  Printf.printf
+    "malformed pct other key: %s\n"
+    (show_str (Ax_extract.Query.string "y" badq));
   [%expect
     {|
     int page: Ok(2)
@@ -151,14 +153,14 @@ let%expect_test "header extraction is case-insensitive" =
       ""
       (headers [ "x-token", "abc123"; "X-Other", "def" ])
       Body.empty
-      Router.Params.empty
+      Ax_router.Params.empty
   in
-  Printf.printf "get x-token: %s\n" (show_str (Extract.Headers.string "x-token" ctx));
-  Printf.printf "get X-TOKEN: %s\n" (show_str (Extract.Headers.string "X-TOKEN" ctx));
-  Printf.printf "get missing: %s\n" (show_str (Extract.Headers.string "nope" ctx));
+  Printf.printf "get x-token: %s\n" (show_str (Ax_extract.Headers.string "x-token" ctx));
+  Printf.printf "get X-TOKEN: %s\n" (show_str (Ax_extract.Headers.string "X-TOKEN" ctx));
+  Printf.printf "get missing: %s\n" (show_str (Ax_extract.Headers.string "nope" ctx));
   Printf.printf
     "get_opt missing: %s\n"
-    (show_opt_str (Extract.Headers.string_opt "nope" ctx));
+    (show_opt_str (Ax_extract.Headers.string_opt "nope" ctx));
   [%expect
     {|
     get x-token: Ok(abc123)
@@ -176,16 +178,16 @@ let%expect_test "cookie extraction parses Cookie header" =
       ""
       (headers [ "cookie", "session=abc123; theme=dark; flag=" ])
       Body.empty
-      Router.Params.empty
+      Ax_router.Params.empty
   in
-  Printf.printf "session: %s\n" (show_str (Extract.Cookies.string "session" ctx));
-  Printf.printf "theme: %s\n" (show_str (Extract.Cookies.string "theme" ctx));
-  Printf.printf "flag: %s\n" (show_str (Extract.Cookies.string "flag" ctx));
-  Printf.printf "missing: %s\n" (show_str (Extract.Cookies.string "nope" ctx));
-  let nohdr = get_ctx "/" "" Router.Params.empty in
+  Printf.printf "session: %s\n" (show_str (Ax_extract.Cookies.string "session" ctx));
+  Printf.printf "theme: %s\n" (show_str (Ax_extract.Cookies.string "theme" ctx));
+  Printf.printf "flag: %s\n" (show_str (Ax_extract.Cookies.string "flag" ctx));
+  Printf.printf "missing: %s\n" (show_str (Ax_extract.Cookies.string "nope" ctx));
+  let nohdr = get_ctx "/" "" Ax_router.Params.empty in
   Printf.printf
     "no cookie header: %s\n"
-    (show_str (Extract.Cookies.string "session" nohdr));
+    (show_str (Ax_extract.Cookies.string "session" nohdr));
   let pct =
     mk_ctx
       Method.Get
@@ -193,10 +195,10 @@ let%expect_test "cookie extraction parses Cookie header" =
       ""
       (headers [ "cookie", "a=%41%42; b=%ZZ" ])
       Body.empty
-      Router.Params.empty
+      Ax_router.Params.empty
   in
-  Printf.printf "pct decoded: %s\n" (show_str (Extract.Cookies.string "a" pct));
-  Printf.printf "pct malformed: %s\n" (show_str (Extract.Cookies.string "b" pct));
+  Printf.printf "pct decoded: %s\n" (show_str (Ax_extract.Cookies.string "a" pct));
+  Printf.printf "pct malformed: %s\n" (show_str (Ax_extract.Cookies.string "b" pct));
   [%expect
     {|
     session: Ok(abc123)
@@ -211,19 +213,33 @@ let%expect_test "cookie extraction parses Cookie header" =
 
 let%expect_test "body raw, max_bytes, consumed, json" =
   let body = Body.of_string "hello world" in
-  let ctx = mk_ctx Method.Post "/" "" Headers.empty body Router.Params.empty in
-  Printf.printf "raw: %s\n" (show_str (Extract.Body.raw ctx));
-  Printf.printf "raw again (consumed): %s\n" (show_str (Extract.Body.raw ctx));
+  let ctx = mk_ctx Method.Post "/" "" Headers.empty body Ax_router.Params.empty in
+  Printf.printf "raw: %s\n" (show_str (Ax_extract.Body.raw ctx));
+  Printf.printf "raw again (consumed): %s\n" (show_str (Ax_extract.Body.raw ctx));
   let ctx2 =
-    mk_ctx Method.Post "/" "" Headers.empty (Body.of_string "12345") Router.Params.empty
+    mk_ctx
+      Method.Post
+      "/"
+      ""
+      Headers.empty
+      (Body.of_string "12345")
+      Ax_router.Params.empty
   in
-  Printf.printf "too large: %s\n" (show_str (Extract.Body.raw_bounded ~max_bytes:3 ctx2));
+  Printf.printf
+    "too large: %s\n"
+    (show_str (Ax_extract.Body.raw_bounded ~max_bytes:3 ctx2));
   let ctx3 =
-    mk_ctx Method.Post "/" "" Headers.empty (Body.of_string "12345") Router.Params.empty
+    mk_ctx
+      Method.Post
+      "/"
+      ""
+      Headers.empty
+      (Body.of_string "12345")
+      Ax_router.Params.empty
   in
-  Printf.printf "fits: %s\n" (show_str (Extract.Body.raw_bounded ~max_bytes:5 ctx3));
+  Printf.printf "fits: %s\n" (show_str (Ax_extract.Body.raw_bounded ~max_bytes:5 ctx3));
   let json_ok =
-    Extract.Json.json (fun s -> if s = "hello world" then Ok 42 else Error "mismatch")
+    Ax_extract.Json.json (fun s -> if s = "hello world" then Ok 42 else Error "mismatch")
   in
   let jctx =
     mk_ctx
@@ -232,15 +248,15 @@ let%expect_test "body raw, max_bytes, consumed, json" =
       ""
       Headers.empty
       (Body.of_string "hello world")
-      Router.Params.empty
+      Ax_router.Params.empty
   in
   Printf.printf "json ok: %s\n" (show_int (json_ok jctx));
-  let json_err = Extract.Json.json (fun _ -> Error "decoder says no") in
+  let json_err = Ax_extract.Json.json (fun _ -> Error "decoder says no") in
   let jctx2 =
-    mk_ctx Method.Post "/" "" Headers.empty (Body.of_string "{}") Router.Params.empty
+    mk_ctx Method.Post "/" "" Headers.empty (Body.of_string "{}") Ax_router.Params.empty
   in
   Printf.printf "json decoder error: %s\n" (show_int (json_err jctx2));
-  let jctx3 = mk_ctx Method.Post "/" "" Headers.empty Body.empty Router.Params.empty in
+  let jctx3 = mk_ctx Method.Post "/" "" Headers.empty Body.empty Ax_router.Params.empty in
   Printf.printf "json empty body: %s\n" (show_int (json_ok jctx3));
   [%expect
     {|
@@ -256,15 +272,18 @@ let%expect_test "body raw, max_bytes, consumed, json" =
 
 let%expect_test "combinators let* let+ and+" =
   let ctx = get_ctx "/u/7" "page=3" (rparams [ "id", "7" ]) in
-  let both = Extract.( and+ ) (Extract.Params.int "id") (Extract.Query.int "page") in
+  let both =
+    Ax_extract.( and+ ) (Ax_extract.Params.int "id") (Ax_extract.Query.int "page")
+  in
   Printf.printf "and+: %s\n" (show (fun (a, b) -> Printf.sprintf "%d,%d" a b) (both ctx));
   let chained =
-    Extract.( let* ) (Extract.Params.int "id") (fun id ->
-      Extract.( let+ ) (Extract.Query.int "page") (fun page -> id + page))
+    Ax_extract.( let* ) (Ax_extract.Params.int "id") (fun id ->
+      Ax_extract.( let+ ) (Ax_extract.Query.int "page") (fun page -> id + page))
   in
   Printf.printf "let*+let+: %s\n" (show_int (chained ctx));
   let failing =
-    Extract.( let* ) (Extract.Params.int "missing") (fun _ -> Extract.Query.int "page")
+    Ax_extract.( let* ) (Ax_extract.Params.int "missing") (fun _ ->
+      Ax_extract.Query.int "page")
   in
   Printf.printf "let* short-circuit: %s\n" (show_int (failing ctx));
   [%expect
@@ -323,11 +342,11 @@ let enc s =
 
 let check_query_roundtrip pairs =
   let query = String.concat "&" (List.map (fun (k, v) -> enc k ^ "=" ^ enc v) pairs) in
-  let ctx = get_ctx "/" query Router.Params.empty in
+  let ctx = get_ctx "/" query Ax_router.Params.empty in
   List.iter
     (fun (k, _) ->
        let expected = List.assoc k pairs in
-       match Extract.Query.string k ctx with
+       match Ax_extract.Query.string k ctx with
        | Ok v -> assert (v = expected)
        | Error _ -> assert false)
     pairs;
@@ -337,12 +356,18 @@ let check_query_roundtrip pairs =
 let check_cookie_roundtrip pairs =
   let cookie = String.concat "; " (List.map (fun (k, v) -> enc k ^ "=" ^ enc v) pairs) in
   let ctx =
-    mk_ctx Method.Get "/" "" (headers [ "cookie", cookie ]) Body.empty Router.Params.empty
+    mk_ctx
+      Method.Get
+      "/"
+      ""
+      (headers [ "cookie", cookie ])
+      Body.empty
+      Ax_router.Params.empty
   in
   List.iter
     (fun (k, _) ->
        let expected = List.assoc k pairs in
-       match Extract.Cookies.string k ctx with
+       match Ax_extract.Cookies.string k ctx with
        | Ok v -> assert (v = expected)
        | Error _ -> assert false)
     pairs;
@@ -368,9 +393,9 @@ let gen_bad_pct =
 ;;
 
 let check_malformed_safe bad =
-  let qctx = get_ctx "/" ("x=" ^ bad) Router.Params.empty in
-  (match Extract.Query.string "x" qctx with
-   | Error (Extract.Extractor.Invalid_format { source = "query" }) -> ()
+  let qctx = get_ctx "/" ("x=" ^ bad) Ax_router.Params.empty in
+  (match Ax_extract.Query.string "x" qctx with
+   | Error (Ax_extract.Extractor.Invalid_format { source = "query" }) -> ()
    | _ -> assert false);
   let cctx =
     mk_ctx
@@ -379,10 +404,10 @@ let check_malformed_safe bad =
       ""
       (headers [ "cookie", "c=" ^ bad ])
       Body.empty
-      Router.Params.empty
+      Ax_router.Params.empty
   in
-  (match Extract.Cookies.string "c" cctx with
-   | Error (Extract.Extractor.Invalid_format { source = "cookies" }) -> ()
+  (match Ax_extract.Cookies.string "c" cctx with
+   | Error (Ax_extract.Extractor.Invalid_format { source = "cookies" }) -> ()
    | _ -> assert false);
   true
 ;;
@@ -396,13 +421,19 @@ let%expect_test "malformed percent-encoding never succeeds" =
 let check_body_limit (m, n) =
   let body_str = String.make m 'x' in
   let ctx =
-    mk_ctx Method.Post "/" "" Headers.empty (Body.of_string body_str) Router.Params.empty
+    mk_ctx
+      Method.Post
+      "/"
+      ""
+      Headers.empty
+      (Body.of_string body_str)
+      Ax_router.Params.empty
   in
-  (match Extract.Body.raw_bounded ~max_bytes:n ctx with
+  (match Ax_extract.Body.raw_bounded ~max_bytes:n ctx with
    | Ok s ->
      assert (m <= n);
      assert (s = body_str)
-   | Error (Extract.Extractor.Body_too_large { max_bytes; actual_bytes }) ->
+   | Error (Ax_extract.Extractor.Body_too_large { max_bytes; actual_bytes }) ->
      assert (max_bytes = n);
      assert (actual_bytes = m);
      assert (m > n)
@@ -420,14 +451,14 @@ let%expect_test "body max_bytes limit property" =
 ;;
 
 let check_int_oracle s =
-  let ctx = get_ctx "/" ("n=" ^ enc s) Router.Params.empty in
+  let ctx = get_ctx "/" ("n=" ^ enc s) Ax_router.Params.empty in
   let expected =
     try Ok (int_of_string s) with
     | _ -> Error ()
   in
-  (match Extract.Query.int "n" ctx, expected with
+  (match Ax_extract.Query.int "n" ctx, expected with
    | Ok i, Ok j -> assert (i = j)
-   | Error (Extract.Extractor.Invalid_format _), Error () -> ()
+   | Error (Ax_extract.Extractor.Invalid_format _), Error () -> ()
    | _ -> assert false);
   true
 ;;
@@ -445,7 +476,7 @@ let form_ctx ?ct body =
     | Some c -> headers [ "content-type", c ]
     | None -> Headers.empty
   in
-  mk_ctx Method.Post "/login" "" req_headers (Body.of_string body) Router.Params.empty
+  mk_ctx Method.Post "/login" "" req_headers (Body.of_string body) Ax_router.Params.empty
 ;;
 
 let%expect_test "form extraction: fields, decoding, combinators" =
@@ -454,18 +485,20 @@ let%expect_test "form extraction: fields, decoding, combinators" =
       ~ct:"application/x-www-form-urlencoded"
       "email=a%40b.com&remember=on&n=42&flag&q=a+b&x=a%20b"
   in
-  Printf.printf "email: %s\n" (show_str (Extract.Form.string "email" ctx));
+  Printf.printf "email: %s\n" (show_str (Ax_extract.Form.string "email" ctx));
   Printf.printf
     "remember opt: %s\n"
-    (show_opt_str (Extract.Form.string_opt "remember" ctx));
-  Printf.printf "n int: %s\n" (show_int (Extract.Form.int "n" ctx));
-  Printf.printf "flag bare: %s\n" (show_str (Extract.Form.string "flag" ctx));
-  Printf.printf "q plus: %s\n" (show_str (Extract.Form.string "q" ctx));
-  Printf.printf "x pct20: %s\n" (show_str (Extract.Form.string "x" ctx));
-  Printf.printf "missing opt: %s\n" (show_opt_str (Extract.Form.string_opt "nope" ctx));
-  Printf.printf "missing req: %s\n" (show_str (Extract.Form.string "nope" ctx));
+    (show_opt_str (Ax_extract.Form.string_opt "remember" ctx));
+  Printf.printf "n int: %s\n" (show_int (Ax_extract.Form.int "n" ctx));
+  Printf.printf "flag bare: %s\n" (show_str (Ax_extract.Form.string "flag" ctx));
+  Printf.printf "q plus: %s\n" (show_str (Ax_extract.Form.string "q" ctx));
+  Printf.printf "x pct20: %s\n" (show_str (Ax_extract.Form.string "x" ctx));
+  Printf.printf "missing opt: %s\n" (show_opt_str (Ax_extract.Form.string_opt "nope" ctx));
+  Printf.printf "missing req: %s\n" (show_str (Ax_extract.Form.string "nope" ctx));
   let both =
-    Extract.( and+ ) (Extract.Form.string "email") (Extract.Form.string_opt "remember")
+    Ax_extract.( and+ )
+      (Ax_extract.Form.string "email")
+      (Ax_extract.Form.string_opt "remember")
   in
   Printf.printf
     "and+ reuse same ctx: %s\n"
@@ -494,23 +527,23 @@ let%expect_test "form extraction: fields, decoding, combinators" =
 
 let%expect_test "form content-type gate and errors" =
   let charset = form_ctx ~ct:"application/x-www-form-urlencoded; charset=UTF-8" "a=1" in
-  Printf.printf "charset ok: %s\n" (show_str (Extract.Form.string "a" charset));
+  Printf.printf "charset ok: %s\n" (show_str (Ax_extract.Form.string "a" charset));
   let upper = form_ctx ~ct:"Application/X-WWW-Form-Urlencoded" "a=2" in
-  Printf.printf "case ok: %s\n" (show_str (Extract.Form.string "a" upper));
+  Printf.printf "case ok: %s\n" (show_str (Ax_extract.Form.string "a" upper));
   let json = form_ctx ~ct:"application/json" "a=1" in
-  Printf.printf "json ct: %s\n" (show_str (Extract.Form.string "a" json));
+  Printf.printf "json ct: %s\n" (show_str (Ax_extract.Form.string "a" json));
   let missing = form_ctx "a=1" in
-  Printf.printf "no ct: %s\n" (show_str (Extract.Form.string "a" missing));
+  Printf.printf "no ct: %s\n" (show_str (Ax_extract.Form.string "a" missing));
   let bad_int = form_ctx ~ct:"application/x-www-form-urlencoded" "n=abc" in
-  Printf.printf "bad int: %s\n" (show_int (Extract.Form.int "n" bad_int));
+  Printf.printf "bad int: %s\n" (show_int (Ax_extract.Form.int "n" bad_int));
   let opt_bad_int = form_ctx ~ct:"application/x-www-form-urlencoded" "n=abc" in
   Printf.printf
     "opt bad int: %s\n"
-    (show_opt string_of_int (Extract.Form.int_opt "n" opt_bad_int));
+    (show_opt string_of_int (Ax_extract.Form.int_opt "n" opt_bad_int));
   let small = form_ctx ~ct:"application/x-www-form-urlencoded" "abcdef=1" in
   Printf.printf
     "too small: %s\n"
-    (show_str (Extract.Form.string ~max_bytes:4 "abcdef" small));
+    (show_str (Ax_extract.Form.string ~max_bytes:4 "abcdef" small));
   [%expect
     {|
     charset ok: Ok(1)
@@ -534,12 +567,12 @@ let check_form_roundtrip pairs =
       ""
       (headers [ "content-type", "application/x-www-form-urlencoded" ])
       (Body.of_string form)
-      Router.Params.empty
+      Ax_router.Params.empty
   in
   List.iter
     (fun (k, _) ->
        let expected = List.assoc k pairs in
-       match Extract.Form.string k ctx with
+       match Ax_extract.Form.string k ctx with
        | Ok v -> assert (v = expected)
        | Error _ -> assert false)
     pairs;
@@ -553,7 +586,7 @@ let%expect_test "form urlencoded round-trip property" =
 ;;
 
 (* Cookie names drop '%' so the Set-Cookie name=value prefix survives
-   Extract.Cookies' percent-decoding of keys; values exclude '%', ';', and
+   Ax_extract.Cookies' percent-decoding of keys; values exclude '%', ';', and
    whitespace for the same reason. *)
 let cookie_name_chars =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$&'*+-.^_`|~"
@@ -601,15 +634,15 @@ let check_set_cookie_roundtrip (name, value) =
         ""
         (headers [ "cookie", prefix ])
         Body.empty
-        Router.Params.empty
+        Ax_router.Params.empty
     in
-    (match Extract.Cookies.string name ctx with
+    (match Ax_extract.Cookies.string name ctx with
      | Ok v -> assert (v = value)
      | Error _ -> assert false);
     true
 ;;
 
-let%expect_test "set-cookie to Extract.Cookies round-trip" =
+let%expect_test "set-cookie to Ax_extract.Cookies round-trip" =
   QCheck.Test.check_exn
     (QCheck.Test.make
        ~name:"set-cookie round-trip"

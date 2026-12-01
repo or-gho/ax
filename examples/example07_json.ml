@@ -16,8 +16,8 @@ let decode_user = function
 
 let () =
   let create_user =
-    Extract.handle
-      (let open Extract in
+    Ax_extract.handle
+      (let open Ax_extract in
        ( and+ ) (Ax_yojson.body decode_user) (Headers.string_opt "x-request-id"))
       (fun (u, rid) _ ->
          Ax_yojson.json

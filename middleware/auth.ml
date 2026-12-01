@@ -6,7 +6,7 @@ let unauthorized () =
 ;;
 
 let bearer ~key ~verify inner ctx =
-  let req = Core.Context.request ctx in
+  let req = Ax_core.Context.request ctx in
   let token =
     match Ax_types.Headers.get (Ax_types.Request.headers req) "authorization" with
     | Some v when String.length v > 7 ->
@@ -20,6 +20,6 @@ let bearer ~key ~verify inner ctx =
   | None -> unauthorized ()
   | Some tok ->
     (match verify tok with
-     | Ok principal -> inner (Core.Context.set ctx key principal)
+     | Ok principal -> inner (Ax_core.Context.set ctx key principal)
      | Error resp -> resp)
 ;;
