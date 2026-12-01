@@ -709,3 +709,185 @@ let%expect_test "set-cookie to Ax_extract.Cookies round-trip" =
        check_set_cookie_roundtrip);
   [%expect {| |}]
 ;;
+
+(* ---------- Multipart ---------- *)
+
+let mp_body ~boundary parts =
+  String.concat
+    ""
+    (List.map
+       (fun (hs, data) -> "--" ^ boundary ^ "\r\n" ^ hs ^ "\r\n\r\n" ^ data ^ "\r\n")
+       parts)
+  ^ "--"
+  ^ boundary
+  ^ "--\r\n"
+;;
+
+let mp_part name value = "Content-Disposition: form-data; name=\"" ^ name ^ "\"", value
+
+let mp_file name filename ctype data =
+  ( ("Content-Disposition: form-data; name=\""
+     ^ name
+     ^ "\"; filename=\""
+     ^ filename
+     ^ "\""
+     ^
+     match ctype with
+     | Some ct -> "\r\nContent-Type: " ^ ct
+     | None -> "")
+  , data )
+;;
+
+let%expect_test "multipart parse: fields, files, content-type default" =
+  let b = "axbnd" in
+  let body =
+    mp_body
+      ~boundary:b
+      [ mp_part "title" "hello world"
+      ; mp_file "doc" "a.txt" (Some "text/plain") "file-bytes"
+      ; mp_file "bin" "b.bin" None "rawdata"
+        (* filename before name: [name=] must not match inside [filename=] *)
+      ; "Content-Disposition: form-data; filename=\"rev.txt\"; name=\"rev\"", "reversed"
+      ]
+  in
+  match
+    Ax_extract.Multipart.parse Ax_extract.Multipart.default_limits ~boundary:b ~body
+  with
+  | Error e -> print_endline ("Error " ^ err_str e)
+  | Ok t ->
+    Printf.printf
+      "title=%S\n"
+      (Option.value (Ax_extract.Multipart.field "title" t) ~default:"?");
+    List.iter
+      (fun (f : Ax_extract.Multipart.file) ->
+         Printf.printf
+           "file %s %s %s %dB\n"
+           f.field_name
+           f.filename
+           f.content_type
+           (String.length f.data))
+      t.files;
+    [%expect
+      {|
+      title="hello world"
+      file doc a.txt text/plain 10B
+      file bin b.bin application/octet-stream 7B
+      file rev rev.txt application/octet-stream 8B
+      |}]
+;;
+
+let%expect_test "multipart extractor: content-type and boundary airlocks" =
+  let mk ct body =
+    mk_ctx
+      Method.Post
+      "/upload"
+      ""
+      (headers [ "content-type", ct ])
+      (Body.of_string body)
+      Ax_router.Params.empty
+  in
+  let b = "b1" in
+  let good = mp_body ~boundary:b [ mp_part "x" "1" ] in
+  Printf.printf
+    "good=%s\n"
+    (match
+       Ax_extract.Multipart.multipart (mk "multipart/form-data; boundary=b1" good)
+     with
+     | Ok t -> "Ok fields=" ^ string_of_int (List.length t.fields)
+     | Error e -> "Error " ^ err_str e);
+  Printf.printf
+    "plain=%s\n"
+    (match Ax_extract.Multipart.multipart (mk "text/plain" good) with
+     | Ok _ -> "Ok?!"
+     | Error e -> err_str e);
+  Printf.printf
+    "nobnd=%s\n"
+    (match Ax_extract.Multipart.multipart (mk "multipart/form-data" good) with
+     | Ok _ -> "Ok?!"
+     | Error e -> err_str e);
+  Printf.printf
+    "malformed=%s\n"
+    (match
+       Ax_extract.Multipart.multipart (mk "multipart/form-data; boundary=b1" "garbage")
+     with
+     | Ok _ -> "Ok?!"
+     | Error e -> err_str e);
+  [%expect
+    {|
+    good=Ok fields=1
+    plain=Invalid_format(multipart,content-type,multipart/form-data,"text/plain")
+    nobnd=Invalid_format(multipart,boundary,boundary parameter,"multipart/form-data")
+    malformed=Invalid_format(multipart,boundary,--b1,"garbage")
+    |}]
+;;
+
+let%expect_test "multipart_limited: field/file/total bounds" =
+  let lim : Ax_extract.Multipart.limits =
+    { max_parts = 2; max_field_bytes = 4; max_file_bytes = 8; max_total_bytes = 256 }
+  in
+  let run body =
+    let ctx =
+      mk_ctx
+        Method.Post
+        "/up"
+        ""
+        (headers [ "content-type", "multipart/form-data; boundary=bb" ])
+        (Body.of_string body)
+        Ax_router.Params.empty
+    in
+    match Ax_extract.Multipart.multipart_limited lim ctx with
+    | Ok t ->
+      Printf.sprintf "Ok f=%d files=%d" (List.length t.fields) (List.length t.files)
+    | Error e -> "Error " ^ err_str e
+  in
+  let b = "bb" in
+  Printf.printf "ok=%s\n" (run (mp_body ~boundary:b [ mp_part "a" "1234" ]));
+  Printf.printf "bigfield=%s\n" (run (mp_body ~boundary:b [ mp_part "a" "12345" ]));
+  Printf.printf
+    "bigfile=%s\n"
+    (run (mp_body ~boundary:b [ mp_file "f" "x.bin" None "012345678" ]));
+  Printf.printf
+    "toomany=%s\n"
+    (run (mp_body ~boundary:b [ mp_part "a" "1"; mp_part "b" "2"; mp_part "c" "3" ]));
+  [%expect
+    {|
+    ok=Ok f=1 files=0
+    bigfield=Error Body_too_large(5>4)
+    bigfile=Error Body_too_large(9>8)
+    toomany=Error Invalid_format(multipart,parts,<= 2,"")
+    |}]
+;;
+
+(* QCheck: generated alnum fields round-trip through build -> parse *)
+
+let gen_mp_token =
+  QCheck.map
+    (fun n ->
+       let s = Printf.sprintf "%x" n in
+       String.sub s 0 (min 10 (String.length s)))
+    QCheck.nat
+;;
+
+let gen_mp_field = QCheck.pair gen_mp_token (QCheck.map string_of_int QCheck.nat)
+let gen_mp_fields = QCheck.list_size (QCheck.Gen.int_range 1 6) gen_mp_field
+
+let check_mp_roundtrip fields =
+  let b = "qcbnd" in
+  let body = mp_body ~boundary:b (List.map (fun (k, v) -> mp_part k v) fields) in
+  match
+    Ax_extract.Multipart.parse Ax_extract.Multipart.default_limits ~boundary:b ~body
+  with
+  | Error e ->
+    Printf.printf "unexpected parse error: %s\n" (err_str e);
+    false
+  | Ok t -> t.fields = fields
+;;
+
+let%expect_test "multipart field round-trip property" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"multipart fields round-trip"
+       gen_mp_fields
+       check_mp_roundtrip);
+  [%expect {| |}]
+;;
