@@ -12,7 +12,7 @@ type result =
 
 val create : ?framing:framing -> ?limits:Limits.t -> unit -> t
 
-val feed : t -> buf:Bytes.t -> off:int -> len:int -> result * int
 (** Same slice bounds and consumed-byte contract as [Http1.Header_parser.feed].
     Postcondition: [Body] is delivered at most once per framing stream and
     respects [Ax_types.Body.take]. *)
+val feed : t -> buf:Bytes.t -> off:int -> len:int -> result * int

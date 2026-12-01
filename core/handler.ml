@@ -6,3 +6,4 @@ let apply h ctx =
   let code = Ax_types.Status.code (Ax_types.Response.status resp) in
   assert (code >= 100 && code <= 599);
   resp
+;;

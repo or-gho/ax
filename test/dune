@@ -1,5 +1,17 @@
 (library
  (name test_ax)
  (inline_tests)
- (preprocess (pps ppx_expect))
- (libraries qcheck-core ax_types router http1 core extract middleware io ax unix threads.posix))
+ (preprocess
+  (pps ppx_expect))
+ (libraries
+  qcheck-core
+  ax_types
+  router
+  http1
+  core
+  extract
+  middleware
+  io
+  ax
+  unix
+  threads.posix))

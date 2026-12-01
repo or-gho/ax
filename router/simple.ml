@@ -1,9 +1,9 @@
-type 'h route = {
-  method_ : Ax_types.Method.t;
-  source : string;
-  pattern : Path_pattern.t;
-  value : 'h;
-}
+type 'h route =
+  { method_ : Ax_types.Method.t
+  ; source : string
+  ; pattern : Path_pattern.t
+  ; value : 'h
+  }
 
 type 'h t = { mutable routes : 'h route list }
 
@@ -23,29 +23,30 @@ let add router method_ source value =
         (fun route -> route.method_ = method_ && route.source = source)
         router.routes
     then Error "duplicate route"
-    else begin
-      router.routes <- router.routes @ [{ method_; source; pattern; value }];
-      Ok router
-    end
+    else (
+      router.routes <- router.routes @ [ { method_; source; pattern; value } ];
+      Ok router)
+;;
 
 let lookup router method_ path =
   let path_matches =
     List.filter_map
       (fun route ->
-        match Path_pattern.match_path route.pattern path with
-        | Some params -> Some (route, params)
-        | None -> None)
+         match Path_pattern.match_path route.pattern path with
+         | Some params -> Some (route, params)
+         | None -> None)
       router.routes
   in
   match List.find_opt (fun (route, _) -> route.method_ = method_) path_matches with
   | Some (route, params) -> Match (route.value, params)
   | None ->
-    match path_matches with
-    | [] -> No_match
-    | _ ->
-      let allowed =
-        path_matches
-        |> List.map (fun (route, _) -> route.method_)
-        |> List.sort_uniq compare
-      in
-      Method_not_allowed allowed
+    (match path_matches with
+     | [] -> No_match
+     | _ ->
+       let allowed =
+         path_matches
+         |> List.map (fun (route, _) -> route.method_)
+         |> List.sort_uniq compare
+       in
+       Method_not_allowed allowed)
+;;

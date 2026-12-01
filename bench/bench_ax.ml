@@ -6,18 +6,31 @@ let tcp_iters = 5_000
 (* ---------- 1. Router lookup: Simple vs Radix ---------- *)
 
 let route_specs =
-  [ Method.Get, "/health"; Method.Get, "/metrics";
-    Method.Get, "/api/v1/users"; Method.Post, "/api/v1/users";
-    Method.Get, "/api/v1/users/:id"; Method.Put, "/api/v1/users/:id";
-    Method.Delete, "/api/v1/users/:id";
-    Method.Get, "/api/v1/users/:id/posts"; Method.Post, "/api/v1/users/:id/posts";
-    Method.Get, "/api/v1/orgs/:org/teams/:team/members";
-    Method.Get, "/static/*"; Method.Get, "/favicon.ico" ]
+  [ Method.Get, "/health"
+  ; Method.Get, "/metrics"
+  ; Method.Get, "/api/v1/users"
+  ; Method.Post, "/api/v1/users"
+  ; Method.Get, "/api/v1/users/:id"
+  ; Method.Put, "/api/v1/users/:id"
+  ; Method.Delete, "/api/v1/users/:id"
+  ; Method.Get, "/api/v1/users/:id/posts"
+  ; Method.Post, "/api/v1/users/:id/posts"
+  ; Method.Get, "/api/v1/orgs/:org/teams/:team/members"
+  ; Method.Get, "/static/*"
+  ; Method.Get, "/favicon.ico"
+  ]
   @ List.init 39 (fun i -> Method.Get, Printf.sprintf "/api/v1/coll%d/:id" i)
+;;
 
 let probes =
-  [| "/health"; "/api/v1/coll19/77"; "/api/v1/coll38/9";
-     "/api/v1/users/12345"; "/no/such/route/here" |]
+  [| "/health"
+   ; "/api/v1/coll19/77"
+   ; "/api/v1/coll38/9"
+   ; "/api/v1/users/12345"
+   ; "/no/such/route/here"
+  |]
+;;
+
 let probe_names = [| "early"; "middle"; "late"; "param"; "404" |]
 
 let bench_router () =
@@ -25,40 +38,58 @@ let bench_router () =
   let radix =
     List.fold_left
       (fun r (m, p) ->
-        match Router.Radix.add r m p 0 with
-        | Ok r -> r
-        | Error _ -> assert false)
-      (Router.Radix.create ()) route_specs
+         match Router.Radix.add r m p 0 with
+         | Ok r -> r
+         | Error _ -> assert false)
+      (Router.Radix.create ())
+      route_specs
   in
-  List.iter
-    (fun (m, p) -> ignore (Router.Simple.add simple m p 0))
-    route_specs;
+  List.iter (fun (m, p) -> ignore (Router.Simple.add simple m p 0)) route_specs;
   Array.to_list
     (Array.mapi
        (fun i path ->
-         let lookup kind =
-           if kind = 0 then ignore (Router.Simple.lookup simple Method.Get path)
-           else ignore (Router.Radix.lookup radix Method.Get path)
-         in
-         [ Bench_harness.measure
-             (Printf.sprintf "router.simple.%s" probe_names.(i))
-             ~warmup:10_000 ~iters:micro_iters (fun () -> lookup 0)
-         ; Bench_harness.measure
-             (Printf.sprintf "router.radix.%s" probe_names.(i))
-             ~warmup:10_000 ~iters:micro_iters (fun () -> lookup 1) ])
+          let lookup kind =
+            if kind = 0
+            then ignore (Router.Simple.lookup simple Method.Get path)
+            else ignore (Router.Radix.lookup radix Method.Get path)
+          in
+          [ Bench_harness.measure
+              (Printf.sprintf "router.simple.%s" probe_names.(i))
+              ~warmup:10_000
+              ~iters:micro_iters
+              (fun () -> lookup 0)
+          ; Bench_harness.measure
+              (Printf.sprintf "router.radix.%s" probe_names.(i))
+              ~warmup:10_000
+              ~iters:micro_iters
+              (fun () -> lookup 1)
+          ])
        probes)
-    |> List.concat
+  |> List.concat
+;;
 
 (* ---------- 2. HTTP/1.1 request parsing ---------- *)
 
 let json_body =
-  "{\"name\":\"bench-user\",\"email\":\"bench@example.com\",\"tags\":[\"alpha\",\"beta\",\"gamma\",\"delta\"],\"active\":true,\"score\":98.5,\"bio\":\"benchmark payload padding to reach realistic POST body size for parser measurement\"}"
+  "{\"name\":\"bench-user\",\"email\":\"bench@example.com\",\"tags\":[\"alpha\",\"beta\",\"gamma\",\"delta\"],\"active\":true,\"score\":98.5,\"bio\":\"benchmark \
+   payload padding to reach realistic POST body size for parser measurement\"}"
+;;
 
 let post_req =
-  "POST /api/v1/users HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: "
+  "POST /api/v1/users HTTP/1.1\r\n\
+   Host: localhost\r\n\
+   Content-Type: application/json\r\n\
+   Content-Length: "
   ^ string_of_int (String.length json_body)
-  ^ "\r\nAccept: application/json\r\nX-Req-Id: b1\r\nX-Client: bench\r\nX-Trace: t1\r\nX-Tenant: t2\r\n\r\n"
+  ^ "\r\n\
+     Accept: application/json\r\n\
+     X-Req-Id: b1\r\n\
+     X-Client: bench\r\n\
+     X-Trace: t1\r\n\
+     X-Tenant: t2\r\n\
+     \r\n"
   ^ json_body
+;;
 
 let get_req = "GET /items/42?count=7 HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n\r\n"
 
@@ -66,10 +97,11 @@ let bench_parse name req =
   let buf = Bytes.of_string req in
   let len = Bytes.length buf in
   Bench_harness.measure name ~warmup:10_000 ~iters:micro_iters (fun () ->
-      let p = Http1.Request_parser.create () in
-      match Http1.Request_parser.feed p ~buf ~off:0 ~len with
-      | Http1.Request_parser.Request _, _ -> ()
-      | _ -> assert false)
+    let p = Http1.Request_parser.create () in
+    match Http1.Request_parser.feed p ~buf ~off:0 ~len with
+    | Http1.Request_parser.Request _, _ -> ()
+    | _ -> assert false)
+;;
 
 (* ---------- 3. HTTP/1.1 response serialization ---------- *)
 
@@ -79,23 +111,35 @@ let bench_serialize () =
   (* Response bodies are single-use (Body.take consumes), so each iteration
      builds a fresh response — measuring the full serialize path. *)
   let alloc =
-    Bench_harness.measure "http1.serialize.alloc" ~warmup:10_000 ~iters:micro_iters
+    Bench_harness.measure
+      "http1.serialize.alloc"
+      ~warmup:10_000
+      ~iters:micro_iters
       (fun () ->
-        match Http1.Response_serializer.serialize (Response.json ~status:Status.ok body) with
-        | Ok _ -> ()
-        | Error _ -> assert false)
+         match
+           Http1.Response_serializer.serialize (Response.json ~status:Status.ok body)
+         with
+         | Ok _ -> ()
+         | Error _ -> assert false)
   in
   let into =
-    Bench_harness.measure "http1.serialize_into" ~warmup:10_000 ~iters:micro_iters
+    Bench_harness.measure
+      "http1.serialize_into"
+      ~warmup:10_000
+      ~iters:micro_iters
       (fun () ->
-        match
-          Http1.Response_serializer.serialize_into
-            (Response.json ~status:Status.ok body) ~buf:iobuf ~off:0 ~len:4096
-        with
-        | Ok _ -> ()
-        | Error _ -> assert false)
+         match
+           Http1.Response_serializer.serialize_into
+             (Response.json ~status:Status.ok body)
+             ~buf:iobuf
+             ~off:0
+             ~len:4096
+         with
+         | Ok _ -> ()
+         | Error _ -> assert false)
   in
   [ alloc; into ]
+;;
 
 (* ---------- 4. In-memory pipeline: App.handle + middleware + extract ---------- *)
 
@@ -105,60 +149,66 @@ let bench_pipeline () =
     |> App.use (Logger.make ~sink:(fun _ -> ()) ())
     |> App.use (Cors.make ())
     |> App.get "/api/v1/users/:id" (fun ctx ->
-        let id =
-          match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
-        in
-        let page =
-          match Extract.Query.int "page" ctx with Ok n -> n | Error _ -> -1
-        in
-        Response.json
-          ("{\"id\":\"" ^ id ^ "\",\"page\":" ^ string_of_int page
-           ^ ",\"ok\":true}"))
+      let id =
+        match Extract.Params.string "id" ctx with
+        | Ok s -> s
+        | Error _ -> "?"
+      in
+      let page =
+        match Extract.Query.int "page" ctx with
+        | Ok n -> n
+        | Error _ -> -1
+      in
+      Response.json
+        ("{\"id\":\"" ^ id ^ "\",\"page\":" ^ string_of_int page ^ ",\"ok\":true}"))
   in
   let req =
-    Request.get "/api/v1/users/42" ~query:"page=3"
-      ~headers:(Headers.of_list_exn [ ("host", "x") ])
+    Request.get
+      "/api/v1/users/42"
+      ~query:"page=3"
+      ~headers:(Headers.of_list_exn [ "host", "x" ])
   in
-  Bench_harness.measure "pipeline.app_handle" ~warmup:10_000 ~iters:micro_iters
-    (fun () -> ignore (App.handle app req))
+  Bench_harness.measure "pipeline.app_handle" ~warmup:10_000 ~iters:micro_iters (fun () ->
+    ignore (App.handle app req))
+;;
 
 (* ---------- 5. Loopback TCP end-to-end ---------- *)
 
 let rec find_sub s pat from =
-  let n = String.length s and m = String.length pat in
+  let n = String.length s
+  and m = String.length pat in
   let rec go i =
-    if i + m > n then -1
-    else if String.sub s i m = pat then i
-    else go (i + 1)
+    if i + m > n then -1 else if String.sub s i m = pat then i else go (i + 1)
   in
   go from
+;;
 
 let rec read_response fd buf =
   let s = Buffer.contents buf in
   let he = find_sub s "\r\n\r\n" 0 in
-  if he < 0 then begin
+  if he < 0
+  then (
     let tmp = Bytes.create 4096 in
     let n = Unix.read fd tmp 0 4096 in
     if n = 0 then assert false;
     Buffer.add_subbytes buf tmp 0 n;
-    read_response fd buf
-  end
-  else begin
+    read_response fd buf)
+  else (
     let clen =
       let p = find_sub s "content-length: " 0 in
       let e = find_sub s "\r\n" p in
       int_of_string (String.sub s (p + 16) (e - p - 16))
     in
     let total = he + 4 + clen in
-    if String.length s < total then begin
+    if String.length s < total
+    then (
       let tmp = Bytes.create 4096 in
       let n = Unix.read fd tmp 0 (min 4096 (total - String.length s)) in
       if n = 0 then assert false;
       Buffer.add_subbytes buf tmp 0 n;
-      read_response fd buf
-    end
-    else total
-  end
+      read_response fd buf)
+    else total)
+;;
 
 let bench_tcp () =
   match Io.Listener.create ~host:"127.0.0.1" ~port:0 with
@@ -168,39 +218,44 @@ let bench_tcp () =
     let app =
       App.create ()
       |> App.get "/items/:id" (fun ctx ->
-          let id =
-            match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
-          in
-          Response.text ("item " ^ id))
+        let id =
+          match Extract.Params.string "id" ctx with
+          | Ok s -> s
+          | Error _ -> "?"
+        in
+        Response.text ("item " ^ id))
     in
     let server =
-      Thread.create (fun () ->
-          match Io.Listener.accept lst with
-          | Error _ -> Io.Listener.close lst
-          | Ok fd ->
-            let conn = Io.Connection.create app in
-            let buf = Bytes.create 4096 in
-            let rec loop () =
-              match Unix.read fd buf 0 4096 with
-              | 0 -> Unix.close fd
-              | n ->
-                Io.Connection.feed conn buf ~off:0 ~len:n;
-                let out = Bytes.create 65536 in
-                let rec drain () =
-                  if Io.Connection.readable conn > 0 then begin
-                    let k =
-                      Io.Connection.read_out conn out ~off:0 ~len:(Bytes.length out)
-                    in
-                    ignore (Unix.write fd out 0 k);
-                    drain ()
-                  end
-                in
-                drain ();
-                if Io.Connection.state conn <> Io.Connection.Closed then loop ()
-                else Unix.close fd
-            in
-            loop ();
-            Io.Listener.close lst) ()
+      Thread.create
+        (fun () ->
+           match Io.Listener.accept lst with
+           | Error _ -> Io.Listener.close lst
+           | Ok fd ->
+             let conn = Io.Connection.create app in
+             let buf = Bytes.create 4096 in
+             let rec loop () =
+               match Unix.read fd buf 0 4096 with
+               | 0 -> Unix.close fd
+               | n ->
+                 Io.Connection.feed conn buf ~off:0 ~len:n;
+                 let out = Bytes.create 65536 in
+                 let rec drain () =
+                   if Io.Connection.readable conn > 0
+                   then (
+                     let k =
+                       Io.Connection.read_out conn out ~off:0 ~len:(Bytes.length out)
+                     in
+                     ignore (Unix.write fd out 0 k);
+                     drain ())
+                 in
+                 drain ();
+                 if Io.Connection.state conn <> Io.Connection.Closed
+                 then loop ()
+                 else Unix.close fd
+             in
+             loop ();
+             Io.Listener.close lst)
+        ()
     in
     let cfd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Unix.connect cfd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
@@ -208,14 +263,14 @@ let bench_tcp () =
     let reqb = Bytes.of_string req in
     let r =
       Bench_harness.measure "tcp.loopback" ~warmup:500 ~iters:tcp_iters (fun () ->
-          ignore (Unix.write cfd reqb 0 (Bytes.length reqb));
-          let buf = Buffer.create 256 in
-          ignore (read_response cfd buf))
+        ignore (Unix.write cfd reqb 0 (Bytes.length reqb));
+        let buf = Buffer.create 256 in
+        ignore (read_response cfd buf))
     in
     Unix.close cfd;
     Thread.join server;
     [ r ]
-
+;;
 
 (* ---------- 5b. Concurrent multi-worker TCP ---------- *)
 
@@ -223,14 +278,20 @@ let client_run port reqs =
   let rec connect retry =
     let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     match
-      (try Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port)); true
-       with _ -> false)
+      try
+        Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+        true
+      with
+      | _ -> false
     with
     | true -> Some fd
     | false ->
       Unix.close fd;
-      if retry <= 0 then None
-      else (Unix.sleepf 0.01; connect (retry - 1))
+      if retry <= 0
+      then None
+      else (
+        Unix.sleepf 0.01;
+        connect (retry - 1))
   in
   match connect 500 with
   | None -> 0
@@ -245,6 +306,7 @@ let client_run port reqs =
     done;
     Unix.close fd;
     !ok
+;;
 
 let bench_tcp_concurrent () =
   let port =
@@ -258,21 +320,24 @@ let bench_tcp_concurrent () =
   let app =
     App.create ()
     |> App.get "/items/:id" (fun ctx ->
-        let id =
-          match Extract.Params.string "id" ctx with Ok s -> s | Error _ -> "?"
-        in
-        Response.text ("item " ^ id))
+      let id =
+        match Extract.Params.string "id" ctx with
+        | Ok s -> s
+        | Error _ -> "?"
+      in
+      Response.text ("item " ^ id))
   in
   let stop = Atomic.make false in
   let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
   let server =
-    Thread.create (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app)) ()
+    Thread.create
+      (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
   in
   let req = "GET /items/7?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n" in
   let oks = Array.make 8 0 in
   let clients =
-    Array.init 8 (fun i ->
-        Thread.create (fun () -> oks.(i) <- client_run port req) ())
+    Array.init 8 (fun i -> Thread.create (fun () -> oks.(i) <- client_run port req) ())
   in
   Gc.full_major ();
   let s0 = Gc.quick_stat () in
@@ -282,35 +347,35 @@ let bench_tcp_concurrent () =
   let s1 = Gc.quick_stat () in
   Atomic.set stop true;
   Thread.join server;
-  let total = Array.fold_left (+) 0 oks in
+  let total = Array.fold_left ( + ) 0 oks in
   assert (total = 8_000);
   let iters = 8_000 in
   let words =
-    Float.max 0.0
-      ((s1.Gc.minor_words -. s0.Gc.minor_words
-       -. Bench_harness.baseline_overhead iters) /. float_of_int iters)
+    Float.max
+      0.0
+      ((s1.Gc.minor_words -. s0.Gc.minor_words -. Bench_harness.baseline_overhead iters)
+       /. float_of_int iters)
   in
-  [
-    {
-      Bench_harness.name = "tcp.concurrent_4w";
-      iterations = iters;
-      seconds = secs;
-      ops_per_sec = float_of_int iters /. secs;
-      ns_per_op = secs *. 1e9 /. float_of_int iters;
-      words_per_op = words;
+  [ { Bench_harness.name = "tcp.concurrent_4w"
+    ; iterations = iters
+    ; seconds = secs
+    ; ops_per_sec = float_of_int iters /. secs
+    ; ns_per_op = secs *. 1e9 /. float_of_int iters
+    ; words_per_op = words
     }
   ]
+;;
 
 (* ---------- main ---------- *)
 
 let () =
   let results =
     bench_router ()
-    @ [ bench_parse "http1.parse.get" get_req;
-        bench_parse "http1.parse.post" post_req ]
+    @ [ bench_parse "http1.parse.get" get_req; bench_parse "http1.parse.post" post_req ]
     @ bench_serialize ()
     @ [ bench_pipeline () ]
     @ bench_tcp ()
     @ bench_tcp_concurrent ()
   in
   Bench_harness.print_table results
+;;

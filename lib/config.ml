@@ -1,36 +1,38 @@
-type t = {
-  host : string;
-  port : int;
-  max_header_bytes : int;
-  max_body_bytes : int;
-  read_timeout_ms : int;
-  write_timeout_ms : int;
-  tls : Io.Tls.config option;
-  workers : int;
-}
+type t =
+  { host : string
+  ; port : int
+  ; max_header_bytes : int
+  ; max_body_bytes : int
+  ; read_timeout_ms : int
+  ; write_timeout_ms : int
+  ; tls : Io.Tls.config option
+  ; workers : int
+  }
 
-let default = {
-  host = "127.0.0.1";
-  port = 8080;
-  max_header_bytes = 8192;
-  max_body_bytes = 1048576;
-  read_timeout_ms = 5000;
-  write_timeout_ms = 5000;
-  tls = None;
-  workers = max 1 (Domain.recommended_domain_count ());
-}
+let default =
+  { host = "127.0.0.1"
+  ; port = 8080
+  ; max_header_bytes = 8192
+  ; max_body_bytes = 1048576
+  ; read_timeout_ms = 5000
+  ; write_timeout_ms = 5000
+  ; tls = None
+  ; workers = max 1 (Domain.recommended_domain_count ())
+  }
+;;
 
 let validate config =
-  if config.port < 0 || config.port > 65535 then
-    Error "port must be in 0..65535"
-  else if config.max_header_bytes <= 0 then
-    Error "max_header_bytes must be positive"
-  else if config.max_body_bytes < 0 then
-    Error "max_body_bytes must be >= 0"
-  else if config.read_timeout_ms <= 0 then
-    Error "read_timeout_ms must be positive"
-  else if config.write_timeout_ms <= 0 then
-    Error "write_timeout_ms must be positive"
-  else if config.workers < 1 then
-    Error "workers must be >= 1"
+  if config.port < 0 || config.port > 65535
+  then Error "port must be in 0..65535"
+  else if config.max_header_bytes <= 0
+  then Error "max_header_bytes must be positive"
+  else if config.max_body_bytes < 0
+  then Error "max_body_bytes must be >= 0"
+  else if config.read_timeout_ms <= 0
+  then Error "read_timeout_ms must be positive"
+  else if config.write_timeout_ms <= 0
+  then Error "write_timeout_ms must be positive"
+  else if config.workers < 1
+  then Error "workers must be >= 1"
   else Ok config
+;;

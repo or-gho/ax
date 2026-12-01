@@ -2,5 +2,17 @@
  (name test_compress)
  (package ax-compress)
  (inline_tests)
- (preprocess (pps ppx_expect))
- (libraries ax_types router http1 core extract middleware io ax unix compress zip))
+ (preprocess
+  (pps ppx_expect))
+ (libraries
+  ax_types
+  router
+  http1
+  core
+  extract
+  middleware
+  io
+  ax
+  unix
+  compress
+  zip))

@@ -2,5 +2,18 @@
  (name test_crypto)
  (package ax-crypto)
  (inline_tests)
- (preprocess (pps ppx_expect))
- (libraries qcheck-core ax_types router http1 core extract middleware io ax unix ax_crypto mirage-crypto-rng.unix))
+ (preprocess
+  (pps ppx_expect))
+ (libraries
+  qcheck-core
+  ax_types
+  router
+  http1
+  core
+  extract
+  middleware
+  io
+  ax
+  unix
+  ax_crypto
+  mirage-crypto-rng.unix))

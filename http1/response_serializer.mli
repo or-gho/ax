@@ -1,5 +1,5 @@
 val serialize : Ax_types.Response.t -> (Bytes.t, Ax_types.Error.t) result
-val serialize_into : Ax_types.Response.t -> buf:Bytes.t -> off:int -> len:int -> (int, Ax_types.Error.t) result
+
 (** [serialize_into] writes into the slice [buf[off..off+len)] and returns the
     number of bytes written. Preconditions: [0 <= off], [0 <= len],
     [off + len <= Bytes.length buf]. Postcondition: [0 <= written <= len] and,
@@ -8,18 +8,22 @@ val serialize_into : Ax_types.Response.t -> buf:Bytes.t -> off:int -> len:int ->
     Paired airlock: callee asserts the response satisfies framing invariants
     and the output slice bounds; caller ([io` connection]) asserts the written
     region begins with the HTTP status line before writing it to the socket. *)
+val serialize_into
+  :  Ax_types.Response.t
+  -> buf:Bytes.t
+  -> off:int
+  -> len:int
+  -> (int, Ax_types.Error.t) result
 
-val encode_chunk : string -> string
 (** Encodes a non-empty payload as ["<hex-len>\\r\\n<payload>\\r\\n"].
     Returns [""] if [payload = ""] — an empty string must never produce a
     chunk, since ["0\\r\\n\\n"]-style output would prematurely terminate the
     HTTP/1.1 stream. *)
+val encode_chunk : string -> string
 
-val final_chunk : string
 (** ["0\\r\\n\\r\\n"] — the terminating chunk of a chunked body. *)
+val final_chunk : string
 
-val serialize_stream_headers :
-  Ax_types.Response.t -> string * [ `Chunked | `Close_delimited ]
 (** Serializes the status line and headers for a streaming response:
     - For HTTP/1.1: strips any [Content-Length] and [Transfer-Encoding],
       ensures [Transfer-Encoding: chunked] is present, and returns
@@ -31,3 +35,6 @@ val serialize_stream_headers :
       are stripped and [`Close_delimited] is returned as a sentinel — callers
       must not emit body bytes for these statuses.
     The returned string is a complete header block ending with ["\\r\\n\\r\\n"]. *)
+val serialize_stream_headers
+  :  Ax_types.Response.t
+  -> string * [ `Chunked | `Close_delimited ]

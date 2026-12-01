@@ -6,20 +6,20 @@ let body_of resp =
   match Body.take (Response.body resp) with
   | Some s -> s
   | None -> "<taken>"
+;;
 
 let () =
   let app =
     App.create ()
     |> App.get "/users" (fun _ -> Response.text "user-list")
     |> App.get "/users/:id" (fun ctx ->
-        let id =
-          match Context.param ctx "id" with
-          | Some s -> s
-          | None -> "?"
-        in
-        Response.text ("user-" ^ id))
-    |> App.post "/users" (fun _ ->
-        Response.text ~status:Status.created "user-created")
+      let id =
+        match Context.param ctx "id" with
+        | Some s -> s
+        | None -> "?"
+      in
+      Response.text ("user-" ^ id))
+    |> App.post "/users" (fun _ -> Response.text ~status:Status.created "user-created")
     |> App.delete "/users/:id" (fun _ -> Response.text "user-deleted")
     |> App.get "/files/*" (fun _ -> Response.text "wildcard")
   in
@@ -36,3 +36,4 @@ let () =
   check "GET /files/a/b/c" (Request.get "/files/a/b/c") 200;
   check "GET /missing (404)" (Request.get "/missing") 404;
   check "PUT /users (405)" (Request.put "/users") 405
+;;

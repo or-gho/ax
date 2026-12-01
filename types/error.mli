@@ -3,7 +3,10 @@
 
 type t =
   | Malformed_request of { message : string }
-  | Body_too_large of { limit : int; declared : int option }
+  | Body_too_large of
+      { limit : int
+      ; declared : int option
+      }
   | Timeout of { message : string }
   | Io of { message : string }
   | Internal of { message : string }

@@ -6,7 +6,7 @@ let%expect_test _ =
   print_endline (Format.asprintf "%a" Status.pp Status.ok);
   print_endline (Status.to_debug_string Status.not_found);
   let headers =
-    match Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] with
+    match Headers.of_list [ "Content-Type", "application/json"; "x-trace", "abc" ] with
     | Ok h -> h
     | Error e -> failwith e
   in
@@ -18,9 +18,9 @@ let%expect_test _ =
   let resp = Response.make Status.ok headers Body.empty in
   print_endline (Response.to_debug_string resp);
   print_endline
-    (Error.to_debug_string
-       (Error.Body_too_large { limit = 10; declared = Some 20 }));
-  [%expect {|
+    (Error.to_debug_string (Error.Body_too_large { limit = 10; declared = Some 20 }));
+  [%expect
+    {|
     GET
     Method.Custom "PURGE"
     200 OK
@@ -31,10 +31,11 @@ let%expect_test _ =
     Response.make ~version:Version.Http11 Status.make 200 "OK" Headers.of_list [("Content-Type", "application/json"); ("x-trace", "abc")] Body.of_string (len=0)
     Body_too_large { limit = 10; declared = 20 }
     |}]
+;;
 
 let%expect_test _ =
   let h =
-    match Headers.of_list [("X-Custom-Header", "value")] with
+    match Headers.of_list [ "X-Custom-Header", "value" ] with
     | Ok h -> h
     | Error e -> failwith e
   in
@@ -42,25 +43,30 @@ let%expect_test _ =
   print_endline (string_of_bool (Headers.get h "X-CUSTOM-HEADER" = Some "value"));
   print_endline (string_of_bool (Headers.mem h "X-CuStOm-HeAdEr"));
   print_endline (string_of_int (Headers.length h));
-  [%expect {|
+  [%expect
+    {|
     true
     true
     true
     1
     |}]
+;;
 
 let%expect_test _ =
   print_endline (string_of_int (Status.code Status.ok));
   print_endline (Status.reason Status.ok);
   List.iter
     (fun n ->
-      print_endline
-        (Printf.sprintf "%d -> %s" n
-           (match Status.of_int n with
-            | Some s -> string_of_int (Status.to_int s)
-            | None -> "none")))
+       print_endline
+         (Printf.sprintf
+            "%d -> %s"
+            n
+            (match Status.of_int n with
+             | Some s -> string_of_int (Status.to_int s)
+             | None -> "none")))
     [ 99; 100; 599; 600 ];
-  [%expect {|
+  [%expect
+    {|
     200
     OK
     99 -> none
@@ -68,6 +74,7 @@ let%expect_test _ =
     599 -> 599
     600 -> none
     |}]
+;;
 
 let token_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 
@@ -75,14 +82,16 @@ let token_char =
   QCheck.map
     (fun i -> token_chars.[i])
     (QCheck.int_range 0 (String.length token_chars - 1))
+;;
 
 let token_string =
   QCheck.map
     (fun cs ->
-      match cs with
-      | [] -> "A"
-      | _ -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+       match cs with
+       | [] -> "A"
+       | _ -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
     (QCheck.list token_char)
+;;
 
 let%expect_test _ =
   QCheck.Test.check_exn
@@ -91,25 +100,29 @@ let%expect_test _ =
        | Some s -> n >= 100 && n <= 599 && Status.to_int s = n
        | None -> n < 100 || n > 599));
   [%expect {||}]
+;;
 
 let%expect_test _ =
   QCheck.Test.check_exn
     (QCheck.Test.make ~name:"method_string_roundtrip" token_string (fun s ->
        Method.to_string (Method.of_string s) = s));
   [%expect {||}]
+;;
 
 let%expect_test _ =
   QCheck.Test.check_exn
-    (QCheck.Test.make ~name:"headers_case_insensitive"
-       (QCheck.map (fun s -> (s, s)) token_string)
+    (QCheck.Test.make
+       ~name:"headers_case_insensitive"
+       (QCheck.map (fun s -> s, s) token_string)
        (fun (name, value) ->
-         match Headers.of_list [(name, value)] with
-         | Ok h ->
-           Headers.get h name = Some value
-           && Headers.get h (String.uppercase_ascii name) = Some value
-           && Headers.get h (String.lowercase_ascii name) = Some value
-         | Error _ -> false));
+          match Headers.of_list [ name, value ] with
+          | Ok h ->
+            Headers.get h name = Some value
+            && Headers.get h (String.uppercase_ascii name) = Some value
+            && Headers.get h (String.lowercase_ascii name) = Some value
+          | Error _ -> false));
   [%expect {||}]
+;;
 
 (* ---------- response builders ---------- *)
 
@@ -117,50 +130,68 @@ let show_hdr resp name =
   match Headers.get (Response.headers resp) name with
   | Some s -> s
   | None -> "<none>"
+;;
 
 let show_body resp =
   match Body.take (Response.body resp) with
   | Some s -> s
   | None -> "<taken>"
+;;
 
 let%expect_test "response builders: text/html/json/redirect" =
   let t = Response.text "hi" in
-  Printf.printf "text: %d ct=%S body=%S\n" (Status.code (Response.status t))
-    (show_hdr t "content-type") (show_body t);
+  Printf.printf
+    "text: %d ct=%S body=%S\n"
+    (Status.code (Response.status t))
+    (show_hdr t "content-type")
+    (show_body t);
   let t = Response.text ~status:Status.bad_request "bad" in
-  Printf.printf "text400: %d ct=%S\n" (Status.code (Response.status t))
+  Printf.printf
+    "text400: %d ct=%S\n"
+    (Status.code (Response.status t))
     (show_hdr t "content-type");
   let custom =
-    match Headers.of_list [ ("content-type", "application/vnd.custom") ] with
+    match Headers.of_list [ "content-type", "application/vnd.custom" ] with
     | Ok h -> h
     | Error e -> failwith e
   in
   let t = Response.json ~headers:custom "{}" in
-  Printf.printf "json-custom-ct: ct=%S body=%S\n" (show_hdr t "content-type")
+  Printf.printf
+    "json-custom-ct: ct=%S body=%S\n"
+    (show_hdr t "content-type")
     (show_body t);
   let t = Response.html "<p>x</p>" in
   Printf.printf "html: ct=%S\n" (show_hdr t "content-type");
   let t = Response.redirect "/login" in
-  Printf.printf "redir: %d loc=%S body=%S\n" (Status.code (Response.status t))
-    (show_hdr t "location") (show_body t);
+  Printf.printf
+    "redir: %d loc=%S body=%S\n"
+    (Status.code (Response.status t))
+    (show_hdr t "location")
+    (show_body t);
   let moved =
     match Status.make 301 "Moved Permanently" with
     | Some s -> s
     | None -> Status.found
   in
   let t = Response.redirect ~status:moved "/old" in
-  Printf.printf "redir301: %d loc=%S\n" (Status.code (Response.status t))
+  Printf.printf
+    "redir301: %d loc=%S\n"
+    (Status.code (Response.status t))
     (show_hdr t "location");
   let t = Response.with_header "x-request-id" "abc" (Response.text "hi") in
-  Printf.printf "with_header: rid=%S ct=%S\n" (show_hdr t "x-request-id")
+  Printf.printf
+    "with_header: rid=%S ct=%S\n"
+    (show_hdr t "x-request-id")
     (show_hdr t "content-type");
   let t = Response.with_status Status.created (Response.text "hi") in
   Printf.printf "with_status: %d\n" (Status.code (Response.status t));
   (try
      ignore (Response.with_header "bad name" "v" (Response.text "x"));
      print_endline "with_header-invalid: no raise"
-   with Invalid_argument _ -> print_endline "with_header-invalid: invalid_arg");
-  [%expect {|
+   with
+   | Invalid_argument _ -> print_endline "with_header-invalid: invalid_arg");
+  [%expect
+    {|
     text: 200 ct="text/plain; charset=utf-8" body="hi"
     text400: 400 ct="text/plain; charset=utf-8"
     json-custom-ct: ct="application/vnd.custom" body="{}"
@@ -171,125 +202,146 @@ let%expect_test "response builders: text/html/json/redirect" =
     with_status: 201
     with_header-invalid: invalid_arg
     |}]
+;;
 
 let%expect_test "redirect status range property" =
   QCheck.Test.check_exn
-    (QCheck.Test.make ~name:"redirect status range"
+    (QCheck.Test.make
+       ~name:"redirect status range"
        (QCheck.pair
-          (QCheck.map (fun i -> 300 + (i land 0x63)) (QCheck.map (fun i -> i land max_int) QCheck.int))
+          (QCheck.map
+             (fun i -> 300 + (i land 0x63))
+             (QCheck.map (fun i -> i land max_int) QCheck.int))
           (QCheck.map
              (fun i -> "/r" ^ string_of_int (i land 0xFFFF))
              (QCheck.map (fun i -> i land max_int) QCheck.int)))
        (fun (code, loc) ->
-         let status =
-           match Status.make code "R" with Some s -> s | None -> Status.found
-         in
-         let resp = Response.redirect ~status loc in
-         Status.code (Response.status resp) = code
-         && show_hdr resp "location" = loc
-         && show_body resp = ""));
+          let status =
+            match Status.make code "R" with
+            | Some s -> s
+            | None -> Status.found
+          in
+          let resp = Response.redirect ~status loc in
+          Status.code (Response.status resp) = code
+          && show_hdr resp "location" = loc
+          && show_body resp = ""));
   [%expect {||}]
+;;
 
 let%expect_test "content-type preservation and with_header round-trip" =
   QCheck.Test.check_exn
-    (QCheck.Test.make ~name:"builder headers"
+    (QCheck.Test.make
+       ~name:"builder headers"
        (QCheck.pair
-          (QCheck.map (fun i -> 200 + (i land 0x63)) (QCheck.map (fun i -> i land max_int) QCheck.int))
+          (QCheck.map
+             (fun i -> 200 + (i land 0x63))
+             (QCheck.map (fun i -> i land max_int) QCheck.int))
           (QCheck.map (fun i -> i land max_int) QCheck.int))
        (fun (code, i) ->
-         let ct = "application/x-test-" ^ string_of_int (i land 0xFFFF) in
-         let h =
-           match Headers.of_list [ ("content-type", ct) ] with
-           | Ok h -> h
-           | Error _ -> Headers.empty
-         in
-         let status =
-           match Status.make code "S" with Some s -> s | None -> Status.ok
-         in
-         let resp = Response.json ~status ~headers:h "{}" in
-         show_hdr resp "content-type" = ct
-         && Status.code (Response.status resp) = code
-         && show_body resp = "{}"));
+          let ct = "application/x-test-" ^ string_of_int (i land 0xFFFF) in
+          let h =
+            match Headers.of_list [ "content-type", ct ] with
+            | Ok h -> h
+            | Error _ -> Headers.empty
+          in
+          let status =
+            match Status.make code "S" with
+            | Some s -> s
+            | None -> Status.ok
+          in
+          let resp = Response.json ~status ~headers:h "{}" in
+          show_hdr resp "content-type" = ct
+          && Status.code (Response.status resp) = code
+          && show_body resp = "{}"));
   [%expect {||}]
+;;
 
 (* ---------- Headers.append (paired airlock with middleware/cors) ---------- *)
 
-let hdr_fields h =
-  Headers.fold (fun acc n v -> (n, v) :: acc) [] h |> List.rev
+let hdr_fields h = Headers.fold (fun acc n v -> (n, v) :: acc) [] h |> List.rev
 
 let gen_headers =
   QCheck.map
     (fun pairs ->
-      match Headers.of_list pairs with
-      | Ok h -> h
-      | Error _ -> assert false)
-    (QCheck.list_size (QCheck.Gen.int_range 0 6)
-       (QCheck.pair token_string token_string))
+       match Headers.of_list pairs with
+       | Ok h -> h
+       | Error _ -> assert false)
+    (QCheck.list_size (QCheck.Gen.int_range 0 6) (QCheck.pair token_string token_string))
+;;
 
 let%expect_test "headers append snapshot: order and get precedence" =
-  let a = Headers.of_list_exn [ ("x-a", "1"); ("x-b", "2") ] in
-  let b = Headers.of_list_exn [ ("x-a", "3"); ("x-c", "4") ] in
+  let a = Headers.of_list_exn [ "x-a", "1"; "x-b", "2" ] in
+  let b = Headers.of_list_exn [ "x-a", "3"; "x-c", "4" ] in
   let merged = Headers.append a b in
   print_endline (Headers.to_debug_string merged);
-  print_endline
-    (string_of_bool (Headers.get merged "x-a" = Some "1"));
-  print_endline
-    (string_of_bool (Headers.get_all merged "x-a" = [ "1"; "3" ]));
-  [%expect {|
+  print_endline (string_of_bool (Headers.get merged "x-a" = Some "1"));
+  print_endline (string_of_bool (Headers.get_all merged "x-a" = [ "1"; "3" ]));
+  [%expect
+    {|
     Headers.of_list [("x-a", "1"); ("x-b", "2"); ("x-a", "3"); ("x-c", "4")]
     true
     true
     |}]
+;;
 
 let%expect_test "headers append preserves order and get precedence" =
   QCheck.Test.check_exn
-    (QCheck.Test.make ~name:"headers append" ~count:300
+    (QCheck.Test.make
+       ~name:"headers append"
+       ~count:300
        (QCheck.pair gen_headers gen_headers)
        (fun (a, b) ->
-         let merged = Headers.append a b in
-         let fa = hdr_fields a and fb = hdr_fields b in
-         hdr_fields merged = fa @ fb
-         && List.for_all
-              (fun (n, _) ->
-                Headers.get merged n
-                = (match Headers.get a n with
-                   | Some _ as r -> r
-                   | None -> Headers.get b n))
-              (fa @ fb)));
+          let merged = Headers.append a b in
+          let fa = hdr_fields a
+          and fb = hdr_fields b in
+          hdr_fields merged = fa @ fb
+          && List.for_all
+               (fun (n, _) ->
+                  Headers.get merged n
+                  =
+                  match Headers.get a n with
+                  | Some _ as r -> r
+                  | None -> Headers.get b n)
+               (fa @ fb)));
   [%expect {||}]
+;;
 
 (* ---------- Cookie ---------- *)
 
 let show_cookie = function
   | Ok c -> Cookie.to_set_cookie_header c
   | Error e -> "ERR:" ^ e
+;;
 
 let%expect_test "cookie builders: make/session/clearing/same_site" =
   let p s = Printf.printf "%s\n" s in
   p ("make bare: " ^ show_cookie (Cookie.make "sid" "abc"));
   p
     ("make full: "
-    ^ show_cookie
-        (Cookie.make ~path:"/app" ~domain:"ex.com" ~max_age:3600
-           ~secure:true ~http_only:true ~same_site:Cookie.Strict "sid" "abc"));
+     ^ show_cookie
+         (Cookie.make
+            ~path:"/app"
+            ~domain:"ex.com"
+            ~max_age:3600
+            ~secure:true
+            ~http_only:true
+            ~same_site:Cookie.Strict
+            "sid"
+            "abc"));
   p ("make max_age 0: " ^ show_cookie (Cookie.make ~max_age:0 "n" "v"));
   p ("make max_age neg: " ^ show_cookie (Cookie.make ~max_age:(-1) "n" "v"));
   p ("session: " ^ Cookie.to_set_cookie_header (Cookie.session "sid" "tok"));
   p
     ("session secure None: "
-    ^ Cookie.to_set_cookie_header
-        (Cookie.session ~secure:true ~same_site:Cookie.None_ "sid" "tok"));
+     ^ Cookie.to_set_cookie_header
+         (Cookie.session ~secure:true ~same_site:Cookie.None_ "sid" "tok"));
   p
     ("session path+samesite: "
-    ^ Cookie.to_set_cookie_header
-        (Cookie.session ~path:"/x" ~same_site:Cookie.Strict "s" "v"));
+     ^ Cookie.to_set_cookie_header
+         (Cookie.session ~path:"/x" ~same_site:Cookie.Strict "s" "v"));
   p ("clearing: " ^ Cookie.to_set_cookie_header (Cookie.clearing "sid"));
-  p
-    ("clearing path: "
-    ^ Cookie.to_set_cookie_header (Cookie.clearing ~path:"/app" "sid"));
-  p
-    ("make_exn ok: "
-    ^ Cookie.to_set_cookie_header (Cookie.make_exn "n" "v"));
+  p ("clearing path: " ^ Cookie.to_set_cookie_header (Cookie.clearing ~path:"/app" "sid"));
+  p ("make_exn ok: " ^ Cookie.to_set_cookie_header (Cookie.make_exn "n" "v"));
   p ("none insecure: " ^ show_cookie (Cookie.make ~same_site:Cookie.None_ "n" "v"));
   p ("bad name space: " ^ show_cookie (Cookie.make "bad name" "v"));
   p ("bad name empty: " ^ show_cookie (Cookie.make "" "v"));
@@ -299,9 +351,12 @@ let%expect_test "cookie builders: make/session/clearing/same_site" =
   p ("bad path semi: " ^ show_cookie (Cookie.make ~path:"/a;b" "n" "v"));
   p ("bad domain ctl: " ^ show_cookie (Cookie.make ~domain:"a\x7fb" "n" "v"));
   p
-    (Printf.sprintf "accessors: %s=%s" (Cookie.name (Cookie.session "u" "v"))
+    (Printf.sprintf
+       "accessors: %s=%s"
+       (Cookie.name (Cookie.session "u" "v"))
        (Cookie.value (Cookie.session "u" "v")));
-  [%expect {|
+  [%expect
+    {|
     make bare: sid=abc
     make full: sid=abc; Path=/app; Domain=ex.com; Max-Age=3600; Secure; HttpOnly; SameSite=Strict
     make max_age 0: n=v; Max-Age=0
@@ -322,6 +377,7 @@ let%expect_test "cookie builders: make/session/clearing/same_site" =
     bad domain ctl: ERR:invalid cookie domain "a\127b"
     accessors: u=v
     |}]
+;;
 
 let%expect_test "response with_cookie/clear_cookie keeps every set-cookie" =
   let c1 = Cookie.session "a" "1" in
@@ -335,33 +391,38 @@ let%expect_test "response with_cookie/clear_cookie keeps every set-cookie" =
   let sc = Headers.get_all (Response.headers resp) "set-cookie" in
   List.iter (fun s -> Printf.printf "set-cookie: %s\n" s) sc;
   Printf.printf "count=%d ct=%s\n" (List.length sc) (show_hdr resp "content-type");
-  [%expect {|
+  [%expect
+    {|
     set-cookie: a=1; Path=/; HttpOnly; SameSite=Lax
     set-cookie: b=2; Path=/; Max-Age=60; HttpOnly; SameSite=Lax
     set-cookie: old=; Path=/; Max-Age=0
     count=3 ct=text/plain; charset=utf-8
     |}]
+;;
 
 (* ---------- Cookie QCheck properties ---------- *)
 
 let cookie_name_chars =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~"
+;;
 
 let gen_cookie_name =
   QCheck.map
     (fun cs ->
-      match cs with
-      | [] -> "n"
-      | _ -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+       match cs with
+       | [] -> "n"
+       | _ -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
     (QCheck.list
        (QCheck.map
           (fun i -> cookie_name_chars.[i])
           (QCheck.int_range 0 (String.length cookie_name_chars - 1))))
+;;
 
 (* Printable ASCII excluding CTLs, DEL, space, '%', and ';' so generated
    values survive Cookie.make, Headers validation, and Set-Cookie parsing. *)
 let cookie_value_chars =
   "!\"#$&'()*+,-./0123456789:<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+;;
 
 let gen_cookie_value =
   QCheck.map
@@ -370,6 +431,7 @@ let gen_cookie_value =
        (QCheck.map
           (fun i -> cookie_value_chars.[i])
           (QCheck.int_range 0 (String.length cookie_value_chars - 1))))
+;;
 
 let gen_nat = QCheck.map (fun i -> i land max_int) QCheck.int
 
@@ -382,17 +444,17 @@ let check_cookie_wire_safe (name, value) =
     && String.sub h 0 (String.length name) = name
     && h.[String.length name] = '='
     && not (String.exists (fun ch -> ch = '\r' || ch = '\n' || ch = '\x00') h)
+;;
+
 let bad_cookie_chars = [ '\r'; '\n'; '\x00'; ';' ]
 
 let gen_adversarial_cookie =
   QCheck.map
-    (fun ((which, base), c) ->
-      (which mod 3, String.make 1 c ^ base))
+    (fun ((which, base), c) -> which mod 3, String.make 1 c ^ base)
     (QCheck.pair
        (QCheck.pair gen_nat gen_cookie_value)
-       (QCheck.map
-          (fun i -> List.nth bad_cookie_chars (i mod 4))
-          gen_nat))
+       (QCheck.map (fun i -> List.nth bad_cookie_chars (i mod 4)) gen_nat))
+;;
 
 let check_cookie_adversarial (which, bad) =
   let r =
@@ -401,21 +463,28 @@ let check_cookie_adversarial (which, bad) =
     | 1 -> Cookie.make ~path:bad "n" "v"
     | _ -> Cookie.make ~domain:bad "n" "v"
   in
-  (match r with Error _ -> true | Ok _ -> false)
-  &&
-  (match Cookie.make ~same_site:Cookie.None_ "n" "v" with
+  (match r with
    | Error _ -> true
    | Ok _ -> false)
+  &&
+  match Cookie.make ~same_site:Cookie.None_ "n" "v" with
+  | Error _ -> true
+  | Ok _ -> false
+;;
 
 let%expect_test "cookie wire safety and adversarial rejection" =
   QCheck.Test.check_exn
-    (QCheck.Test.make ~name:"cookie wire safe"
+    (QCheck.Test.make
+       ~name:"cookie wire safe"
        (QCheck.pair gen_cookie_name gen_cookie_value)
        check_cookie_wire_safe);
   QCheck.Test.check_exn
-    (QCheck.Test.make ~name:"cookie adversarial" gen_adversarial_cookie
+    (QCheck.Test.make
+       ~name:"cookie adversarial"
+       gen_adversarial_cookie
        check_cookie_adversarial);
   [%expect {||}]
+;;
 
 (* ---------- streaming bodies and SSE ---------- *)
 
@@ -423,21 +492,27 @@ let%expect_test "Body.of_stream/of_seq single-consumer take_stream" =
   let pulls = ref [ "a"; "bc"; "def" ] in
   let body =
     Body.of_stream (fun () ->
-        match !pulls with
-        | [] -> None
-        | h :: t -> pulls := t; Some h)
+      match !pulls with
+      | [] -> None
+      | h :: t ->
+        pulls := t;
+        Some h)
   in
   print_endline (string_of_bool (Body.is_stream body));
   print_endline (string_of_int (Body.length body));
   print_endline (Printf.sprintf "%S" (Body.contents body));
   print_endline (string_of_bool (Body.is_empty body));
   print_endline
-    (match Body.take body with Some _ -> "take-some" | None -> "take-none");
+    (match Body.take body with
+     | Some _ -> "take-some"
+     | None -> "take-none");
   (match Body.take_stream body with
    | Ok pull ->
      let chunks =
        List.init 5 (fun _ -> pull ())
-       |> List.map (function Some s -> "Some " ^ s | None -> "None")
+       |> List.map (function
+         | Some s -> "Some " ^ s
+         | None -> "None")
        |> String.concat ";"
      in
      Printf.printf "chunks=%s\n" chunks;
@@ -459,7 +534,8 @@ let%expect_test "Body.of_stream/of_seq single-consumer take_stream" =
   (match Body.take_stream (Body.of_string "fixed") with
    | Error `Not_a_stream -> print_endline "fixed=Not_a_stream"
    | _ -> print_endline "fixed=unexpected");
-  [%expect {|
+  [%expect
+    {|
     true
     0
     ""
@@ -471,6 +547,7 @@ let%expect_test "Body.of_stream/of_seq single-consumer take_stream" =
     empty=Empty
     fixed=Not_a_stream
     |}]
+;;
 
 let%expect_test "Sse.format single and multi-line events" =
   let ev1 = Sse.event ~event:"tick" ~id:"7" ~retry_ms:250 "hello" in
@@ -478,7 +555,8 @@ let%expect_test "Sse.format single and multi-line events" =
   let ev2 = Sse.event "line1\r\nline2\nline3" in
   print_string (Sse.format ev2);
   print_string (Sse.format (Sse.event ""));
-  [%expect {|
+  [%expect
+    {|
     event: tick
     id: 7
     retry: 250
@@ -491,54 +569,72 @@ let%expect_test "Sse.format single and multi-line events" =
     data: 
 
     |}]
+;;
 
 let%expect_test "Sse.event rejects field injection and bad retry" =
-  let try_event f = try ignore (f ()); "accepted" with Invalid_argument _ -> "rejected" in
-  Printf.printf "id-crlf=%s event-nl=%s retry=%s\n"
+  let try_event f =
+    try
+      ignore (f ());
+      "accepted"
+    with
+    | Invalid_argument _ -> "rejected"
+  in
+  Printf.printf
+    "id-crlf=%s event-nl=%s retry=%s\n"
     (try_event (fun () -> Sse.event ~id:"a\r\nb" "x"))
     (try_event (fun () -> Sse.event ~event:"e\nf" "x"))
     (try_event (fun () -> Sse.event ~retry_ms:(-1) "x"));
   [%expect {|id-crlf=rejected event-nl=rejected retry=rejected|}]
+;;
 
 let%expect_test "Response.sse and Response.stream builders" =
-  let sse =
-    Response.sse (List.to_seq [ Sse.event "one"; Sse.event ~id:"9" "two" ])
-  in
+  let sse = Response.sse (List.to_seq [ Sse.event "one"; Sse.event ~id:"9" "two" ]) in
   let h = Response.headers sse in
-  Printf.printf "ct=%s cc=%s xab=%s stream=%b\n"
-    (match Headers.get h "content-type" with Some s -> s | None -> "<none>")
-    (match Headers.get h "cache-control" with Some s -> s | None -> "<none>")
-    (match Headers.get h "x-accel-buffering" with Some s -> s | None -> "<none>")
+  Printf.printf
+    "ct=%s cc=%s xab=%s stream=%b\n"
+    (match Headers.get h "content-type" with
+     | Some s -> s
+     | None -> "<none>")
+    (match Headers.get h "cache-control" with
+     | Some s -> s
+     | None -> "<none>")
+    (match Headers.get h "x-accel-buffering" with
+     | Some s -> s
+     | None -> "<none>")
     (Body.is_stream (Response.body sse));
   let custom =
-    Response.sse ~headers:(Headers.of_list_exn [ ("cache-control", "max-age=5" ) ])
-      Seq.empty
+    Response.sse ~headers:(Headers.of_list_exn [ "cache-control", "max-age=5" ]) Seq.empty
   in
-  Printf.printf "override=%s\n"
+  Printf.printf
+    "override=%s\n"
     (match Headers.get (Response.headers custom) "cache-control" with
      | Some s -> s
      | None -> "<none>");
   let st = Response.stream ~content_type:"text/event-stream" (fun () -> None) in
-  Printf.printf "stream-ct=%s\n"
+  Printf.printf
+    "stream-ct=%s\n"
     (match Headers.get (Response.headers st) "content-type" with
      | Some s -> s
      | None -> "<none>");
-  [%expect {|
+  [%expect
+    {|
     ct=text/event-stream; charset=utf-8 cc=no-cache xab=no stream=true
     override=max-age=5
     stream-ct=text/event-stream
     |}]
+;;
 
 (* ---------- QCheck: SSE frame safety ---------- *)
 
 let gen_sse_data =
   QCheck.map
     (fun n ->
-      let len = n mod 200 in
-      String.init len (fun i ->
-          let c = (i * 31 + n) mod 256 in
-          Char.chr (if c = 0 then 32 else c)))
+       let len = n mod 200 in
+       String.init len (fun i ->
+         let c = ((i * 31) + n) mod 256 in
+         Char.chr (if c = 0 then 32 else c)))
     (QCheck.int_range 0 200)
+;;
 
 let check_sse_frame_safe data =
   let frame = Sse.format (Sse.event data) in
@@ -549,34 +645,47 @@ let check_sse_frame_safe data =
   let rec all_data_fields acc = function
     | [] -> acc
     | l :: tl ->
-      let is_data =
-        String.length l >= 6 && String.sub l 0 6 = "data: "
-      in
+      let is_data = String.length l >= 6 && String.sub l 0 6 = "data: " in
       all_data_fields (acc && is_data) tl
   in
   (* Drop the two trailing empty elements; every remaining line is a field. *)
   let rec take k l =
-    if k = 0 then [] else match l with [] -> [] | x :: t -> x :: take (k - 1) t
+    if k = 0
+    then []
+    else (
+      match l with
+      | [] -> []
+      | x :: t -> x :: take (k - 1) t)
   in
   all_data_fields true (take (n - 2) lines)
+;;
 
 let check_sse_field_rejected s =
   let bad =
-    String.exists
-      (fun c -> c = Char.chr 13 || c = Char.chr 10 || c = Char.chr 0)
-      s
+    String.exists (fun c -> c = Char.chr 13 || c = Char.chr 10 || c = Char.chr 0) s
   in
   let raised =
-    try ignore (Sse.event ~id:s "x"); false
-    with Invalid_argument _ -> true
+    try
+      ignore (Sse.event ~id:s "x");
+      false
+    with
+    | Invalid_argument _ -> true
   in
   raised = bad
+;;
 
 let%expect_test "SSE frame safety properties" =
   QCheck.Test.check_exn
-    (QCheck.Test.make ~name:"sse data lines are data fields" ~count:200
-       gen_sse_data check_sse_frame_safe);
+    (QCheck.Test.make
+       ~name:"sse data lines are data fields"
+       ~count:200
+       gen_sse_data
+       check_sse_frame_safe);
   QCheck.Test.check_exn
-    (QCheck.Test.make ~name:"sse id injection rejected iff bad chars" ~count:200
-       gen_sse_data check_sse_field_rejected);
+    (QCheck.Test.make
+       ~name:"sse id injection rejected iff bad chars"
+       ~count:200
+       gen_sse_data
+       check_sse_field_rejected);
   [%expect {||}]
+;;

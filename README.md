@@ -151,3 +151,27 @@ let () =
   let config = { Config.default with port = 0 } in
   assert (Config.validate config |> Result.is_ok)
 ```
+
+### In-Memory Testing with `Ax.Test`
+
+```ocaml
+open Ax
+
+let app =
+  App.create ()
+  |> App.post "/login" (fun _ ->
+      Response.text "welcome"
+      |> Response.with_cookie (Cookie.make_exn "session" "tok123"))
+  |> App.get "/me" (fun ctx ->
+      match Extract.run (Extract.Cookies.string "session") ctx with
+      | Ok v -> Response.text ("user " ^ v)
+      | Error _ -> Response.text ~status:Status.unauthorized "login required")
+
+let client = Ax.Test.client app
+
+let () =
+  let _ = Ax.Test.post_form client "/login" [ ("user", "ada") ] in
+  assert
+    (Ax.Test.get client "/me" |> Response.status |> Status.code = 200);
+  assert (List.length (Ax.Test.cookies client) = 1)
+```

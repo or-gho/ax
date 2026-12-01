@@ -1,7 +1,7 @@
-type config = {
-  cert_file : string;
-  key_file : string;
-}
+type config =
+  { cert_file : string
+  ; key_file : string
+  }
 
 val validate : config -> (config, string) result
 
