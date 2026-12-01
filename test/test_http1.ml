@@ -458,8 +458,8 @@ let%expect_test "zero-alloc hot path" =
      Printf.printf "serialize_into.minor_words=%d wrote=%d\n" ser_words n
    | Error _ -> print_endline "serialize_into error");
   [%expect {|
-    feed.minor_words=120
+    feed.minor_words=95
     headers.mem_hit.minor_words=0 headers.mem_miss.minor_words=0
     target.path.minor_words=3 path=/users/42
-    serialize_into.minor_words=20 wrote=78
+    serialize_into.minor_words=13 wrote=78
     |}]

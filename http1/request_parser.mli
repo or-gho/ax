@@ -7,6 +7,11 @@ type result =
 
 val create : ?limits:Limits.t -> unit -> t
 
+val reset : t -> unit
+(** Restores [t] to its post-[create] state so a finished parser can be reused
+    for the next request on a keep-alive connection. All accumulated state
+    (partial line, header block, body reader) is dropped. *)
+
 val feed : t -> buf:Bytes.t -> off:int -> len:int -> result * int
 (** Incrementally parses one HTTP/1.x request from the slice [buf[off..off+len)].
     Preconditions: [0 <= off], [0 <= len], [off + len <= Bytes.length buf].

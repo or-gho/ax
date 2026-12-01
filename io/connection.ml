@@ -57,19 +57,29 @@ let keep_alive req =
   | Ax_types.Version.Http10 -> List.mem "keep-alive" toks
 
 let serialize_into_out c resp =
-  match Http1.Response_serializer.serialize resp with
-  | Ok bytes ->
-    ignore (Buffers.write c.outbuf bytes ~off:0 ~len:(Bytes.length bytes))
-  | Error e ->
-    if c.first_error = None then c.first_error <- Some e;
-    c.closing <- true
+  (* Fast path: emit straight into the 16 KiB scratch slice — no intermediate
+     [Bytes.create]. On [Error] the body was NOT consumed (serialize_into
+     takes it only after a successful emit), so the exact-size [serialize]
+     fallback still works for oversized responses. *)
+  match
+    Http1.Response_serializer.serialize_into resp ~buf:c.scratch ~off:0
+      ~len:scratch_size
+  with
+  | Ok n -> ignore (Buffers.write c.outbuf c.scratch ~off:0 ~len:n)
+  | Error _ ->
+    match Http1.Response_serializer.serialize resp with
+    | Ok bytes ->
+      ignore (Buffers.write c.outbuf bytes ~off:0 ~len:(Bytes.length bytes))
+    | Error e ->
+      if c.first_error = None then c.first_error <- Some e;
+      c.closing <- true
 
 let dispatch c req =
   c.st <- Handling;
   c.closing <- not (keep_alive req);
   let resp = Core.App.handle c.app req in
   serialize_into_out c resp;
-  c.parser <- Http1.Request_parser.create ~limits:c.limits ();
+  Http1.Request_parser.reset c.parser;
   c.st <- Writing
 
 let fail_with c e =
@@ -79,34 +89,33 @@ let fail_with c e =
   c.closing <- true;
   c.st <- Closing
 
-let pump c =
-  let rec loop () =
-    match c.st with
-    | Reading_head | Reading_body ->
-      if Buffers.length c.inbuf = 0 then ()
-      else begin
-        let n = Buffers.read c.inbuf c.scratch ~off:0 ~len:scratch_size in
-        let res, consumed =
-          Http1.Request_parser.feed c.parser ~buf:c.scratch ~off:0 ~len:n
-        in
-        Buffers.consume c.inbuf consumed;
-        match res with
-        | Http1.Request_parser.Need_more_bytes p ->
-          c.parser <- p;
-          if consumed > 0 && Buffers.length c.inbuf > 0 then loop ()
-        | Http1.Request_parser.Request (req, p) ->
-          c.parser <- p;
-          c.st <- Reading_head;
-          dispatch c req;
-          if c.st <> Writing then loop ()
-        | Http1.Request_parser.Error e -> fail_with c e
-      end
-    | Keep_alive ->
-      c.st <- Reading_head;
-      loop ()
-    | _ -> ()
-  in
-  loop ()
+let rec pump_loop c =
+  match c.st with
+  | Reading_head | Reading_body ->
+    if Buffers.length c.inbuf = 0 then ()
+    else begin
+      let n = Buffers.read c.inbuf c.scratch ~off:0 ~len:scratch_size in
+      let res, consumed =
+        Http1.Request_parser.feed c.parser ~buf:c.scratch ~off:0 ~len:n
+      in
+      Buffers.consume c.inbuf consumed;
+      match res with
+      | Http1.Request_parser.Need_more_bytes p ->
+        c.parser <- p;
+        if consumed > 0 && Buffers.length c.inbuf > 0 then pump_loop c
+      | Http1.Request_parser.Request (req, p) ->
+        c.parser <- p;
+        c.st <- Reading_head;
+        dispatch c req;
+        if c.st <> Writing then pump_loop c
+      | Http1.Request_parser.Error e -> fail_with c e
+    end
+  | Keep_alive ->
+    c.st <- Reading_head;
+    pump_loop c
+  | _ -> ()
+
+let pump c = pump_loop c
 
 let feed c buf ~off ~len =
   assert (off >= 0);

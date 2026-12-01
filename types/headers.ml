@@ -105,15 +105,38 @@ let[@inline] [@zero_alloc] field_name_eq field name =
   | Fspan (b, #{ noff; nlen; _ }) ->
     ci_eq_bytes name b (int16_sharp_to_int noff) (int16_sharp_to_int nlen)
 
-let of_list fields =
-  let rec go acc = function
-    | [] -> Ok { fields = List.rev acc }
-    | (n, v) :: rest ->
-      (match validate_name n, validate_value v with
-       | Ok (), Ok () -> go (Fstr (n, v) :: acc) rest
-       | Error e, _ | _, Error e -> Error e)
-  in
-  go [] fields
+(* Top-level recursions keep the hot accessors allocation-free: a [let rec]
+   inside a function body would allocate a fresh closure on every call. *)
+let rec find_value name = function
+  | [] -> None
+  | field :: rest ->
+    if field_name_eq field name then Some (value_of_field field) else find_value name rest
+
+let rec collect_values name = function
+  | [] -> []
+  | field :: rest ->
+    if field_name_eq field name then
+      value_of_field field :: collect_values name rest
+    else collect_values name rest
+
+let rec iter_fields f = function
+  | [] -> ()
+  | field :: rest ->
+    f (name_of_field field) (value_of_field field);
+    iter_fields f rest
+
+let rec fold_fields f acc = function
+  | [] -> acc
+  | field :: rest -> fold_fields f (f acc (name_of_field field) (value_of_field field)) rest
+
+let rec of_list_fields acc = function
+  | [] -> Ok { fields = List.rev acc }
+  | (n, v) :: rest ->
+    (match validate_name n, validate_value v with
+     | Ok (), Ok () -> of_list_fields (Fstr (n, v) :: acc) rest
+     | Error e, _ | _, Error e -> Error e)
+
+let of_list fields = of_list_fields [] fields
 
 let span_field b noff nlen voff vlen =
   assert (noff >= 0 && nlen >= 0 && noff + nlen <= 32767);
@@ -142,15 +165,17 @@ let check_field = function
       Error (Printf.sprintf "invalid header value %S" (Bytes.sub_string b vo vl))
     else Ok ()
 
+let rec check_fields = function
+  | [] -> Ok ()
+  | field :: rest ->
+    (match check_field field with
+     | Ok () -> check_fields rest
+     | Error e -> Error e)
+
 let of_fields fields =
-  let rec check = function
-    | [] -> Ok { fields }
-    | field :: rest ->
-      (match check_field field with
-       | Ok () -> check rest
-       | Error e -> Error e)
-  in
-  check fields
+  match check_fields fields with
+  | Ok () -> Ok { fields }
+  | Error e -> Error e
 
 let of_list_exn fields =
   match of_list fields with
@@ -169,18 +194,9 @@ let append t1 t2 =
   assert (List.length fields = List.length t1.fields + List.length t2.fields);
   { fields }
 
-let get t name =
-  let rec find = function
-    | [] -> None
-    | field :: rest ->
-      if field_name_eq field name then Some (value_of_field field) else find rest
-  in
-  find t.fields
+let get t name = find_value name t.fields
 
-let get_all t name =
-  List.filter_map
-    (fun field -> if field_name_eq field name then Some (value_of_field field) else None)
-    t.fields
+let get_all t name = collect_values name t.fields
 
 let[@zero_alloc] rec mem_field name = function
   | [] -> false
@@ -188,10 +204,9 @@ let[@zero_alloc] rec mem_field name = function
 
 let mem t name = mem_field name t.fields
 
-let iter f t = List.iter (fun field -> f (name_of_field field) (value_of_field field)) t.fields
+let iter f t = iter_fields f t.fields
 
-let fold f acc t =
-  List.fold_left (fun a field -> f a (name_of_field field) (value_of_field field)) acc t.fields
+let fold f acc t = fold_fields f acc t.fields
 
 let length t = List.length t.fields
 

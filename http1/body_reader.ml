@@ -23,60 +23,69 @@ type cresult =
   | CDone of int * int * (int * int) list
   | CErr of string
 
-let parse_chunked b =
-  let len = Bytes.length b in
-  let rec find_lf pos =
-    let rec go i = if i >= len then raise CNeed else if Bytes.get b i = '\n' then i else go (i + 1) in
-    go pos
-  in
-  let rec trailers pos =
-    if pos + 1 >= len then raise CNeed
-    else if Bytes.get b pos = '\r' && Bytes.get b (pos + 1) = '\n' then pos + 2
+(* Top-level chunk scanners: local [let rec] closures would allocate on every
+   [parse_chunked] call, so the recursion lives here with explicit args. *)
+let rec chunk_find_lf b len i =
+  if i >= len then raise CNeed
+  else if Bytes.get b i = '\n' then i
+  else chunk_find_lf b len (i + 1)
+
+let rec chunk_trailers b len pos =
+  if pos + 1 >= len then raise CNeed
+  else if Bytes.get b pos = '\r' && Bytes.get b (pos + 1) = '\n' then pos + 2
+  else begin
+    let e = chunk_find_lf b len pos in
+    if e = pos || Bytes.get b (e - 1) <> '\r' then raise (CErr "bad trailer line")
+    else chunk_trailers b len (e + 1)
+  end
+
+let rec chunk_loop b len pos body_len acc =
+  if pos >= len then raise CNeed
+  else begin
+    let eol = chunk_find_lf b len pos in
+    if eol = pos || Bytes.get b (eol - 1) <> '\r' then raise (CErr "bad chunk header")
     else begin
-      let e = find_lf pos in
-      if e = pos || Bytes.get b (e - 1) <> '\r' then raise (CErr "bad trailer line")
-      else trailers (e + 1)
-    end
-  in
-  let rec loop pos body_len acc =
-    if pos >= len then raise CNeed
-    else begin
-      let eol = find_lf pos in
-      if eol = pos || Bytes.get b (eol - 1) <> '\r' then raise (CErr "bad chunk header")
+      let line_end = eol - 1 in
+      let semi = ref pos in
+      while !semi < line_end && Bytes.get b !semi <> ';' do incr semi done;
+      let hex_end = !semi in
+      if hex_end = pos then raise (CErr "empty chunk size")
       else begin
-        let line_end = eol - 1 in
-        let semi = ref pos in
-        while !semi < line_end && Bytes.get b !semi <> ';' do incr semi done;
-        let hex_end = !semi in
-        if hex_end = pos then raise (CErr "empty chunk size")
+        let size = ref 0 in
+        for i = pos to hex_end - 1 do
+          let c = Char.code (Bytes.get b i) in
+          let d =
+            if c >= Char.code '0' && c <= Char.code '9' then c - Char.code '0'
+            else if c >= Char.code 'a' && c <= Char.code 'f' then c - Char.code 'a' + 10
+            else if c >= Char.code 'A' && c <= Char.code 'F' then c - Char.code 'A' + 10
+            else raise (CErr "bad chunk size")
+          in
+          size := !size * 16 + d
+        done;
+        let data_start = eol + 1 in
+        if !size = 0 then
+          let endpos = chunk_trailers b len data_start in
+          CDone (endpos, body_len, List.rev acc)
         else begin
-          let size = ref 0 in
-          for i = pos to hex_end - 1 do
-            let c = Char.code (Bytes.get b i) in
-            let d =
-              if c >= Char.code '0' && c <= Char.code '9' then c - Char.code '0'
-              else if c >= Char.code 'a' && c <= Char.code 'f' then c - Char.code 'a' + 10
-              else if c >= Char.code 'A' && c <= Char.code 'F' then c - Char.code 'A' + 10
-              else raise (CErr "bad chunk size")
-            in
-            size := !size * 16 + d
-          done;
-          let data_start = eol + 1 in
-          if !size = 0 then
-            let endpos = trailers data_start in
-            CDone (endpos, body_len, List.rev acc)
-          else begin
-            let data_end = data_start + !size in
-            if data_end + 2 > len then raise CNeed
-            else if Bytes.get b data_end <> '\r' || Bytes.get b (data_end + 1) <> '\n' then
-              raise (CErr "missing CRLF after chunk data")
-            else loop (data_end + 2) (body_len + !size) ((data_start, !size) :: acc)
-          end
+          let data_end = data_start + !size in
+          if data_end + 2 > len then raise CNeed
+          else if Bytes.get b data_end <> '\r' || Bytes.get b (data_end + 1) <> '\n' then
+            raise (CErr "missing CRLF after chunk data")
+          else chunk_loop b len (data_end + 2) (body_len + !size) ((data_start, !size) :: acc)
         end
       end
     end
-  in
-  try loop 0 0 [] with CNeed -> CNeed | CErr m -> CErr m
+  end
+
+let rec copy_spans out bytes = function
+  | [] -> ()
+  | (start, size) :: rest ->
+    Buffer.add_subbytes out bytes start size;
+    copy_spans out bytes rest
+
+let parse_chunked b =
+  let len = Bytes.length b in
+  try chunk_loop b len 0 0 [] with CNeed -> CNeed | CErr m -> CErr m
 
 let create ?framing ?limits () =
   let framing = Option.value ~default:None framing in
@@ -143,7 +152,7 @@ let feed st ~buf ~off ~len =
           | Some e -> (Error e, len)
           | None ->
             let out = Buffer.create (max 16 body_len) in
-            List.iter (fun (start, size) -> Buffer.add_subbytes out bytes start size) spans;
+            copy_spans out bytes spans;
             st.finished <- true;
             (Body (Ax_types.Body.of_bytes (Buffer.contents out), st), max 0 (endpos - prev))))
   end

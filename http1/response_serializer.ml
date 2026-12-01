@@ -52,34 +52,39 @@ let emit resp body w =
   let has_cl = Ax_types.Headers.mem headers "content-length" in
   let has_te = Ax_types.Headers.mem headers "transfer-encoding" in
   let body_len = String.length body in
-  let hdr_ok = ref true in
-  let status_ok = ref true in
-  status_ok :=
-    (put_str w version
+  let status_ok =
+    put_str w version
     && put_char w ' '
     && put_uint w code
     && (reason = "" || (put_char w ' ' && put_str w reason))
-    && put_str w "\r\n");
-  if !status_ok then
-    Ax_types.Headers.iter
-      (fun name value ->
-        if !hdr_ok then
-          hdr_ok :=
-            (put_str w name
-            && put_str w ": "
-            && put_str w value
-            && put_str w "\r\n"))
-      headers;
-  !status_ok
-  && !hdr_ok
+    && put_str w "\r\n"
+  in
+  let headers_ok =
+    status_ok
+    &&
+    Ax_types.Headers.fold
+      (fun acc name value ->
+        acc
+        && (put_str w name
+           && put_str w ": "
+           && put_str w value
+           && put_str w "\r\n"))
+      true headers
+  in
+  headers_ok
   && ((has_cl || has_te)
       || (put_str w "content-length: " && put_uint w body_len && put_str w "\r\n"))
   && put_str w "\r\n"
   && put_body w body
 
 let[@inline] [@zero_alloc] digits n =
-  let rec go n acc = if n < 10 then acc else go (n / 10) (acc + 1) in
-  go n 1
+  let mutable d = 1 in
+  let mutable m = n in
+  while m >= 10 do
+    m <- m / 10;
+    d <- d + 1
+  done;
+  d
 
 let serialize resp =
   match Ax_types.Body.take (Ax_types.Response.body resp) with
@@ -92,10 +97,12 @@ let serialize resp =
     let reason = Ax_types.Status.reason status in
     let version = Ax_types.Version.to_string (Ax_types.Response.version resp) in
     let headers = Ax_types.Response.headers resp in
-    let hlen = ref 0 in
-    Ax_types.Headers.iter
-      (fun name value -> hlen := !hlen + String.length name + String.length value + 4)
-      headers;
+    let hlen =
+      Ax_types.Headers.fold
+        (fun acc name value ->
+          acc + String.length name + String.length value + 4)
+        0 headers
+    in
     let body_len = String.length body in
     let need_cl =
       not (Ax_types.Headers.mem headers "content-length")
@@ -105,7 +112,7 @@ let serialize resp =
     let need =
       String.length version + 1 + 3
       + (if reason = "" then 0 else 1 + String.length reason) + 2
-      + !hlen + cl_len + 2 + body_len
+      + hlen + cl_len + 2 + body_len
     in
     let buf = Bytes.create need in
     let w = { buf; pos = 0; limit = need } in
@@ -114,9 +121,14 @@ let serialize resp =
 
 let serialize_into resp ~buf ~off ~len =
   assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
-  match Ax_types.Body.take (Ax_types.Response.body resp) with
-  | None -> Error (Ax_types.Error.Internal { message = "response body already consumed" })
-  | Some body ->
-    let w = { buf; pos = off; limit = off + len } in
-    if emit resp body w then Ok (w.pos - off)
-    else Error (Ax_types.Error.Internal { message = "serialize_into buffer too small" })
+  (* [Body.contents] is a pure read: the body is taken only after a
+     successful emit, so a too-small buffer leaves it unconsumed and the
+     caller can retry with [serialize] or a larger slice. *)
+  let body = Ax_types.Body.contents (Ax_types.Response.body resp) in
+  let w = { buf; pos = off; limit = off + len } in
+  if emit resp body w then
+    (match Ax_types.Body.take (Ax_types.Response.body resp) with
+     | Some _ -> Ok (w.pos - off)
+     | None ->
+       Error (Ax_types.Error.Internal { message = "response body already consumed" }))
+  else Error (Ax_types.Error.Internal { message = "serialize_into buffer too small" })

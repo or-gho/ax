@@ -49,6 +49,13 @@ let[@inline] [@zero_alloc] has_ctl_bytes b off len =
   done;
   found
 
+(* Top-level byte scanners: a [let rec] inside a function body would allocate
+   a fresh closure on every call, so all hot-path recursion lives here. *)
+let rec find_byte b i stop c =
+  if i >= stop then -1
+  else if Bytes.unsafe_get b i = c then i
+  else find_byte b (i + 1) stop c
+
 let[@inline] [@zero_alloc] eq_lit b off len s =
   if String.length s <> len then false
   else begin
@@ -81,8 +88,7 @@ let parse_target_bytes b off len =
   if len = 0 || Bytes.unsafe_get b off <> '/' || has_ctl_bytes b off len then None
   else begin
     let stop = off + len in
-    let rec find_q i = if i >= stop then -1 else if Bytes.unsafe_get b i = '?' then i else find_q (i + 1) in
-    let q = find_q off in
+    let q = find_byte b off stop '?' in
     if q < 0 then
       if off + len <= 32767 then Some (Ax_types.Request.Target.of_bytes b off len off 0)
       else Some
@@ -116,16 +122,13 @@ let malformed msg = Stdlib.Error (Ax_types.Error.Malformed_request { message = m
 let parse_request_line b off len =
   assert (off >= 0 && len >= 0 && off + len <= Bytes.length b);
   let stop = off + len in
-  let rec find_sp i =
-    if i >= stop then -1 else if Bytes.unsafe_get b i = ' ' then i else find_sp (i + 1)
-  in
-  let i1 = find_sp off in
+  let i1 = find_byte b off stop ' ' in
   if i1 < 0 then malformed "malformed request line"
   else begin
-    let i2 = find_sp (i1 + 1) in
+    let i2 = find_byte b (i1 + 1) stop ' ' in
     if i2 < 0 then malformed "malformed request line"
     else begin
-      let i3 = find_sp (i2 + 1) in
+      let i3 = find_byte b (i2 + 1) stop ' ' in
       if i3 >= 0 then malformed "malformed request line"
       else begin
         let mlen = i1 - off and tlen = i2 - i1 - 1 and vlen = stop - i2 - 1 in
@@ -140,21 +143,23 @@ let parse_request_line b off len =
     end
   end
 
+let digit_char c = c >= '0' && c <= '9'
+
 let parse_content_length v =
   let v = String.trim v in
-  if v <> "" && String.for_all (fun c -> c >= '0' && c <= '9') v then
+  if v <> "" && String.for_all digit_char v then
     (try Some (int_of_string v) with _ -> None)
   else None
+
+let chunked_token t = String.lowercase_ascii (String.trim t) = "chunked"
+
+let is_chunked_value v =
+  List.exists chunked_token (String.split_on_char ',' v)
 
 let framing_of headers =
   let tes = Ax_types.Headers.get_all headers "transfer-encoding" in
   let cls = Ax_types.Headers.get_all headers "content-length" in
-  let is_chunked v =
-    List.exists
-      (fun t -> String.lowercase_ascii (String.trim t) = "chunked")
-      (String.split_on_char ',' v)
-  in
-  let has_chunked = List.exists is_chunked tes in
+  let has_chunked = List.exists is_chunked_value tes in
   if has_chunked && cls <> [] then
     Stdlib.Error (Ax_types.Error.Malformed_request { message = "conflicting transfer-encoding and content-length" })
   else if has_chunked then Stdlib.Ok Body_reader.Chunked
@@ -214,8 +219,7 @@ let line_step st buf pos stop =
     else if pos >= stop then S_need stop
     else S_error (Ax_types.Error.Malformed_request { message = "bare CR in request line" })
   else begin
-    let rec find i = if i >= stop then -1 else if Bytes.unsafe_get buf i = '\n' then i else find (i + 1) in
-    let j = find pos in
+    let j = find_byte buf pos stop '\n' in
     if j < 0 then begin
       let lb = ensure_line st in
       Buffer.add_subbytes lb buf pos (stop - pos);
@@ -268,57 +272,65 @@ let finish_request st body pos off =
   in
   (Request (req, st), pos - off)
 
+let rec feed_loop st buf off stop pos =
+  (* Body phase must run even at end-of-buffer: a zero-length feed can
+     complete Content_length 0 / already-buffered chunked bodies. *)
+  if !pos >= stop && st.phase <> Body then (Need_more_bytes st, !pos - off)
+  else
+    match st.phase with
+    | Line -> (
+      match line_step st buf !pos stop with
+      | S_need p -> pos := p; feed_loop st buf off stop pos
+      | S_ok p -> pos := p; feed_loop st buf off stop pos
+      | S_error e -> (Error e, !pos - off))
+    | Head ->
+      let h = Option.get st.head in
+      let res, c = Header_parser.feed h ~buf ~off:!pos ~len:(stop - !pos) in
+      pos := !pos + c;
+      (match res with
+       | Header_parser.Need_more_bytes h' ->
+         st.head <- Some h';
+         (Need_more_bytes st, !pos - off)
+       | Header_parser.Error e -> (Error e, !pos - off)
+       | Header_parser.Headers (hdrs, hstate) ->
+         st.head <- Some hstate;
+         st.headers <- Some hdrs;
+         (match framing_of hdrs with
+          | Stdlib.Error e -> (Error e, !pos - off)
+          | Stdlib.Ok framing ->
+            (match framing with
+             | Body_reader.None -> finish_request st Ax_types.Body.empty !pos off
+             | _ ->
+               st.body <- Some (Body_reader.create ~framing ~limits:st.limits ());
+               st.phase <- Body;
+               feed_loop st buf off stop pos)))
+    | Body ->
+      let b = Option.get st.body in
+      let res, c = Body_reader.feed b ~buf ~off:!pos ~len:(stop - !pos) in
+      pos := !pos + c;
+      (match res with
+       | Body_reader.Need_more_bytes b' ->
+         st.body <- Some b';
+         (Need_more_bytes st, !pos - off)
+       | Body_reader.Error e -> (Error e, !pos - off)
+       | Body_reader.Body (body, bstate) ->
+         st.body <- Some bstate;
+         finish_request st body !pos off)
+
+let[@zero_alloc] reset st =
+  st.line <- None;
+  st.line_cr <- false;
+  st.phase <- Line;
+  st.method_ <- None;
+  st.target <- None;
+  st.version <- None;
+  st.headers <- None;
+  st.head <- None;
+  st.body <- None;
+  st.finished <- false
+
 let feed st ~buf ~off ~len =
   assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
   if st.finished then
     (Error (Ax_types.Error.Internal { message = "request parser already complete" }), 0)
-  else begin
-    let stop = off + len in
-    let pos = ref off in
-    let rec loop () =
-      (* Body phase must run even at end-of-buffer: a zero-length feed can
-         complete Content_length 0 / already-buffered chunked bodies. *)
-      if !pos >= stop && st.phase <> Body then (Need_more_bytes st, !pos - off)
-      else
-        match st.phase with
-        | Line -> (
-          match line_step st buf !pos stop with
-          | S_need p -> pos := p; loop ()
-          | S_ok p -> pos := p; loop ()
-          | S_error e -> (Error e, !pos - off))
-        | Head ->
-          let h = Option.get st.head in
-          let res, c = Header_parser.feed h ~buf ~off:!pos ~len:(stop - !pos) in
-          pos := !pos + c;
-          (match res with
-           | Header_parser.Need_more_bytes h' ->
-             st.head <- Some h';
-             (Need_more_bytes st, !pos - off)
-           | Header_parser.Error e -> (Error e, !pos - off)
-           | Header_parser.Headers (hdrs, hstate) ->
-             st.head <- Some hstate;
-             st.headers <- Some hdrs;
-             (match framing_of hdrs with
-              | Stdlib.Error e -> (Error e, !pos - off)
-              | Stdlib.Ok framing ->
-                (match framing with
-                 | Body_reader.None -> finish_request st Ax_types.Body.empty !pos off
-                 | _ ->
-                   st.body <- Some (Body_reader.create ~framing ~limits:st.limits ());
-                   st.phase <- Body;
-                   loop ())))
-        | Body ->
-          let b = Option.get st.body in
-          let res, c = Body_reader.feed b ~buf ~off:!pos ~len:(stop - !pos) in
-          pos := !pos + c;
-          (match res with
-           | Body_reader.Need_more_bytes b' ->
-             st.body <- Some b';
-             (Need_more_bytes st, !pos - off)
-           | Body_reader.Error e -> (Error e, !pos - off)
-           | Body_reader.Body (body, bstate) ->
-             st.body <- Some bstate;
-             finish_request st body !pos off)
-    in
-    loop ()
-  end
+  else feed_loop st buf off (off + len) (ref off)

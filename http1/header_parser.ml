@@ -11,28 +11,39 @@ type result =
 
 type fend = Need_more | Bad of string | Found of int
 
+(* Top-level byte scanners: a [let rec] inside a function body would allocate
+   a fresh closure on every call, so all hot-path recursion lives here. *)
+let rec find_lf block i stop =
+  if i >= stop || Bytes.unsafe_get block i = '\n' then i
+  else find_lf block (i + 1) stop
+
+let rec find_colon block i stop =
+  if i >= stop then -1
+  else if Bytes.unsafe_get block i = ':' then i
+  else find_colon block (i + 1) stop
+
+let rec find_end_scan b i stop =
+  if i >= stop then Need_more
+  else
+    let c = Bytes.unsafe_get b i in
+    if c = '\r' then
+      if
+        i + 3 < stop
+        && Bytes.unsafe_get b (i + 1) = '\n'
+        && Bytes.unsafe_get b (i + 2) = '\r'
+        && Bytes.unsafe_get b (i + 3) = '\n'
+      then Found i
+      else if i + 1 < stop then
+        if Bytes.unsafe_get b (i + 1) = '\n' then find_end_scan b (i + 2) stop
+        else Bad "bare CR in header block"
+      else Need_more
+    else if c = '\n' then Bad "bare LF in header block"
+    else find_end_scan b (i + 1) stop
+
 (* Scans [b[start..stop)] for the header-block terminator, mirroring the
    original whole-buffer [find_end] exactly: bare CR/LF are errors, a
    truncated tail is [Need_more]. *)
-let find_end b start stop =
-  let rec go i =
-    if i >= stop then Need_more
-    else
-      let c = Bytes.unsafe_get b i in
-      if c = '\r' then
-        if
-          i + 3 < stop
-          && Bytes.unsafe_get b (i + 1) = '\n'
-          && Bytes.unsafe_get b (i + 2) = '\r'
-          && Bytes.unsafe_get b (i + 3) = '\n'
-        then Found i
-        else if i + 1 < stop then
-          if Bytes.unsafe_get b (i + 1) = '\n' then go (i + 2) else Bad "bare CR in header block"
-        else Need_more
-      else if c = '\n' then Bad "bare LF in header block"
-      else go (i + 1)
-  in
-  go start
+let find_end b start stop = find_end_scan b start stop
 
 let[@inline] [@zero_alloc] is_space_code c = c = 32 || c = 9 || c = 10 || c = 11 || c = 12 || c = 13
 
@@ -47,54 +58,49 @@ let[@inline] [@zero_alloc] is_space_code c = c = 32 || c = 9 || c = 10 || c = 11
    same fields as strings and validates through [Headers.of_list], keeping
    error precedence identical: scan errors first, then the count limit,
    then per-field validation. *)
+let rec skip_space block i e =
+  if i < e && is_space_code (Char.code (Bytes.unsafe_get block i)) then
+    skip_space block (i + 1) e
+  else i
+
+let rec trim_space block i e =
+  if e > i && is_space_code (Char.code (Bytes.unsafe_get block (e - 1))) then
+    trim_space block i (e - 1)
+  else e
+
+let rec scan_str fields pos block blen =
+  if !pos >= blen then `Ok
+  else begin
+    let le = find_lf block !pos blen in
+    let lend =
+      if le > !pos && Bytes.unsafe_get block (le - 1) = '\r' then le - 1 else le
+    in
+    let next = if le < blen then le + 1 else le in
+    if lend = !pos then begin
+      pos := next;
+      scan_str fields pos block blen
+    end
+    else begin
+      let c = find_colon block !pos lend in
+      if c < 0 then `Error "header line missing colon"
+      else begin
+        let vs = skip_space block (c + 1) lend in
+        let ve = trim_space block vs lend in
+        fields :=
+          ( Bytes.sub_string block !pos (c - !pos),
+            Bytes.sub_string block vs (ve - vs) )
+          :: !fields;
+        pos := next;
+        scan_str fields pos block blen
+      end
+    end
+  end
+
 let parse_headers_str (limits : Limits.t) (block : bytes) (blen : int) =
   assert (blen >= 0 && blen <= Bytes.length block);
   let fields = ref [] in
   let pos = ref 0 in
-  let rec scan () =
-    if !pos >= blen then `Ok
-    else begin
-      let rec eol i = if i >= blen || Bytes.unsafe_get block i = '\n' then i else eol (i + 1) in
-      let le = eol !pos in
-      let lend =
-        if le > !pos && Bytes.unsafe_get block (le - 1) = '\r' then le - 1 else le
-      in
-      let next = if le < blen then le + 1 else le in
-      if lend = !pos then begin
-        pos := next;
-        scan ()
-      end
-      else begin
-        let rec colon i =
-          if i >= lend then -1 else if Bytes.unsafe_get block i = ':' then i else colon (i + 1)
-        in
-        let c = colon !pos in
-        if c < 0 then `Error "header line missing colon"
-        else begin
-          let vs = ref (c + 1) and ve = ref lend in
-          while
-            !vs < !ve
-            && is_space_code (Char.code (Bytes.unsafe_get block !vs))
-          do
-            incr vs
-          done;
-          while
-            !ve > !vs
-            && is_space_code (Char.code (Bytes.unsafe_get block (!ve - 1)))
-          do
-            decr ve
-          done;
-          fields :=
-            ( Bytes.sub_string block !pos (c - !pos),
-              Bytes.sub_string block !vs (!ve - !vs) )
-            :: !fields;
-          pos := next;
-          scan ()
-        end
-      end
-    end
-  in
-  match scan () with
+  match scan_str fields pos block blen with
   | `Error msg -> Stdlib.Error (Ax_types.Error.Malformed_request { message = msg })
   | `Ok ->
     let fs = List.rev !fields in
@@ -105,55 +111,40 @@ let parse_headers_str (limits : Limits.t) (block : bytes) (blen : int) =
       | Error msg -> Stdlib.Error (Ax_types.Error.Malformed_request { message = msg })
       | Ok headers -> Stdlib.Ok headers
 
+let rec scan_span fields pos block blen =
+  if !pos >= blen then `Ok
+  else begin
+    let le = find_lf block !pos blen in
+    let lend =
+      if le > !pos && Bytes.unsafe_get block (le - 1) = '\r' then le - 1 else le
+    in
+    let next = if le < blen then le + 1 else le in
+    if lend = !pos then begin
+      pos := next;
+      scan_span fields pos block blen
+    end
+    else begin
+      let c = find_colon block !pos lend in
+      if c < 0 then `Error "header line missing colon"
+      else begin
+        let vs = skip_space block (c + 1) lend in
+        let ve = trim_space block vs lend in
+        fields :=
+          Ax_types.Headers.span_field block !pos (c - !pos) vs (ve - vs)
+          :: !fields;
+        pos := next;
+        scan_span fields pos block blen
+      end
+    end
+  end
+
 let parse_headers (limits : Limits.t) (block : bytes) (blen : int) =
   assert (blen >= 0 && blen <= Bytes.length block);
   if blen > 32767 then parse_headers_str limits block blen
   else begin
   let fields = ref [] in
   let pos = ref 0 in
-  let rec scan () =
-    if !pos >= blen then `Ok
-    else begin
-      let rec eol i = if i >= blen || Bytes.unsafe_get block i = '\n' then i else eol (i + 1) in
-      let le = eol !pos in
-      let lend =
-        if le > !pos && Bytes.unsafe_get block (le - 1) = '\r' then le - 1 else le
-      in
-      let next = if le < blen then le + 1 else le in
-      if lend = !pos then begin
-        pos := next;
-        scan ()
-      end
-      else begin
-        let rec colon i =
-          if i >= lend then -1 else if Bytes.unsafe_get block i = ':' then i else colon (i + 1)
-        in
-        let c = colon !pos in
-        if c < 0 then `Error "header line missing colon"
-        else begin
-          let vs = ref (c + 1) and ve = ref lend in
-          while
-            !vs < !ve
-            && is_space_code (Char.code (Bytes.unsafe_get block !vs))
-          do
-            incr vs
-          done;
-          while
-            !ve > !vs
-            && is_space_code (Char.code (Bytes.unsafe_get block (!ve - 1)))
-          do
-            decr ve
-          done;
-          fields :=
-            Ax_types.Headers.span_field block !pos (c - !pos) !vs (!ve - !vs)
-            :: !fields;
-          pos := next;
-          scan ()
-        end
-      end
-    end
-  in
-  match scan () with
+  match scan_span fields pos block blen with
   | `Error msg -> Stdlib.Error (Ax_types.Error.Malformed_request { message = msg })
   | `Ok ->
     let fs = List.rev !fields in

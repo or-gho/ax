@@ -563,4 +563,4 @@ let%expect_test "minor_words hot path — App.handle" =
   Gc.minor ();
   let w1 = (Gc.quick_stat ()).Gc.minor_words in
   Printf.printf "minor_words_delta=%d\n" (int_of_float (w1 -. w0));
-  [%expect {| minor_words_delta=13024 |}]
+  [%expect {| minor_words_delta=12624 |}]

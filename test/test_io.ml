@@ -597,5 +597,5 @@ let%expect_test "zero-alloc hot path" =
   Io.Connection.close conn;
   [%expect {|
     buffers.write=0 buffers.read=0 buffers.consume=0
-    connection.feed=237 connection.read_out=4
+    connection.feed=165 connection.read_out=0
     |}]
