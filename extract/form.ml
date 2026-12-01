@@ -68,9 +68,5 @@ let int ?max_bytes name ctx =
 let int_opt ?max_bytes name ctx =
   match string_opt ?max_bytes name ctx with
   | Error e -> Error e
-  | Ok None -> Ok None
-  | Ok (Some raw) ->
-    (match Internal.parse_int ~source:"form" name raw with
-     | Ok n -> Ok (Some n)
-     | Error e -> Error e)
+  | Ok raw -> Internal.parse_int_opt ~source:"form" name raw
 ;;

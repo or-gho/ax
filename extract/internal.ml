@@ -112,3 +112,11 @@ let parse_int ~source name raw =
   | Ok n -> Ok n
   | Error () -> Error (Extractor.Invalid_format { source; name; expected = "int"; raw })
 ;;
+
+let parse_int_opt ~source name = function
+  | None -> Ok None
+  | Some raw ->
+    (match parse_int ~source name raw with
+     | Ok n -> Ok (Some n)
+     | Error e -> Error e)
+;;

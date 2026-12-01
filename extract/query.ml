@@ -35,9 +35,5 @@ let int name ctx =
 let int_opt name ctx =
   match string_opt name ctx with
   | Error e -> Error e
-  | Ok None -> Ok None
-  | Ok (Some raw) ->
-    (match Internal.parse_int ~source:"query" name raw with
-     | Ok n -> Ok (Some n)
-     | Error e -> Error e)
+  | Ok raw -> Internal.parse_int_opt ~source:"query" name raw
 ;;

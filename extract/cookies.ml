@@ -26,3 +26,15 @@ let string_opt name ctx =
   | Error e -> Error e
   | Ok ps -> Ok (Internal.find name ps)
 ;;
+
+let int name ctx =
+  match string name ctx with
+  | Error e -> Error e
+  | Ok raw -> Internal.parse_int ~source:"cookies" name raw
+;;
+
+let int_opt name ctx =
+  match string_opt name ctx with
+  | Error e -> Error e
+  | Ok raw -> Internal.parse_int_opt ~source:"cookies" name raw
+;;

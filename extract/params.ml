@@ -13,12 +13,7 @@ let int name ctx =
 ;;
 
 let int_opt name ctx =
-  match Ax_core.Context.param ctx name with
-  | None -> Ok None
-  | Some raw ->
-    (match Internal.parse_int ~source:"params" name raw with
-     | Ok n -> Ok (Some n)
-     | Error e -> Error e)
+  Internal.parse_int_opt ~source:"params" name (Ax_core.Context.param ctx name)
 ;;
 
 let is_hex c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')

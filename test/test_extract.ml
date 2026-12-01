@@ -52,6 +52,7 @@ let show_opt f =
 ;;
 
 let show_opt_str = show_opt (fun s -> s)
+let show_opt_int = show_opt string_of_int
 
 (* ---------- snapshot tests ---------- *)
 
@@ -208,6 +209,45 @@ let%expect_test "cookie extraction parses Cookie header" =
     no cookie header: Error(Missing_field(cookies,session))
     pct decoded: Error(Invalid_format(cookies,b,percent-encoded," b=%ZZ"))
     pct malformed: Error(Invalid_format(cookies,b,percent-encoded," b=%ZZ"))
+    |}]
+;;
+
+let%expect_test "cookie int and int_opt extraction" =
+  let ctx =
+    mk_ctx
+      Method.Get
+      "/"
+      ""
+      (headers [ "cookie", "pos=42; neg=-7; zero=0; empty=; bad=xyz" ])
+      Body.empty
+      Ax_router.Params.empty
+  in
+  Printf.printf "int pos: %s\n" (show_int (Ax_extract.Cookies.int "pos" ctx));
+  Printf.printf "int neg: %s\n" (show_int (Ax_extract.Cookies.int "neg" ctx));
+  Printf.printf "int zero: %s\n" (show_int (Ax_extract.Cookies.int "zero" ctx));
+  Printf.printf "int missing: %s\n" (show_int (Ax_extract.Cookies.int "nope" ctx));
+  Printf.printf "int empty: %s\n" (show_int (Ax_extract.Cookies.int "empty" ctx));
+  Printf.printf "int bad: %s\n" (show_int (Ax_extract.Cookies.int "bad" ctx));
+  Printf.printf "int_opt pos: %s\n" (show_opt_int (Ax_extract.Cookies.int_opt "pos" ctx));
+  Printf.printf
+    "int_opt missing: %s\n"
+    (show_opt_int (Ax_extract.Cookies.int_opt "nope" ctx));
+  Printf.printf
+    "int_opt empty: %s\n"
+    (show_opt_int (Ax_extract.Cookies.int_opt "empty" ctx));
+  Printf.printf "int_opt bad: %s\n" (show_opt_int (Ax_extract.Cookies.int_opt "bad" ctx));
+  [%expect
+    {|
+    int pos: Ok(42)
+    int neg: Ok(-7)
+    int zero: Ok(0)
+    int missing: Error(Missing_field(cookies,nope))
+    int empty: Error(Invalid_format(cookies,empty,int,""))
+    int bad: Error(Invalid_format(cookies,bad,int,"xyz"))
+    int_opt pos: Ok(Some 42)
+    int_opt missing: Ok(None)
+    int_opt empty: Error(Invalid_format(cookies,empty,int,""))
+    int_opt bad: Error(Invalid_format(cookies,bad,int,"xyz"))
     |}]
 ;;
 
@@ -374,11 +414,30 @@ let check_cookie_roundtrip pairs =
   true
 ;;
 
+let check_cookie_int n =
+  let c = Cookie.session "n" (string_of_int n) in
+  let ctx =
+    mk_ctx
+      Method.Get
+      "/"
+      ""
+      (headers [ "cookie", Cookie.name c ^ "=" ^ Cookie.value c ])
+      Body.empty
+      Ax_router.Params.empty
+  in
+  (match Ax_extract.Cookies.int "n" ctx with
+   | Ok v -> assert (v = n)
+   | Error _ -> assert false);
+  true
+;;
+
 let%expect_test "query and cookie round-trip properties" =
   QCheck.Test.check_exn
     (QCheck.Test.make ~name:"query round-trip" gen_pairs check_query_roundtrip);
   QCheck.Test.check_exn
     (QCheck.Test.make ~name:"cookie round-trip" gen_pairs check_cookie_roundtrip);
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"cookie int round-trip" QCheck.int check_cookie_int);
   [%expect {| |}]
 ;;
 
