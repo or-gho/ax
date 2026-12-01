@@ -13,7 +13,7 @@ Listening or server lifecycle, socket I/O, HTTP parsing, or a router implementat
 User route and middleware registrations → an application value ready for dispatch and top-level server wiring.
 
 ## Depends on / Depended on by
-Depends on: `types/`, `core/handler/`, `core/middleware/`, router interface. Depended on by: `core/dispatch/`, `myframework/`.
+Depends on: `types/`, `core/handler/`, `core/middleware/`, router interface. Depended on by: `core/dispatch/`, `lib/` (`ax`).
 
 ## Invariants
 - Registered handlers obey one consistent handler contract.

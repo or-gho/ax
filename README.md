@@ -18,7 +18,7 @@ bytes in → io → http1 (parse) → core (middleware → router → handler) �
 1. `http1` knows nothing about sockets or routing.
 2. `core` knows nothing about sockets or wire formats.
 3. `io` knows nothing about routing or middleware.
-4. Only the top-level `myframework` library wires `io` and `core` together.
+4. Only the top-level `ax` (`lib/`) library wires `io` and `core` together.
 
 ### Level 1: What Each Box Does
 
@@ -30,7 +30,7 @@ bytes in → io → http1 (parse) → core (middleware → router → handler) �
 | **`router/`** | Maps (method, path) to a handler plus extracted path params; has an interface and one or more implementations | Running handlers or touching headers and bodies | (method, path) → (handler, params) or not-found |
 | **`middleware/`** | Optional wrappers that take a handler and return a handler (cors, logger, auth); compression lives in the optional `ax-compress` package | Depending on each other, or on `io` | handler → handler |
 | **`extract/`** | Typed access to request data: params, query, headers, cookies, JSON body | Routing, or writing responses | `Request` → typed value or error |
-| **`myframework`** (top level) | The public face: re-exports the user-facing API and starts the server by connecting `io` to `core` | Any logic of its own | user config → running server |
+| **`ax` (`lib/`)** (top level) | The public face: re-exports the user-facing API and starts the server by connecting `io` to `core` | Any logic of its own | user config → running server |
 | **`test/`, `bench/`** | Unit and end-to-end tests, benchmarks per box | Shipping with the library | n/a |
 
 ### Dependency Direction
@@ -43,7 +43,7 @@ Arrows mean "depends on":
 - `middleware/` → `core/`, `types/`
 - `http1/` → `types/`
 - `io/` → `http1/`, `core/`, `types/`
-- `myframework/` → `io/`, `core/`, `router/`, `middleware/`, `extract/`, `types/`
+- `lib/` (`ax`) → `io/`, `core/`, `router/`, `middleware/`, `extract/`, `types/`
 
 ### Shared Boundary Types
 
@@ -81,7 +81,7 @@ A box has "descended" once its Children section is filled in. Each child then ge
 | `extract/` | ✅ Complete | `Params`, `Query`, `Headers`, `Cookies`, bounded `Body`, injected-decoder `Json`; `let*` / `let+` / `and+` combinators |
 | `middleware/` | ✅ Complete | `Cors` (preflight 204), `Logger`, `Auth.bearer` |
 | `io/` | ✅ Complete | Listener, per-connection state machine, buffers, timeouts, keep-alive; fixed N-domain worker pool — `SO_REUSEPORT` listeners + `poll(2)` multiplexer per worker (`poll_stub.c`), `?shutdown` drains and joins all domains |
-| `myframework/` | ✅ Complete | Typed `Config.t` validated before bind, `Server.run` wiring `io` → `core`, public API surface |
+| `lib/` (`ax`) | ✅ Complete | Typed `Config.t` validated before bind, `Server.run` wiring `io` → `core`, public API surface |
 | `lib/ax` | ✅ Complete | `Ax` facade re-exporting the whole public API |
 | `ax-compress` (optional) | ✅ Complete | Deflate response compression (`camlzip`); isolated so core `ax` stays dependency-free |
 | `ax-yojson` (optional) | ✅ Complete | `Yojson` body extractor + `Response.json`; `Yojson.Safe.t` never appears in core `ax` |

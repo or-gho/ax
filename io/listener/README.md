@@ -13,7 +13,7 @@ HTTP parsing, routing, request dispatch, or per-connection HTTP state machines.
 Listener configuration → accepted socket handles or platform-level I/O failures.
 
 ## Depends on / Depended on by
-Depends on: platform/runtime socket facilities. Depended on by: `io/connection/`, `io/event_loop/`, `myframework/` through `io/`.
+Depends on: platform/runtime socket facilities. Depended on by: `io/connection/`, `io/event_loop/`, `lib/` (`ax`) through `io/`.
 
 ## Invariants
 - Listener operations do not inspect HTTP bytes.

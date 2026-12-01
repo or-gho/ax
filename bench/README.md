@@ -17,7 +17,7 @@
 **Outputs:** Performance metrics and regression reports
 
 **Depends on:**
-- All framework boxes (`io/`, `http1/`, `core/`, `router/`, `middleware/`, `extract/`, `myframework`)
+- All framework boxes (`io/`, `http1/`, `core/`, `router/`, `middleware/`, `extract/`, `lib/`)
 - Benchmarking framework (e.g., Benchmark, Core_bench, etc.)
 
 **Depended on by:** CI/CD pipeline

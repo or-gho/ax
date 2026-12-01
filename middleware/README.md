@@ -3,7 +3,8 @@
 **Purpose:** Optional independent wrappers that transform handlers to add functionality like CORS, logging, auth.
 
 **Owns:**
-- Concrete middleware wrappers: `cors`, `logger`, `auth`
+- Concrete middleware wrappers: `cors`, `logger`, `auth`, `recover`,
+  `request_id`, `security_headers`, `static`
 - Per-middleware configuration records
 - Documentation of each wrapper's pre-handler and post-handler behavior
 
@@ -23,7 +24,7 @@
 - `types/` (for `Request`, `Response`, `Headers`, `Method`, and `Status`)
 
 **Depended on by:**
-- `myframework/` (public re-export and server wiring)
+- `lib/` (public `ax` facade re-export)
 - User applications through the public `Middleware` API
 
 **Invariants:**
@@ -36,11 +37,13 @@
 - `cors/` - CORS middleware
 - `logger/` - Request logging middleware
 - `auth/` - Authentication middleware
+- `recover/` - unhandled-exception guard (500 safety net)
+- `request_id/` - `X-Request-Id` correlation
+- `security_headers/` - safe default security headers
+- `static/` - hardened directory file server
 
 ```ocaml
 open Ax_types
-module MW = Middleware
-open Core
 
 let headers l =
   match Headers.of_list l with Ok h -> h | Error e -> failwith e
@@ -58,7 +61,7 @@ let () =
       (headers [ ("origin", "https://example.com") ])
       (Body.of_bytes big_body)
   in
-  let ctx = Context.create req (params []) in
+  let ctx = Core.Context.create req (params []) in
   let handler _ctx =
     Response.make
       Status.ok
@@ -66,17 +69,53 @@ let () =
       (Body.of_bytes big_body)
   in
   let corsed =
-    MW.Cors.make
-      ~config:{ MW.Cors.default with allowed_origins = [ "https://example.com" ] }
+    Middleware.Cors.make
+      ~config:{ Middleware.Cors.default with
+                allowed_origins = [ "https://example.com" ] }
       ()
   in
-  let logged = MW.Logger.make ~sink:(fun _ -> ()) () in
+  let logged = Middleware.Logger.make ~sink:(fun _ -> ()) () in
   let app = Core.Middleware.chain [ corsed; logged ] handler in
   let resp = app ctx in
   let opt = function Some s -> s | None -> "<none>" in
   Printf.printf "status=%d cors=%s\n"
     (Status.code (Response.status resp))
     (opt (Headers.get (Response.headers resp) "access-control-allow-origin"))
+```
+
+Production batteries compose the same way — `Recover` outermost so it sees
+handler exceptions, `Request_id` early for correlation, `Security_headers` and
+`Static` decorating responses:
+
+```ocaml
+open Ax_types
+
+let () =
+  let handler _ctx = Response.text "ok" in
+  let app =
+    Core.Middleware.chain
+      [
+        Middleware.Recover.default;
+        Middleware.Request_id.default;
+        Middleware.Security_headers.default;
+        Middleware.Static.serve ~prefix:"/assets" ~root:"/nonexistent-ax-public";
+      ]
+      handler
+  in
+  let req =
+    Request.get "/assets/app.js"
+      ~headers:(Headers.of_list_exn [ ("x-request-id", "req-42") ])
+  in
+  let ctx = Core.Context.create req Router.Params.empty in
+  let resp = app ctx in
+  Printf.printf "status=%d rid=%s nosniff=%s\n"
+    (Status.code (Response.status resp))
+    (match Headers.get (Response.headers resp) "x-request-id" with
+     | Some s -> s
+     | None -> "<none>")
+    (match Headers.get (Response.headers resp) "x-content-type-options" with
+     | Some s -> s
+     | None -> "<none>")
 ```
 
 **Decisions:**

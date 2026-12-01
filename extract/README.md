@@ -25,7 +25,7 @@
 - `types/` (for `Request`, `Headers`, `Body`, and shared error payloads)
 
 **Depended on by:**
-- `myframework/` (public re-export)
+- `lib/` (`ax`) (public re-export)
 - User handlers through the public `Extract` API
 
 **Invariants:**

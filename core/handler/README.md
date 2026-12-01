@@ -13,7 +13,7 @@ Routing, socket I/O, HTTP parsing/serialization, or the middleware composition p
 A per-request context containing the `Request`, matched route parameters, and typed middleware state → a `Response` or handler failure.
 
 ## Depends on / Depended on by
-Depends on: `types/`, `core/context/`. Depended on by: `core/middleware/`, `core/app/`, `core/dispatch/`, `middleware/` libraries, `myframework/`.
+Depends on: `types/`, `core/context/`. Depended on by: `core/middleware/`, `core/app/`, `core/dispatch/`, `middleware/` libraries, `lib/` (`ax`).
 
 ## Invariants
 - User code is invoked only after a route matches.

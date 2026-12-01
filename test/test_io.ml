@@ -6,7 +6,7 @@ open Ax_types
 let mk_app () =
   let app = App.create () in
   let app =
-    App.get "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_bytes "pong")) app
+    App.get "/ping" (fun _ -> Response.make Status.ok Headers.empty (Body.of_string "pong")) app
   in
   let app =
     App.get "/users/:id"
@@ -14,7 +14,7 @@ let mk_app () =
         let id =
           match Context.param ctx "id" with Some s -> s | None -> "?"
         in
-        Response.make Status.ok Headers.empty (Body.of_bytes ("user=" ^ id)))
+        Response.make Status.ok Headers.empty (Body.of_string ("user=" ^ id)))
       app
   in
   app
@@ -426,18 +426,6 @@ let%expect_test "connection stateful command model" =
 
 (* ---------- worker pool: N domains + SO_REUSEPORT + poll ---------- *)
 
-let count_fds () =
-  let dir = Unix.opendir "/proc/self/fd" in
-  let n = ref 0 in
-  (try
-     while true do
-       ignore (Unix.readdir dir);
-       incr n
-     done
-   with End_of_file -> ());
-  Unix.closedir dir;
-  !n
-
 (* Counts only socket fds: the OCaml runtime lazily creates anon-inode fds
    (eventpoll/eventfd/timerfd) on first domain spawn, which would make a raw
    fd delta nondeterministic across test ordering. *)
@@ -539,7 +527,6 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
   let stop = Atomic.make false in
   let cfg = { Io.Server.default with host = "127.0.0.1"; port; workers = 4 } in
   let fds_before = count_socket_fds () in
-  assert (count_fds () > 0);
   let server =
     Thread.create (fun () -> ignore (Io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app)) ()
   in
@@ -552,6 +539,7 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
   Thread.join server;
   (* Worker-domain sockets are released via GC finalisers after domain
      teardown; a full GC makes the fd delta deterministic. *)
+  Gc.full_major ();
   let fds_after = count_socket_fds () in
   Printf.printf "clients_ok=%d/60 socket_fd_delta=%d\n"
     (Array.fold_left (+) 0 oks) (fds_after - fds_before);

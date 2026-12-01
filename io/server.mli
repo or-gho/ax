@@ -37,5 +37,5 @@ val serve : ?shutdown:(unit -> bool) -> config -> Core.App.t -> (unit, Ax_types.
     return [Error (Io _)] before any socket is exposed.
     Phase 1: [tls = Some _] returns [Error (Internal _)].
     Paired airlock: callee asserts config validity and one-response-per-request;
-    caller ([myframework` Server.run]) asserts configuration was validated
+    caller ([`Ax.Server.run`]) asserts configuration was validated
     before calling [serve]. *)

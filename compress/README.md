@@ -10,7 +10,7 @@ response bodies at or above `min_bytes` (default 1024) when the client sends
 are stripped and the status code is preserved.
 
 **Depends on:** `ax_types`, `core`, and `zip` (camlzip). Not depended on by
-`ax`, `middleware`, `myframework`, or any other core box.
+`ax`, `middleware`, or any other core box.
 
 **Usage:**
 
