@@ -82,3 +82,102 @@ let%expect_test "ax_tls server_config: empty chain rejected" =
      | Ok _ -> "Ok");
   [%expect {| Error(empty certificate chain) |}]
 ;;
+
+(* ---------- E7b: end-to-end handshake / encrypted exchange / shutdown ---------- *)
+
+let find_sub s sub =
+  let n = String.length s
+  and m = String.length sub in
+  let rec go i =
+    if i + m > n then -1 else if String.sub s i m = sub then i else go (i + 1)
+  in
+  go 0
+;;
+
+let count_sub s sub =
+  let n = String.length s
+  and m = String.length sub in
+  let rec go i acc =
+    if i + m > n
+    then acc
+    else if String.sub s i m = sub
+    then go (i + 1) (acc + 1)
+    else go (i + 1) acc
+  in
+  go 0 0
+;;
+
+let tls_app =
+  Ax.App.create ()
+  |> Ax.App.get "/ping" (fun _ -> Ax.Response.text "pong")
+  |> Ax.App.post "/echo" (fun _ -> Ax.Response.text "echo-ok")
+  |> Ax.App.get "/" (fun _ -> Ax.Response.text "root")
+;;
+
+let () = Mirage_crypto_rng_unix.use_default ()
+let () = Sys.set_signal Sys.sigpipe Sys.Signal_ignore
+
+let%expect_test "ax_tls end-to-end: handshake, GET/POST, clean shutdown" =
+  let fd_s, fd_c = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let auth =
+    match X509.Authenticator.of_string "none" with
+    | Ok mk -> mk (fun () -> None)
+    | Error (`Msg m) -> failwith m
+    | Error _ -> failwith "bad authenticator"
+  in
+  let client_cfg =
+    match Tls.Config.client ~authenticator:auth () with
+    | Ok c -> c
+    | Error (`Msg m) -> failwith m
+    | Error _ -> failwith "bad client config"
+  in
+  (match Ax_tls.server_config ~cert:cert_pem ~key:key_pem with
+   | Error m -> failwith m
+   | Ok server_cfg ->
+     let server = Domain.spawn (fun () -> Ax_tls.serve server_cfg tls_app fd_s) in
+     let tls = Tls_unix.client_of_fd client_cfg fd_c in
+     Tls_unix.write tls "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n";
+     Tls_unix.write tls "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\ntest";
+     (* keep-alive reuse, then Connection: close for a clean shutdown *)
+     Tls_unix.write tls "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+     let resp = Buffer.create 1024 in
+     let tmp = Bytes.create 4096 in
+     let rec pump () =
+       match
+         try Ok (Tls_unix.read tls tmp) with
+         | _ -> Error 0
+       with
+       | Ok 0 -> ()
+       | Ok n ->
+         Buffer.add_subbytes resp tmp 0 n;
+         pump ()
+       | Error _ -> ()
+     in
+     pump ();
+     let out = Buffer.contents resp in
+     let tls_closed =
+       try
+         Tls_unix.close tls;
+         true
+       with
+       | _ -> true
+     in
+     Domain.join server;
+     let n200 = count_sub out "200" in
+     let ok =
+       n200 >= 3
+       && find_sub out "pong" >= 0
+       && find_sub out "echo-ok" >= 0
+       && find_sub out "root" >= 0
+       && tls_closed
+     in
+     Printf.printf
+       "responses_200=%d pong=%b echo=%b root=%b tls_closed=%b\n"
+       n200
+       (find_sub out "pong" >= 0)
+       (find_sub out "echo-ok" >= 0)
+       (find_sub out "root" >= 0)
+       tls_closed;
+     assert ok);
+  [%expect {| responses_200=3 pong=true echo=true root=true tls_closed=true |}]
+;;

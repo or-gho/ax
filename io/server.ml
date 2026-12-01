@@ -304,13 +304,69 @@ let drain_step conns drain_deadline =
   Hashtbl.length conns = 0 || Unix.gettimeofday () > !drain_deadline
 ;;
 
+(* Services every connection flagged in [poll_ev]: reads pending input,
+   drains pending output, and closes dead/finished connections. *)
+let service_events conns poll_fds poll_ev n_conns =
+  for j = 1 to n_conns do
+    let rev = poll_ev.(j) in
+    match Hashtbl.find_opt conns poll_fds.(j) with
+    | None -> ()
+    | Some kfd ->
+      let want_pump = Connection.want_pump kfd.c in
+      if rev <> 0 || want_pump
+      then (
+        let hup = rev land (Poll.err lor Poll.nval lor Poll.hup) <> 0 in
+        let alive =
+          (if rev land Poll.in_ <> 0 then service_read kfd else true)
+          && if rev land Poll.out <> 0 || want_pump then drain_conn kfd else true
+        in
+        if
+          (hup && rev land Poll.in_ = 0)
+          || (not alive)
+          || Connection.state kfd.c = Connection.Closed
+        then close_conn conns kfd)
+  done
+;;
+
+(* One poll-and-dispatch tick: computes the next deadline-bounded wait,
+   polls listener + connections, accepts (or discards while draining), and
+   services ready connections. *)
+let step_once cfg listen_fd conns draining app =
+  let now = Unix.gettimeofday () in
+  let pollto = ref 250 in
+  Hashtbl.iter
+    (fun _ kfd ->
+       let last, to_ms = conn_timeouts cfg kfd in
+       let remain_ms = (last +. (float_of_int to_ms /. 1000.) -. now) *. 1000. in
+       pollto := min !pollto (max 1 (int_of_float remain_ms));
+       (* Active streams must be re-polled promptly even with no socket
+         input: a generator yielding [Some ""] pauses pumping until the
+         next [read_out], so cap the idle wait at 25 ms. *)
+       if Connection.want_pump kfd.c then pollto := min !pollto 25)
+    conns;
+  let n_conns = Hashtbl.length conns in
+  let poll_fds = Array.make (n_conns + 1) listen_fd in
+  let poll_ev = Array.make (n_conns + 1) 0 in
+  poll_ev.(0) <- Poll.in_;
+  let i = ref 1 in
+  Hashtbl.iter
+    (fun fd kfd ->
+       poll_fds.(!i) <- fd;
+       poll_ev.(!i) <- (Poll.in_ lor if kfd.olen > 0 then Poll.out else 0);
+       incr i)
+    conns;
+  let _ready = c_poll poll_fds poll_ev !pollto in
+  if poll_ev.(0) land Poll.in_ <> 0
+  then if !draining then discard_pending listen_fd else accept_all listen_fd cfg app conns;
+  service_events conns poll_fds poll_ev n_conns
+;;
+
 let worker_loop listen_fd cfg app shutdown =
   let conns = Hashtbl.create 64 in
   let stop = ref false in
   let draining = ref false in
   let drain_deadline = ref 0.0 in
   while not !stop do
-    let now = Unix.gettimeofday () in
     if (not !draining) && shutdown ()
     then (
       draining := true;
@@ -318,53 +374,7 @@ let worker_loop listen_fd cfg app shutdown =
     if !draining && Hashtbl.length conns = 0
     then stop := true
     else (
-      let pollto = ref 250 in
-      Hashtbl.iter
-        (fun _ kfd ->
-           let last, to_ms = conn_timeouts cfg kfd in
-           let remain_ms = (last +. (float_of_int to_ms /. 1000.) -. now) *. 1000. in
-           pollto := min !pollto (max 1 (int_of_float remain_ms));
-           (* Active streams must be re-polled promptly even with no socket
-             input: a generator yielding [Some ""] pauses pumping until the
-             next [read_out], so cap the idle wait at 25 ms. *)
-           if Connection.want_pump kfd.c then pollto := min !pollto 25)
-        conns;
-      let n_conns = Hashtbl.length conns in
-      let poll_fds = Array.make (n_conns + 1) listen_fd in
-      let poll_ev = Array.make (n_conns + 1) 0 in
-      poll_ev.(0) <- Poll.in_;
-      let i = ref 1 in
-      Hashtbl.iter
-        (fun fd kfd ->
-           poll_fds.(!i) <- fd;
-           poll_ev.(!i) <- (Poll.in_ lor if kfd.olen > 0 then Poll.out else 0);
-           incr i)
-        conns;
-      let _ready = c_poll poll_fds poll_ev !pollto in
-      if poll_ev.(0) land Poll.in_ <> 0
-      then
-        if !draining
-        then discard_pending listen_fd
-        else accept_all listen_fd cfg app conns;
-      for j = 1 to n_conns do
-        let rev = poll_ev.(j) in
-        match Hashtbl.find_opt conns poll_fds.(j) with
-        | None -> ()
-        | Some kfd ->
-          let want_pump = Connection.want_pump kfd.c in
-          if rev <> 0 || want_pump
-          then (
-            let hup = rev land (Poll.err lor Poll.nval lor Poll.hup) <> 0 in
-            let alive =
-              (if rev land Poll.in_ <> 0 then service_read kfd else true)
-              && if rev land Poll.out <> 0 || want_pump then drain_conn kfd else true
-            in
-            if
-              (hup && rev land Poll.in_ = 0)
-              || (not alive)
-              || Connection.state kfd.c = Connection.Closed
-            then close_conn conns kfd)
-      done;
+      step_once cfg listen_fd conns draining app;
       sweep_expired cfg conns;
       (* graceful drain: close connections that went idle, and stop once
          nothing is in flight or the grace deadline has passed. *)

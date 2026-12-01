@@ -6,6 +6,10 @@ open Ax
 
 let () = Mirage_crypto_rng_unix.use_default ()
 
+(* [let@] is [( @@ )]: [let@ () = acquire in body] runs [body] under the
+   resource guard, e.g. [Mutex.protect lock]. *)
+let ( let@ ) = ( @@ )
+
 (* ---------- demo state ---------- *)
 
 let users = [ "ada", "s3cret"; "grace", "hunter2" ]
@@ -20,34 +24,55 @@ let session_secret =
 let user_key : string Context.key = Context.create_key "example09_user"
 
 let add_task_row title =
-  Mutex.lock tasks_m;
+  let@ () = Mutex.protect tasks_m in
   let id = Atomic.fetch_and_add next_task 1 in
   tasks_data := (id, title) :: !tasks_data;
-  Mutex.unlock tasks_m;
   id
 ;;
 
+let escape_html s =
+  let b = Buffer.create (String.length s) in
+  String.iter
+    (function
+      | '&' -> Buffer.add_string b "&amp;"
+      | '<' -> Buffer.add_string b "&lt;"
+      | '>' -> Buffer.add_string b "&gt;"
+      | '"' -> Buffer.add_string b "&quot;"
+      | '\'' -> Buffer.add_string b "&#39;"
+      | c -> Buffer.add_char b c)
+    s;
+  Buffer.contents b
+;;
+
 let task_items () =
-  Mutex.lock tasks_m;
-  let items = !tasks_data in
-  Mutex.unlock tasks_m;
+  let items =
+    let@ () = Mutex.protect tasks_m in
+    !tasks_data
+  in
   String.concat
     ""
     (List.map
        (fun (id, title) ->
-          "<li><a href=\"/app/tasks/" ^ string_of_int id ^ "\">" ^ title ^ "</a></li>")
+          "<li><a href=\"/app/tasks/"
+          ^ string_of_int id
+          ^ "\">"
+          ^ escape_html title
+          ^ "</a></li>")
        (List.rev items))
 ;;
 
 let find_task id =
-  Mutex.lock tasks_m;
-  let r = List.assoc_opt id !tasks_data in
-  Mutex.unlock tasks_m;
-  r
+  let@ () = Mutex.protect tasks_m in
+  List.assoc_opt id !tasks_data
 ;;
 
 let page title body =
-  "<!doctype html><title>" ^ title ^ "</title><h1>" ^ title ^ "</h1>" ^ body
+  "<!doctype html><title>"
+  ^ escape_html title
+  ^ "</title><h1>"
+  ^ escape_html title
+  ^ "</h1>"
+  ^ body
 ;;
 
 (* ---------- auth ---------- *)
@@ -71,16 +96,19 @@ let require_user ctx =
 
 let login_form =
   Response.html
-    (page "login" "<form method=post action=\"/login\">"
-     ^ "<input name=username> <input name=password type=password> "
-     ^ "<button>sign in</button></form>")
+    (page
+       "login"
+       ("<form method=post action=\"/login\">"
+        ^ "<input name=username> <input name=password type=password> "
+        ^ "<button>sign in</button></form>"))
 ;;
 
 let login ctx =
-  let open Extract in
   Extract.handle
-    (( let* ) (Form.string "username") (fun user ->
-       ( let+ ) (Form.string "password") (fun pass -> user, pass)))
+    Extract.(
+      let+ user = Form.string "username"
+      and+ pass = Form.string "password" in
+      user, pass)
     (fun (user, pass) _ ->
        match List.assoc_opt user users with
        | Some p when p = pass ->
@@ -101,7 +129,7 @@ let board ctx =
       (page
          "tasks"
          ("<p>hello "
-          ^ user
+          ^ escape_html user
           ^ "</p><ul>"
           ^ task_items ()
           ^ "</ul><form method=post action=\"/app/tasks\">"
@@ -113,9 +141,8 @@ let add_task ctx =
   match require_user ctx with
   | Error resp -> resp
   | Ok _ ->
-    let open Extract in
     Extract.handle
-      (Form.string "title")
+      Extract.(Form.string "title")
       (fun title _ ->
          ignore (add_task_row title);
          Response.redirect "/app")
@@ -123,16 +150,21 @@ let add_task ctx =
 ;;
 
 let task_detail ctx =
-  let open Extract in
   Extract.handle
-    (( and+ ) (Params.int "id") (Query.string_opt "edit"))
-    (fun (id, _) _ ->
+    Extract.(
+      let+ id = Params.int "id"
+      and+ _edit = Query.string_opt "edit" in
+      id)
+    (fun id _ ->
        match require_user ctx with
        | Error resp -> resp
        | Ok user ->
          (match find_task id with
           | Some title ->
-            Response.html (page "task" ("<p>" ^ title ^ "</p><p>for " ^ user ^ "</p>"))
+            Response.html
+              (page
+                 "task"
+                 ("<p>" ^ escape_html title ^ "</p><p>for " ^ escape_html user ^ "</p>"))
           | None -> Response.text ~status:Status.not_found "no such task"))
     ctx
 ;;
@@ -141,9 +173,12 @@ let events ctx =
   match require_user ctx with
   | Error resp -> resp
   | Ok _ ->
-    Mutex.lock tasks_m;
-    let items = !tasks_data in
-    Mutex.unlock tasks_m;
+    let items =
+      let@ () = Mutex.protect tasks_m in
+      !tasks_data
+    in
+    (* [Sse.event] splits multi-line data into consecutive [data:] fields and
+       rejects CR/LF/NUL in [event]/[id], so titles cannot break the frame. *)
     Response.sse
       (List.to_seq
          (Sse.event ~event:"ready" "connected"
@@ -189,8 +224,7 @@ let find_sub s sub =
 
 let status_of resp = Status.code (Response.status resp)
 
-let test () =
-  let client = Ax.Test.client app in
+let test_login client =
   let login_get = Ax.Test.get client "/login" in
   assert (status_of login_get = 200);
   let csrf = List.assoc "csrf_token" (Ax.Test.cookies client) in
@@ -204,13 +238,36 @@ let test () =
   in
   assert (status_of login_resp = 302);
   assert (List.mem_assoc "ax_session" (Ax.Test.cookies client));
+  hdrs
+;;
+
+let test_board client hdrs =
   let add =
     Ax.Test.post_form ~headers:hdrs client "/app/tasks" [ "title", "write docs" ]
   in
   assert (status_of add = 302);
+  (* XSS: markup in a task title must be escaped in the rendered board. *)
+  let xss =
+    Ax.Test.post_form
+      ~headers:hdrs
+      client
+      "/app/tasks"
+      [ "title", "<script>alert(1)</script>" ]
+  in
+  assert (status_of xss = 302);
   let board_resp = Ax.Test.get client "/app" in
   assert (status_of board_resp = 200);
-  assert (find_sub (Body.contents (Response.body board_resp)) "write docs" >= 0);
+  let html = Body.contents (Response.body board_resp) in
+  assert (find_sub html "write docs" >= 0);
+  assert (find_sub html "&lt;script&gt;alert(1)&lt;/script&gt;" >= 0);
+  assert (find_sub html "<script>alert(1)</script>" < 0);
+  (* detail route exercises the [and+] extractor pair *)
+  let detail = Ax.Test.get client "/app/tasks/1" in
+  assert (status_of detail = 200);
+  assert (find_sub (Body.contents (Response.body detail)) "write docs" >= 0)
+;;
+
+let test_events_and_logout client hdrs =
   let ev = Ax.Test.get client "/app/events" in
   assert (status_of ev = 200);
   let ct = Headers.get (Response.headers ev) "content-type" in
@@ -221,7 +278,14 @@ let test () =
   let out = Ax.Test.post_form ~headers:hdrs client "/logout" [] in
   assert (status_of out = 200);
   let after = Ax.Test.get client "/app" in
-  assert (status_of after = 401);
+  assert (status_of after = 401)
+;;
+
+let test () =
+  let client = Ax.Test.client app in
+  let hdrs = test_login client in
+  test_board client hdrs;
+  test_events_and_logout client hdrs;
   print_endline "example09 --test: all assertions passed"
 ;;
 
