@@ -8,50 +8,133 @@ type state =
   | Closing
   | Closed
 
-type stream = {
-  pull : unit -> string option;
-  mode : [ `Chunked | `Close_delimited ];
-  pending : string Queue.t;
-  mutable yields : int;
-}
+type stream =
+  { pull : unit -> string option
+  ; mode : [ `Chunked | `Close_delimited ]
+  ; pending : string Queue.t
+  ; mutable yields : int
+  }
 
-type t = {
-  app : Ax_core.App.t;
-  limits : Ax_http1.Limits.t;
-  mutable parser : Ax_http1.Request_parser.t;
-  inbuf : Buffers.t;
-  outbuf : Buffers.t;
-  scratch : bytes;
-  mutable st : state;
-  mutable closing : bool;
-  mutable first_error : Ax_types.Error.t option;
-  mutable stream : stream option;
-}
+(* Pending output slices are stored as parallel arrays — a window into an
+   immutable [bytes] block. String payloads enter via
+   [Bytes.unsafe_of_string]: the bytes are only ever read
+   (blit/writev), never written through. Parallel arrays keep enqueue and
+   the vectored view allocation-free. *)
+type ring =
+  { mutable d : bytes array
+  ; mutable o : int array
+  ; mutable l : int array
+  ; mutable head : int
+  ; mutable cnt : int
+  }
+
+let ring_create cap =
+  { d = Array.make cap Bytes.empty
+  ; o = Array.make cap 0
+  ; l = Array.make cap 0
+  ; head = 0
+  ; cnt = 0
+  }
+;;
+
+let ring_grow r =
+  let ncap = Array.length r.d * 2 in
+  let nd = Array.make ncap Bytes.empty in
+  let no = Array.make ncap 0 in
+  let nl = Array.make ncap 0 in
+  for i = 0 to r.cnt - 1 do
+    let j = (r.head + i) mod Array.length r.d in
+    nd.(i) <- r.d.(j);
+    no.(i) <- r.o.(j);
+    nl.(i) <- r.l.(j)
+  done;
+  r.d <- nd;
+  r.o <- no;
+  r.l <- nl;
+  r.head <- 0
+;;
+
+let ring_push r data off len =
+  if r.cnt = Array.length r.d then ring_grow r;
+  let i = (r.head + r.cnt) mod Array.length r.d in
+  r.d.(i) <- data;
+  r.o.(i) <- off;
+  r.l.(i) <- len;
+  r.cnt <- r.cnt + 1
+;;
+
+let ring_idx r i = (r.head + i) mod Array.length r.d
+
+let ring_pop r =
+  r.head <- (r.head + 1) mod Array.length r.d;
+  r.cnt <- r.cnt - 1
+;;
+
+(* Reusable flat arrays the vectored socket writer consumes: filled by
+   [pending_writev], passed to [Writev.writev_arrays]. Fixed size per
+   connection — no per-flush allocation. *)
+type writev_view =
+  { wv_d : bytes array
+  ; wv_o : int array
+  ; wv_l : int array
+  }
+
+let writev_cap = 64
+
+type t =
+  { app : Ax_core.App.t
+  ; limits : Ax_http1.Limits.t
+  ; mutable parser : Ax_http1.Request_parser.t
+  ; inbuf : Buffers.t
+  ; mutable out : ring
+  ; wv : writev_view
+  ; mutable out_len : int
+  ; scratch : bytes
+  ; mutable st : state
+  ; mutable closing : bool
+  ; mutable first_error : Ax_types.Error.t option
+  ; mutable stream : stream option
+  }
 
 let scratch_size = 16384
 
-(* Bounded backpressure: pumping stops once the output buffer passes the
+(* Bounded backpressure: pumping stops once pending output passes the
    high-water mark; every emitted frame is <= [piece_max] bytes, and below
-   the mark at least [capacity - high_water] (> piece_max) bytes are
-   writable, so each [write_all] below is always a full write. *)
+   the mark at least [max_pending - high_water] (> piece_max) bytes are
+   accepted, so each enqueue below always fits. *)
 let stream_high_water = 192 * 1024
 let piece_max = 32 * 1024
 let max_yields = 1024
 
+(* Hard cap on queued output across all responses on one connection:
+   prevents unbounded memory growth from pipelined requests or a fast
+   generator. Exceeding it fails the connection cleanly. *)
+let max_pending = 8 * 1024 * 1024
+
 let create ?limits app =
-  let lim = match limits with Some l -> l | None -> Ax_http1.Limits.default in
-  {
-    app;
-    limits = lim;
-    parser = Ax_http1.Request_parser.create ~limits:lim ();
-    inbuf = Buffers.create 65536;
-    outbuf = Buffers.create 262144;
-    scratch = Bytes.create scratch_size;
-    st = Reading_head;
-    closing = false;
-    first_error = None;
-    stream = None;
+  let lim =
+    match limits with
+    | Some l -> l
+    | None -> Ax_http1.Limits.default
+  in
+  { app
+  ; limits = lim
+  ; parser = Ax_http1.Request_parser.create ~limits:lim ()
+  ; inbuf = Buffers.create 65536
+  ; out = ring_create 16
+  ; wv =
+      { wv_d = Array.make writev_cap Bytes.empty
+      ; wv_o = Array.make writev_cap 0
+      ; wv_l = Array.make writev_cap 0
+      }
+  ; out_len = 0
+  ; scratch = Bytes.create scratch_size
+  ; st = Reading_head
+  ; closing = false
+  ; first_error = None
+  ; stream = None
   }
+;;
 
 let state c = c.st
 let error c = c.first_error
@@ -62,55 +145,173 @@ let in_flight c =
   | Reading_head | Keep_alive | Closing | Closed -> false
 ;;
 
-let readable c = Buffers.length c.outbuf
+let readable c = c.out_len
 let want_pump c = c.stream <> None
+let ascii_lower c = if c >= 'A' && c <= 'Z' then Char.chr (Char.code c + 32) else c
 
-let conn_tokens req =
-  match
-    Ax_types.Headers.get (Ax_types.Request.headers req) "connection"
-  with
-  | None -> []
-  | Some v ->
-    String.split_on_char ',' v
-    |> List.map (fun s ->
-           let s = String.trim s in
-           String.lowercase_ascii s)
+(* Zero-alloc case-insensitive token membership for comma-separated header
+   values like Connection. [want] must already be lowercase. *)
+let rec skip_ows v i n =
+  if i < n && (v.[i] = ' ' || v.[i] = '\t') then skip_ows v (i + 1) n else i
+;;
+
+let rec token_comma_end v i n =
+  if i < n && v.[i] <> ',' then token_comma_end v (i + 1) n else i
+;;
+
+let rec trim_ows_end v s e =
+  if e > s && (v.[e - 1] = ' ' || v.[e - 1] = '\t') then trim_ows_end v s (e - 1) else e
+;;
+
+let token_eq v s e want =
+  let w = String.length want in
+  e - s = w
+  &&
+  let rec go k = k >= w || (ascii_lower v.[s + k] = want.[k] && go (k + 1)) in
+  go 0
+;;
+
+let ci_token_mem v want =
+  let n = String.length v in
+  let rec scan i =
+    if i >= n
+    then false
+    else (
+      let s = skip_ows v i n in
+      let e = trim_ows_end v s (token_comma_end v s n) in
+      token_eq v s e want || (e < n && scan (e + 1)))
+  in
+  scan 0
+;;
+
+let conn_value req = Ax_types.Headers.get (Ax_types.Request.headers req) "connection"
 
 let keep_alive req =
-  let toks = conn_tokens req in
   match Ax_types.Request.version req with
-  | Ax_types.Version.Http11 -> not (List.mem "close" toks)
-  | Ax_types.Version.Http10 -> List.mem "keep-alive" toks
+  | Ax_types.Version.Http11 ->
+    (match conn_value req with
+     | None -> true
+     | Some v -> not (ci_token_mem v "close"))
+  | Ax_types.Version.Http10 ->
+    (match conn_value req with
+     | None -> false
+     | Some v -> ci_token_mem v "keep-alive")
+;;
 
-let write_all c s =
-  let b = Bytes.of_string s in
-  let n = Buffers.write c.outbuf b ~off:0 ~len:(Bytes.length b) in
-  assert (n = Bytes.length b)
+(* Enqueues [len] bytes of [data] starting at [off] as a pending slice.
+   Returns [false] (and fails the connection) when the pending cap is
+   exceeded; callers treat that like any other terminal error. *)
+let enqueue_slice c data off len =
+  if len <= 0
+  then true
+  else if c.out_len + len > max_pending
+  then (
+    if c.first_error = None
+    then
+      c.first_error
+      <- Some (Ax_types.Error.Internal { message = "output buffer overflow" });
+    c.closing <- true;
+    c.st <- Closing;
+    false)
+  else (
+    ring_push c.out data off len;
+    c.out_len <- c.out_len + len;
+    true)
+;;
 
-let serialize_into_out c resp =
-  (* Fast path: emit straight into the 16 KiB scratch slice — no intermediate
-     [Bytes.create]. On [Error] the body was NOT consumed (serialize_into
-     takes it only after a successful emit), so the exact-size [serialize]
-     fallback still works for oversized responses. *)
-  match
-    Ax_http1.Response_serializer.serialize_into resp ~buf:c.scratch ~off:0
-      ~len:scratch_size
-  with
-  | Ok n -> ignore (Buffers.write c.outbuf c.scratch ~off:0 ~len:n)
-  | Error _ ->
-    match Ax_http1.Response_serializer.serialize resp with
-    | Ok bytes ->
-      ignore (Buffers.write c.outbuf bytes ~off:0 ~len:(Bytes.length bytes))
-    | Error e ->
-      if c.first_error = None then c.first_error <- Some e;
-      c.closing <- true
+let enqueue_string c s = enqueue_slice c (Bytes.unsafe_of_string s) 0 (String.length s)
+let enqueue_bytes c b = enqueue_slice c b 0 (Bytes.length b)
+
+let output_overflow c =
+  if c.first_error = None
+  then
+    c.first_error <- Some (Ax_types.Error.Internal { message = "output buffer overflow" });
+  c.closing <- true
+;;
+
+(* Case-insensitive ASCII prefix match of lowercase literal [s] against
+   [bytes[i..i+len)]; false when out of range. Top-level recursion keeps
+   the serialized-head scan allocation-free. *)
+let rec ci_go bytes i s k n =
+  k >= n || (ascii_lower (Bytes.get bytes (i + k)) = s.[k] && ci_go bytes i s (k + 1) n)
+;;
+
+let ci_prefix bytes i s =
+  let n = String.length s in
+  i + n <= Bytes.length bytes && ci_go bytes i s 0 n
+;;
+
+(* Zero-alloc scan of the serialized head for a "Date:" header line
+   (case-insensitive, anchored at a line start). Equivalent to
+   [Headers.mem headers "date"] but avoids per-field lowercase copies. *)
+let rec head_scan bytes h i ls =
+  if i >= h
+  then false
+  else if ls && i + 5 <= h && ci_prefix bytes i "date:"
+  then true
+  else head_scan bytes h (i + 1) (Bytes.get bytes i = '\n')
+;;
+
+let head_has_date bytes h = head_scan bytes h 0 true
+
+(* Locates the "\r\n\r\n" head terminator; -1 when absent. Tail-recursive,
+   allocation-free. *)
+let rec find_head_go bytes total i =
+  if i + 3 >= total
+  then -1
+  else if
+    Bytes.get bytes i = '\r'
+    && Bytes.get bytes (i + 1) = '\n'
+    && Bytes.get bytes (i + 2) = '\r'
+    && Bytes.get bytes (i + 3) = '\n'
+  then i
+  else find_head_go bytes total (i + 1)
+;;
+
+let find_head_end bytes total = find_head_go bytes total 0
+
+(* Splits a serialized response (head ++ body, head ending "\r\n\r\n")
+   into zero-copy pending slices, splicing the cached [Date:] line when
+   the response does not already carry one. *)
+let enqueue_serialized c resp =
+  match Ax_http1.Response_serializer.serialize resp with
+  | Error e ->
+    if c.first_error = None then c.first_error <- Some e;
+    c.closing <- true
+  | Ok bytes ->
+    let total = Bytes.length bytes in
+    if c.out_len + total > max_pending
+    then output_overflow c
+    else (
+      let h = find_head_end bytes total in
+      if h < 0
+      then (
+        (* Defensive: serializer contract guarantees the terminator. *)
+        if c.first_error = None
+        then
+          c.first_error
+          <- Some (Ax_types.Error.Internal { message = "malformed serialized response" });
+        c.closing <- true)
+      else if
+        head_has_date bytes h || Ax_types.Response.version resp <> Ax_types.Version.Http11
+      then ignore (enqueue_bytes c bytes)
+      else (
+        (* head[0..h+2) keeps the first CRLF of the terminator; the cached
+           "Date: ...\r\n\r\n" suffix completes the head; body follows. *)
+        let date = Date_cache.current_header_suffix () in
+        let date_b = Bytes.unsafe_of_string date in
+        ignore (enqueue_slice c bytes 0 (h + 2));
+        ignore (enqueue_slice c date_b 0 (String.length date));
+        ignore (enqueue_slice c bytes (h + 4) (total - h - 4))))
+;;
 
 (* Splits [payload] into <= [piece_max] frames: [encode_chunk]-framed for
    [`Chunked], raw slices for [`Close_delimited]. *)
-let enqueue_payload s payload =
+let enqueue_payload c s payload =
   let len = String.length payload in
   let rec go off =
-    if off < len then begin
+    if off < len
+    then (
       let n = min piece_max (len - off) in
       let piece = String.sub payload off n in
       let frame =
@@ -118,64 +319,73 @@ let enqueue_payload s payload =
         | `Chunked -> Ax_http1.Response_serializer.encode_chunk piece
         | `Close_delimited -> piece
       in
-      Queue.add frame s.pending;
-      go (off + n)
-    end
+      ignore (enqueue_string c frame);
+      go (off + n))
   in
   go 0
+;;
 
 let stream_fail c s e =
   (* A raising generator truncates the stream: no [final_chunk], so clients
      see an aborted body instead of a false clean EOF. *)
-  if c.first_error = None then
-    c.first_error <-
-      Some
-        (Ax_types.Error.Internal
-           { message = "stream body raised: " ^ Printexc.to_string e });
+  if c.first_error = None
+  then
+    c.first_error
+    <- Some
+         (Ax_types.Error.Internal
+            { message = "stream body raised: " ^ Printexc.to_string e });
   c.stream <- None;
   c.closing <- true;
   c.st <- Closing
+;;
 
 let finish_stream c s =
   (match s.mode with
-   | `Chunked -> write_all c Ax_http1.Response_serializer.final_chunk
+   | `Chunked -> ignore (enqueue_string c Ax_http1.Response_serializer.final_chunk)
    | `Close_delimited -> c.closing <- true);
   c.stream <- None;
   c.st <- Writing
+;;
 
 let next_frame c s =
-  if not (Queue.is_empty s.pending) then `Data (Queue.pop s.pending)
-  else
-    match (try Ok (s.pull ()) with e -> Error e) with
+  if not (Queue.is_empty s.pending)
+  then `Data (Queue.pop s.pending)
+  else (
+    match
+      try Ok (s.pull ()) with
+      | e -> Error e
+    with
     | Error e -> `Fail e
     | Ok None -> `Eof
     | Ok (Some "") ->
       s.yields <- s.yields + 1;
-      if s.yields >= max_yields then begin
+      if s.yields >= max_yields
+      then (
         s.yields <- 0;
-        `Blocked
-      end
+        `Blocked)
       else `Retry
     | Ok (Some payload) ->
       s.yields <- 0;
-      enqueue_payload s payload;
-      `Retry
+      enqueue_payload c s payload;
+      `Retry)
+;;
 
-let pump_stream c =
+let rec pump_stream c =
   match c.stream with
   | None -> ()
   | Some s ->
-    let rec loop () =
-      if Buffers.length c.outbuf >= stream_high_water then ()
-      else
-        match next_frame c s with
-        | `Data bytes -> write_all c bytes; loop ()
-        | `Retry -> loop ()
-        | `Blocked -> ()
-        | `Eof -> finish_stream c s
-        | `Fail e -> stream_fail c s e
-    in
-    loop ()
+    if c.out_len >= stream_high_water
+    then ()
+    else (
+      match next_frame c s with
+      | `Data bytes ->
+        ignore (enqueue_string c bytes);
+        pump_stream c
+      | `Retry -> pump_stream c
+      | `Blocked -> ()
+      | `Eof -> finish_stream c s
+      | `Fail e -> stream_fail c s e)
+;;
 
 let dispatch c req =
   c.st <- Handling;
@@ -183,52 +393,52 @@ let dispatch c req =
   let resp = Ax_core.App.handle c.app req in
   let body = Ax_types.Response.body resp in
   let code = Ax_types.Status.code (Ax_types.Response.status resp) in
-  let no_body_status =
-    (code >= 100 && code < 200) || code = 204 || code = 304
-  in
-  if Ax_types.Body.is_stream body && not no_body_status then begin
+  let no_body_status = (code >= 100 && code < 200) || code = 204 || code = 304 in
+  if Ax_types.Body.is_stream body && not no_body_status
+  then (
     let head, mode = Ax_http1.Response_serializer.serialize_stream_headers resp in
-    write_all c head;
-    (match Ax_types.Body.take_stream body with
-     | Ok pull ->
-       c.stream <-
-         Some { pull; mode; pending = Queue.create (); yields = 0 };
-       Ax_http1.Request_parser.reset c.parser;
-       c.st <- Streaming;
-       pump_stream c
-     | Error _ ->
-       (* Defensive: [is_stream] passed but [take_stream] refused. *)
-       if c.first_error = None then
-         c.first_error <-
-           Some
-             (Ax_types.Error.Internal { message = "stream body unavailable" });
-       c.closing <- true;
-       c.st <- Closing)
-  end else if Ax_types.Body.is_stream body then begin
+    ignore (enqueue_string c head);
+    match Ax_types.Body.take_stream body with
+    | Ok pull ->
+      c.stream <- Some { pull; mode; pending = Queue.create (); yields = 0 };
+      c.parser <- Ax_http1.Request_parser.create ~limits:c.limits ();
+      c.st <- Streaming;
+      pump_stream c
+    | Error _ ->
+      (* Defensive: [is_stream] passed but [take_stream] refused. *)
+      if c.first_error = None
+      then
+        c.first_error
+        <- Some (Ax_types.Error.Internal { message = "stream body unavailable" });
+      c.closing <- true;
+      c.st <- Closing)
+  else if Ax_types.Body.is_stream body
+  then (
     (* 1xx/204/304 forbid a body: headers only, stream discarded. *)
     let head, _ = Ax_http1.Response_serializer.serialize_stream_headers resp in
-    write_all c head;
+    ignore (enqueue_string c head);
     ignore (Ax_types.Body.take_stream body);
-    Ax_http1.Request_parser.reset c.parser;
-    c.st <- Writing
-  end else begin
-    serialize_into_out c resp;
-    Ax_http1.Request_parser.reset c.parser;
-    c.st <- Writing
-  end
+    c.st <- Writing)
+  else (
+    enqueue_serialized c resp;
+    c.parser <- Ax_http1.Request_parser.create ~limits:c.limits ();
+    c.st <- Writing)
+;;
 
 let fail_with c e =
   if c.first_error = None then c.first_error <- Some e;
   let resp = Ax_core.Error_handling.of_error e in
-  serialize_into_out c resp;
+  enqueue_serialized c resp;
   c.closing <- true;
   c.st <- Closing
+;;
 
-let rec pump_loop c =
+let rec pump c =
   match c.st with
   | Reading_head | Reading_body ->
-    if Buffers.length c.inbuf = 0 then ()
-    else begin
+    if Buffers.length c.inbuf = 0
+    then ()
+    else (
       let n = Buffers.read c.inbuf c.scratch ~off:0 ~len:scratch_size in
       let res, consumed =
         Ax_http1.Request_parser.feed c.parser ~buf:c.scratch ~off:0 ~len:n
@@ -237,20 +447,18 @@ let rec pump_loop c =
       match res with
       | Ax_http1.Request_parser.Need_more_bytes p ->
         c.parser <- p;
-        if consumed > 0 && Buffers.length c.inbuf > 0 then pump_loop c
+        if consumed > 0 && Buffers.length c.inbuf > 0 then pump c
       | Ax_http1.Request_parser.Request (req, p) ->
         c.parser <- p;
         c.st <- Reading_head;
         dispatch c req;
-        if c.st <> Writing then pump_loop c
-      | Ax_http1.Request_parser.Error e -> fail_with c e
-    end
+        if c.st <> Writing then pump c
+      | Ax_http1.Request_parser.Error e -> fail_with c e)
   | Keep_alive ->
     c.st <- Reading_head;
-    pump_loop c
+    pump c
   | _ -> ()
-
-let pump c = pump_loop c
+;;
 
 let feed c buf ~off ~len =
   assert (off >= 0);
@@ -261,14 +469,18 @@ let feed c buf ~off ~len =
   | _ ->
     if c.st = Keep_alive then c.st <- Reading_head;
     let written = Buffers.write c.inbuf buf ~off ~len in
-    if written < len then begin
+    if written < len
+    then (
       (* inbuf is bounded; never drop bytes silently — fail the connection *)
-      if c.first_error = None then
-        c.first_error <- Some (Ax_types.Error.Internal { message = "receive buffer overflow" });
+      if c.first_error = None
+      then
+        c.first_error
+        <- Some (Ax_types.Error.Internal { message = "receive buffer overflow" });
       c.closing <- true;
-      c.st <- Closing
-    end
-    else if c.st = Reading_head || c.st = Reading_body then pump c
+      c.st <- Closing)
+    else if c.st = Reading_head || c.st = Reading_body
+    then pump c
+;;
 
 let finish_drain c =
   match c.st with
@@ -277,23 +489,90 @@ let finish_drain c =
     if c.st = Keep_alive then pump c
   | Closing -> c.st <- Closed
   | _ -> ()
+;;
+
+(* Post-drain side effects shared by [read_out] and [out_advance]: once
+   pending output empties, an active stream refills and a finished
+   response advances the state machine. *)
+let post_drain c =
+  if c.out_len = 0
+  then (
+    (match c.st with
+     | Streaming -> pump_stream c
+     | _ -> ());
+    if c.out_len = 0 then finish_drain c)
+;;
+
+(* Consumes up to [len] pending bytes into [buf[off..)], returning the
+   count copied. Top-level recursion keeps the hot path allocation-free. *)
+let rec copy_out c buf off len acc =
+  if acc >= len || c.out.cnt = 0
+  then acc
+  else (
+    let i = ring_idx c.out 0 in
+    let n = min c.out.l.(i) (len - acc) in
+    if n > 0 then Bytes.blit c.out.d.(i) c.out.o.(i) buf (off + acc) n;
+    c.out.o.(i) <- c.out.o.(i) + n;
+    c.out.l.(i) <- c.out.l.(i) - n;
+    c.out_len <- c.out_len - n;
+    if c.out.l.(i) = 0
+    then (
+      ignore (ring_pop c.out);
+      copy_out c buf off len (acc + n))
+    else copy_out c buf off len (acc + n))
+;;
 
 let read_out c buf ~off ~len =
   assert (off >= 0);
   assert (len >= 0);
   assert (off + len <= Bytes.length buf);
-  let n = Buffers.read c.outbuf buf ~off ~len in
-  Buffers.consume c.outbuf n;
-  if Buffers.length c.outbuf = 0 then begin
-    (match c.st with
-     | Streaming -> pump_stream c
-     | _ -> ());
-    if Buffers.length c.outbuf = 0 then finish_drain c
-  end;
+  let n = copy_out c buf off len 0 in
+  post_drain c;
   n
+;;
+
+(* Advances past [n] pending output bytes without copying — used by the
+   vectored socket writer. Same post-drain contract as [read_out]. *)
+let rec advance_out c n acc =
+  if acc >= n || c.out.cnt = 0
+  then acc
+  else (
+    let i = ring_idx c.out 0 in
+    let k = min c.out.l.(i) (n - acc) in
+    c.out.o.(i) <- c.out.o.(i) + k;
+    c.out.l.(i) <- c.out.l.(i) - k;
+    c.out_len <- c.out_len - k;
+    if c.out.l.(i) = 0 then ignore (ring_pop c.out);
+    advance_out c n (acc + k))
+;;
+
+let out_advance c n =
+  assert (n >= 0);
+  assert (n <= c.out_len);
+  ignore (advance_out c n 0);
+  post_drain c
+;;
+
+(* Fills the connection's reusable writev arrays with up to [writev_cap]
+   leading pending slices in wire order and returns the slice count.
+   Allocation-free; consume with [Writev.writev_arrays] + [out_advance]. *)
+let pending_writev c =
+  let n = min writev_cap c.out.cnt in
+  for i = 0 to n - 1 do
+    let j = ring_idx c.out i in
+    c.wv.wv_d.(i) <- c.out.d.(j);
+    c.wv.wv_o.(i) <- c.out.o.(j);
+    c.wv.wv_l.(i) <- c.out.l.(j)
+  done;
+  n
+;;
+
+let writev_view c = c.wv
 
 let close c =
   c.st <- Closed;
   c.stream <- None;
   Buffers.clear c.inbuf;
-  Buffers.clear c.outbuf
+  c.out <- ring_create 16;
+  c.out_len <- 0
+;;

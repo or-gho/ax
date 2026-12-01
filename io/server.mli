@@ -31,6 +31,11 @@ val validate : config -> (config, string) result
     [Atomic.t], or domain-local state created inside [f]). *)
 val spawn_workers : int -> (unit -> 'a) -> 'a array
 
+(** Disables Nagle buffering ([TCP_NODELAY]) on an accepted client
+    socket; a no-op on socket types that reject the option (e.g. Unix
+    domain sockets). Exposed for direct testing. *)
+val configure_client_socket : Unix.file_descr -> unit
+
 (** Wiring airlock: validates [config], binds [workers] non-blocking
     listener sockets via SO_REUSEPORT, spawns one long-lived worker Domain
     per listener, and passes [Ax_core.App.handle app] as the sole request

@@ -4,7 +4,7 @@
  (libraries ax_types ax_http1 ax_core unix)
  (foreign_stubs
   (language c)
-  (names poll_stub)))
+  (names poll_stub writev_stubs)))
 
 (mdx
  (files README.md)
