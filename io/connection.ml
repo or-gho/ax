@@ -55,6 +55,13 @@ let create ?limits app =
 
 let state c = c.st
 let error c = c.first_error
+
+let in_flight c =
+  match c.st with
+  | Reading_body | Handling | Writing | Streaming -> true
+  | Reading_head | Keep_alive | Closing | Closed -> false
+;;
+
 let readable c = Buffers.length c.outbuf
 let want_pump c = c.stream <> None
 

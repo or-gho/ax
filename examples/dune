@@ -19,8 +19,17 @@
 
 (executable
  (name example07_json)
+ (public_name example07_json)
+ (package ax-yojson)
  (modules example07_json)
  (libraries ax yojson))
+
+(executable
+ (name example09_fullstack)
+ (public_name example09_fullstack)
+ (package ax-crypto)
+ (modules example09_fullstack)
+ (libraries ax ax_crypto mirage-crypto-rng.unix))
 
 (rule
  (alias runtest)
@@ -31,8 +40,21 @@
   example04_custom_middleware.exe
   example05_echo_body.exe
   example06_query_and_cookies.exe
-  example07_json.exe
   example08_multi_domain.exe)
  (action
   (system
-   "./example01_hello.exe && ./example02_middleware.exe && ./example03_router.exe && ./example04_custom_middleware.exe && ./example05_echo_body.exe && ./example06_query_and_cookies.exe && ./example07_json.exe && ./example08_multi_domain.exe")))
+   "./example01_hello.exe && ./example02_middleware.exe && ./example03_router.exe && ./example04_custom_middleware.exe && ./example05_echo_body.exe && ./example06_query_and_cookies.exe && ./example08_multi_domain.exe")))
+
+(rule
+ (alias runtest)
+ (package ax-yojson)
+ (deps example07_json.exe)
+ (action
+  (run ./example07_json.exe)))
+
+(rule
+ (alias runtest)
+ (package ax-crypto)
+ (deps example09_fullstack.exe)
+ (action
+  (run ./example09_fullstack.exe --test)))

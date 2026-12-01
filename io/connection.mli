@@ -26,6 +26,13 @@ val create : ?limits:Ax_http1.Limits.t -> Ax_core.App.t -> t
 
 val state : t -> state
 
+(** [true] while a request is actively being parsed, dispatched, written, or
+    streamed — states where closing would truncate work. Idle states
+    ([Reading_head] with no complete request yet, [Keep_alive], [Closing],
+    [Closed]) are [false]; a partially-fed head in [Reading_head] is treated
+    as idle and may be cut by graceful shutdown. *)
+val in_flight : t -> bool
+
 (** First terminal error encountered (parse or I/O framing failure). *)
 val error : t -> Ax_types.Error.t option
 

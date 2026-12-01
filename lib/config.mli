@@ -5,6 +5,8 @@ type t =
   ; max_body_bytes : int
   ; read_timeout_ms : int
   ; write_timeout_ms : int
+  ; idle_timeout_ms : int
+  ; shutdown_grace_ms : int
   ; tls : Ax_io.Tls.config option
   ; workers : int
   }
@@ -12,6 +14,7 @@ type t =
 val default : t
 
 (** Contract: asserts [0 <= port <= 65535] ([0] requests an ephemeral
-    OS-assigned port), positive byte limits, positive timeouts, and [workers >= 1] before
-    server startup. *)
+    OS-assigned port), positive byte limits, positive timeouts,
+    [idle_timeout_ms >= 0] (0 disables the keep-alive idle timeout),
+    [shutdown_grace_ms >= 0], and [workers >= 1] before server startup. *)
 val validate : t -> (t, string) result
