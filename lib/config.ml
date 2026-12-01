@@ -5,6 +5,8 @@ type t =
   ; max_body_bytes : int
   ; read_timeout_ms : int
   ; write_timeout_ms : int
+  ; idle_timeout_ms : int
+  ; shutdown_grace_ms : int
   ; tls : Ax_io.Tls.config option
   ; workers : int
   }
@@ -12,10 +14,12 @@ type t =
 let default =
   { host = "127.0.0.1"
   ; port = 8080
-  ; max_header_bytes = 8192
-  ; max_body_bytes = 1048576
+  ; max_header_bytes = 16384
+  ; max_body_bytes = 10485760
   ; read_timeout_ms = 5000
   ; write_timeout_ms = 5000
+  ; idle_timeout_ms = 60000
+  ; shutdown_grace_ms = 10000
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
   }
@@ -32,6 +36,10 @@ let validate config =
   then Error "read_timeout_ms must be positive"
   else if config.write_timeout_ms <= 0
   then Error "write_timeout_ms must be positive"
+  else if config.idle_timeout_ms < 0
+  then Error "idle_timeout_ms must be >= 0 (0 disables)"
+  else if config.shutdown_grace_ms < 0
+  then Error "shutdown_grace_ms must be >= 0"
   else if config.workers < 1
   then Error "workers must be >= 1"
   else Ok config

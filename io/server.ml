@@ -5,6 +5,8 @@ type config =
   ; max_body_bytes : int
   ; read_timeout_ms : int
   ; write_timeout_ms : int
+  ; idle_timeout_ms : int
+  ; shutdown_grace_ms : int
   ; tls : Tls.config option
   ; workers : int
   }
@@ -12,14 +14,18 @@ type config =
 let default =
   { host = "127.0.0.1"
   ; port = 8080
-  ; max_header_bytes = Ax_http1.Limits.default.max_header_bytes
-  ; max_body_bytes = Ax_http1.Limits.default.max_body_bytes
+  ; max_header_bytes = 16384
+  ; max_body_bytes = 10485760
   ; read_timeout_ms = 5000
   ; write_timeout_ms = 5000
+  ; idle_timeout_ms = 60000
+  ; shutdown_grace_ms = 10000
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
   }
 ;;
+
+let default_config = default
 
 let validate config =
   if config.port < 0 || config.port > 65535
@@ -32,6 +38,10 @@ let validate config =
   then Error "read_timeout_ms must be positive"
   else if config.write_timeout_ms <= 0
   then Error "write_timeout_ms must be positive"
+  else if config.idle_timeout_ms < 0
+  then Error "idle_timeout_ms must be >= 0 (0 disables)"
+  else if config.shutdown_grace_ms < 0
+  then Error "shutdown_grace_ms must be >= 0"
   else if config.workers < 1
   then Error "workers must be >= 1"
   else Ok config
@@ -215,22 +225,103 @@ let rec accept_all listen_fd cfg app conns =
     accept_all listen_fd cfg app conns
 ;;
 
+(* Accepts and immediately closes pending connections; used while draining so
+   a still-POLLIN listener cannot spin the worker loop. *)
+let rec discard_pending listen_fd =
+  match
+    try Ok (Unix.accept listen_fd) with
+    | _ -> Error ()
+  with
+  | Error _ -> ()
+  | Ok (fd, _) ->
+    (try Unix.close fd with
+     | _ -> ());
+    discard_pending listen_fd
+;;
+
+(* Per-connection inactivity deadline: pending output uses the write
+   timeout, actively-pumped streams are exempt, keep-alive-idle connections
+   use the (longer) idle timeout, everything else the read timeout. *)
+let conn_timeouts cfg kfd =
+  if kfd.olen > 0
+  then kfd.last_write, cfg.write_timeout_ms
+  else if Connection.want_pump kfd.c
+  then kfd.last_write, max_int
+  else if Connection.state kfd.c = Connection.Keep_alive && cfg.idle_timeout_ms > 0
+  then kfd.last_read, cfg.idle_timeout_ms
+  else kfd.last_read, cfg.read_timeout_ms
+;;
+
+(* Closes every connection not actively servicing a request. *)
+let close_idle conns =
+  let idle = ref [] in
+  Hashtbl.iter
+    (fun fd kfd -> if not (Connection.in_flight kfd.c) then idle := fd :: !idle)
+    conns;
+  List.iter
+    (fun fd ->
+       match Hashtbl.find_opt conns fd with
+       | Some kfd -> close_conn conns kfd
+       | None -> ())
+    !idle
+;;
+
+let close_all conns =
+  let remaining = Hashtbl.fold (fun _ kfd acc -> kfd :: acc) conns [] in
+  List.iter (fun kfd -> close_conn conns kfd) remaining
+;;
+
+(* Deadline sweep: close connections past their read/write/idle timeout. *)
+let sweep_expired cfg conns =
+  let now = Unix.gettimeofday () in
+  let expired = ref [] in
+  Hashtbl.iter
+    (fun fd kfd ->
+       let last, to_ms = conn_timeouts cfg kfd in
+       if now -. last > float_of_int to_ms /. 1000. then expired := fd :: !expired)
+    conns;
+  List.iter
+    (fun fd ->
+       match Hashtbl.find_opt conns fd with
+       | Some kfd -> close_conn conns kfd
+       | None -> ())
+    !expired
+;;
+
+(* Starts graceful drain: stop accepting on this worker's listener, close idle
+   connections, and arm the grace deadline for in-flight requests. *)
+let begin_drain cfg listen_fd drain_deadline conns =
+  drain_deadline := Unix.gettimeofday () +. (float_of_int cfg.shutdown_grace_ms /. 1000.);
+  (try Unix.shutdown listen_fd Unix.SHUTDOWN_RECEIVE with
+   | _ -> ());
+  close_idle conns
+;;
+
+(* One drain iteration: closes connections that went idle; returns [true] when
+   the worker may stop (nothing left, or the grace deadline has passed). *)
+let drain_step conns drain_deadline =
+  close_idle conns;
+  Hashtbl.length conns = 0 || Unix.gettimeofday () > !drain_deadline
+;;
+
 let worker_loop listen_fd cfg app shutdown =
   let conns = Hashtbl.create 64 in
   let stop = ref false in
+  let draining = ref false in
+  let drain_deadline = ref 0.0 in
   while not !stop do
-    if shutdown ()
+    let now = Unix.gettimeofday () in
+    if (not !draining) && shutdown ()
+    then (
+      draining := true;
+      begin_drain cfg listen_fd drain_deadline conns);
+    if !draining && Hashtbl.length conns = 0
     then stop := true
     else (
-      let now = Unix.gettimeofday () in
       let pollto = ref 250 in
       Hashtbl.iter
         (fun _ kfd ->
-           let last, to_ms =
-             if kfd.olen > 0
-             then kfd.last_write, cfg.write_timeout_ms
-             else kfd.last_read, cfg.read_timeout_ms
-           in
+           let last, to_ms = conn_timeouts cfg kfd in
            let remain_ms = (last +. (float_of_int to_ms /. 1000.) -. now) *. 1000. in
            pollto := min !pollto (max 1 (int_of_float remain_ms));
            (* Active streams must be re-polled promptly even with no socket
@@ -250,7 +341,11 @@ let worker_loop listen_fd cfg app shutdown =
            incr i)
         conns;
       let _ready = c_poll poll_fds poll_ev !pollto in
-      if poll_ev.(0) land Poll.in_ <> 0 then accept_all listen_fd cfg app conns;
+      if poll_ev.(0) land Poll.in_ <> 0
+      then
+        if !draining
+        then discard_pending listen_fd
+        else accept_all listen_fd cfg app conns;
       for j = 1 to n_conns do
         let rev = poll_ev.(j) in
         match Hashtbl.find_opt conns poll_fds.(j) with
@@ -270,31 +365,17 @@ let worker_loop listen_fd cfg app shutdown =
               || Connection.state kfd.c = Connection.Closed
             then close_conn conns kfd)
       done;
-      (* deadline sweep: close connections past their read/write timeout *)
-      let now2 = Unix.gettimeofday () in
-      let expired = ref [] in
-      Hashtbl.iter
-        (fun fd kfd ->
-           let last, to_ms =
-             if kfd.olen > 0
-             then kfd.last_write, cfg.write_timeout_ms
-             else if Connection.want_pump kfd.c
-             then kfd.last_write, max_int
-             else kfd.last_read, cfg.read_timeout_ms
-           in
-           if now2 -. last > float_of_int to_ms /. 1000. then expired := fd :: !expired)
-        conns;
-      List.iter
-        (fun fd ->
-           match Hashtbl.find_opt conns fd with
-           | Some kfd -> close_conn conns kfd
-           | None -> ())
-        !expired)
+      sweep_expired cfg conns;
+      (* graceful drain: close connections that went idle, and stop once
+         nothing is in flight or the grace deadline has passed. *)
+      if !draining && drain_step conns drain_deadline
+      then (
+        close_all conns;
+        stop := true))
   done;
   (try Unix.close listen_fd with
    | _ -> ());
-  let remaining = Hashtbl.fold (fun _ k acc -> k :: acc) conns [] in
-  List.iter (fun kfd -> close_conn conns kfd) remaining
+  close_all conns
 ;;
 
 let spawn_workers n f =

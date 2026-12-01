@@ -966,3 +966,289 @@ let%expect_test "chunked stream reassembly oracle" =
        check_chunked_roundtrip);
   [%expect {||}]
 ;;
+
+(* ---------- E7: production limits, timeouts, graceful shutdown ---------- *)
+
+let read_all_fd fd =
+  let buf = Bytes.create 65536 in
+  let acc = Buffer.create 4096 in
+  let rec loop () =
+    match Unix.read fd buf 0 (Bytes.length buf) with
+    | 0 -> ()
+    | n ->
+      Buffer.add_subbytes acc buf 0 n;
+      loop ()
+    | exception _ -> ()
+  in
+  loop ();
+  Buffer.contents acc
+;;
+
+let probe_port () =
+  match Ax_io.Listener.create ~host:"127.0.0.1" ~port:0 with
+  | Ok l ->
+    let p = Ax_io.Listener.port l in
+    Ax_io.Listener.close l;
+    p
+  | Error _ -> failwith "listener probe failed"
+;;
+
+let tcp_connect port =
+  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+  fd
+;;
+
+let%expect_test "payload limit: oversize body -> 413, server survives" =
+  let app =
+    App.create ()
+    |> App.post "/echo" (fun _ -> Response.text "ok")
+    |> App.get "/ping" (fun _ -> Response.text "pong")
+  in
+  let port = probe_port () in
+  let stop = Atomic.make false in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; max_body_bytes = 64
+    }
+  in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  Unix.sleepf 0.1;
+  let fd1 = tcp_connect port in
+  let big = String.make 100 'a' in
+  let req1 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n" ^ big in
+  ignore (Unix.write_substring fd1 req1 0 (String.length req1));
+  let r1 = read_all_fd fd1 in
+  Unix.close fd1;
+  let fd2 = tcp_connect port in
+  let req2 = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+  ignore (Unix.write_substring fd2 req2 0 (String.length req2));
+  let r2 = read_all_fd fd2 in
+  Unix.close fd2;
+  Atomic.set stop true;
+  Thread.join server;
+  let over = find_sub r1 "413" >= 0 in
+  let ok = find_sub r2 "200" >= 0 in
+  Printf.printf "oversize_413=%b followup_200=%b\n" over ok;
+  assert over;
+  assert ok;
+  [%expect {| oversize_413=true followup_200=true |}]
+;;
+
+let%expect_test "header limit: oversized head -> 400, server survives" =
+  let app = App.create () |> App.get "/ping" (fun _ -> Response.text "pong") in
+  let port = probe_port () in
+  let stop = Atomic.make false in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; max_header_bytes = 128
+    }
+  in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  Unix.sleepf 0.1;
+  let fd1 = tcp_connect port in
+  let pad = String.make 400 'x' in
+  let req1 = "GET /ping HTTP/1.1\r\nHost: x\r\nX-Pad: " ^ pad ^ "\r\n\r\n" in
+  ignore (Unix.write_substring fd1 req1 0 (String.length req1));
+  let r1 = read_all_fd fd1 in
+  Unix.close fd1;
+  let fd2 = tcp_connect port in
+  let req2 = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+  ignore (Unix.write_substring fd2 req2 0 (String.length req2));
+  let r2 = read_all_fd fd2 in
+  Unix.close fd2;
+  Atomic.set stop true;
+  Thread.join server;
+  let rejected = find_sub r1 "400" >= 0 in
+  let ok = find_sub r2 "200" >= 0 in
+  Printf.printf "oversize_head_400=%b followup_200=%b\n" rejected ok;
+  assert rejected;
+  assert ok;
+  [%expect {| oversize_head_400=true followup_200=true |}]
+;;
+
+let%expect_test "read_timeout evicts stalled client, healthy client unaffected" =
+  let app = App.create () |> App.get "/ping" (fun _ -> Response.text "pong") in
+  let port = probe_port () in
+  let stop = Atomic.make false in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; read_timeout_ms = 60
+    ; write_timeout_ms = 2000
+    }
+  in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  Unix.sleepf 0.1;
+  (* stalled client: partial head, then silence *)
+  let stalled = tcp_connect port in
+  let partial = "GET /ping HTTP/1.1\r\nHost: x" in
+  ignore (Unix.write_substring stalled partial 0 (String.length partial));
+  (* healthy client on a second connection *)
+  let healthy = tcp_connect port in
+  let req = "GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
+  ignore (Unix.write_substring healthy req 0 (String.length req));
+  let r = read_response healthy in
+  Unix.close healthy;
+  (* the stalled conn must be closed by the server: select says readable,
+     read returns 0 (EOF) *)
+  let ev = Unix.select [ stalled ] [] [] 2.0 in
+  let closed =
+    match ev with
+    | [], _, _ -> false
+    | _, _, _ ->
+      (match Unix.read stalled (Bytes.create 16) 0 16 with
+       | 0 -> true
+       | _ -> false
+       | exception _ -> true)
+  in
+  Unix.close stalled;
+  Atomic.set stop true;
+  Thread.join server;
+  let ok = find_sub r "200" >= 0 in
+  Printf.printf "stalled_closed=%b healthy_200=%b\n" closed ok;
+  assert closed;
+  assert ok;
+  [%expect {| stalled_closed=true healthy_200=true |}]
+;;
+
+let%expect_test "graceful shutdown drains in-flight request" =
+  let entered = Atomic.make false in
+  let release = Atomic.make false in
+  let app =
+    App.create ()
+    |> App.get "/slow" (fun _ ->
+      Atomic.set entered true;
+      while not (Atomic.get release) do
+        Unix.sleepf 0.005
+      done;
+      Response.text "slow-done")
+    |> App.get "/ping" (fun _ -> Response.text "pong")
+  in
+  let port = probe_port () in
+  let stop = Atomic.make false in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; shutdown_grace_ms = 5000
+    }
+  in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  Unix.sleepf 0.1;
+  let slow = tcp_connect port in
+  let req = "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n" in
+  ignore (Unix.write_substring slow req 0 (String.length req));
+  (* wait until the handler is inside the critical section *)
+  let rec wait_entered n =
+    if Atomic.get entered || n <= 0
+    then Atomic.get entered
+    else (
+      Unix.sleepf 0.01;
+      wait_entered (n - 1))
+  in
+  assert (wait_entered 500);
+  Atomic.set stop true;
+  (* a new connection is not serviced while the in-flight request holds *)
+  let probe = tcp_connect port in
+  let preq = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  ignore (Unix.write_substring probe preq 0 (String.length preq));
+  let ev = Unix.select [ probe ] [] [] 0.3 in
+  let probe_serviced =
+    match ev with
+    | [], _, _ -> false
+    | _, _, _ -> true
+  in
+  Atomic.set release true;
+  let r1 = read_all_fd slow in
+  Unix.close slow;
+  Unix.close probe;
+  Thread.join server;
+  (* after shutdown the listener is gone: connect must fail *)
+  let refused =
+    try
+      let fd = tcp_connect port in
+      Unix.close fd;
+      false
+    with
+    | _ -> true
+  in
+  let ok = find_sub r1 "200" >= 0 && find_sub r1 "slow-done" >= 0 in
+  Printf.printf
+    "inflight_200=%b probe_unserviced=%b refused=%b\n"
+    ok
+    (not probe_serviced)
+    refused;
+  assert ok;
+  assert (not probe_serviced);
+  assert refused;
+  [%expect {| inflight_200=true probe_unserviced=true refused=true |}]
+;;
+
+(* ---------- E7 QCheck: body limit boundary ---------- *)
+
+let check_body_limit limit len =
+  let app = App.create () |> App.post "/echo" (fun _ -> Response.text "ok") in
+  let lim = { Ax_http1.Limits.default with max_body_bytes = limit } in
+  let conn = Ax_io.Connection.create ~limits:lim app in
+  let head =
+    Printf.sprintf "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" len
+  in
+  let hb = Bytes.of_string head in
+  let bb = Bytes.make len 'a' in
+  let req = Bytes.cat hb bb in
+  Ax_io.Connection.feed conn req ~off:0 ~len:(Bytes.length req);
+  let buf = Bytes.create 65536 in
+  let acc = Buffer.create 256 in
+  let rec drain () =
+    if Ax_io.Connection.readable conn > 0
+    then (
+      let n = Ax_io.Connection.read_out conn buf ~off:0 ~len:(Bytes.length buf) in
+      Buffer.add_subbytes acc buf 0 n;
+      drain ())
+  in
+  drain ();
+  Ax_io.Connection.close conn;
+  let out = Buffer.contents acc in
+  let want = if len <= limit then "HTTP/1.1 200" else "HTTP/1.1 413" in
+  String.length out >= String.length want && String.sub out 0 (String.length want) = want
+;;
+
+let%expect_test "body limit boundary property" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"body limit boundary"
+       ~count:150
+       (QCheck.pair (QCheck.int_range 16 256) (QCheck.int_range 0 512))
+       (fun (limit, len) -> check_body_limit limit len));
+  [%expect {||}]
+;;

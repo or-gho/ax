@@ -1,4 +1,18 @@
-let run ?config app =
+let to_io_config (valid : Config.t) =
+  { Ax_io.Server.host = valid.host
+  ; port = valid.port
+  ; max_header_bytes = valid.max_header_bytes
+  ; max_body_bytes = valid.max_body_bytes
+  ; read_timeout_ms = valid.read_timeout_ms
+  ; write_timeout_ms = valid.write_timeout_ms
+  ; idle_timeout_ms = valid.idle_timeout_ms
+  ; shutdown_grace_ms = valid.shutdown_grace_ms
+  ; tls = valid.tls
+  ; workers = valid.workers
+  }
+;;
+
+let run_with_config ?(shutdown = fun () -> false) ?config app =
   let cfg =
     match config with
     | Some c -> c
@@ -7,19 +21,10 @@ let run ?config app =
   match Config.validate cfg with
   | Error msg -> Error msg
   | Ok valid ->
-    let io_config =
-      { Ax_io.Server.host = valid.host
-      ; port = valid.port
-      ; max_header_bytes = valid.max_header_bytes
-      ; max_body_bytes = valid.max_body_bytes
-      ; read_timeout_ms = valid.read_timeout_ms
-      ; write_timeout_ms = valid.write_timeout_ms
-      ; tls = valid.tls
-      ; workers = valid.workers
-      }
-    in
-    (match Ax_io.Server.serve io_config app with
+    (match Ax_io.Server.serve ~shutdown (to_io_config valid) app with
      | Ok () -> Ok ()
      | Error e ->
        Error (Printf.sprintf "%s: %s" (Ax_types.Error.kind e) (Ax_types.Error.message e)))
 ;;
+
+let run ?config app = run_with_config ?config app
