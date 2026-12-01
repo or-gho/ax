@@ -463,3 +463,66 @@ let%expect_test "zero-alloc hot path" =
     target.path.minor_words=3 path=/users/42
     serialize_into.minor_words=13 wrote=78
     |}]
+
+(* ---------- chunked streaming ---------- *)
+
+let%expect_test "encode_chunk framing invariants" =
+  Printf.printf "empty=%S\n" (Response_serializer.encode_chunk "");
+  Printf.printf "abc=%S\n" (Response_serializer.encode_chunk "abc");
+  Printf.printf "final=%S\n" Response_serializer.final_chunk;
+  let big = String.make 40000 'x' in
+  let enc = Response_serializer.encode_chunk big in
+  Printf.printf "big_len=%d hex_prefix=%S\n"
+    (String.length enc)
+    (String.sub enc 0 (String.index enc '\r'));
+  [%expect {|
+    empty=""
+    abc="3\r\nabc\r\n"
+    final="0\r\n\r\n"
+    big_len=40008 hex_prefix="9c40"
+    |}]
+
+let%expect_test "serialize_stream_headers http11 vs http10 vs no-body status" =
+  let mk_resp version status headers =
+    Response.make ~version status headers (Body.of_stream (fun () -> None))
+  in
+  let h11 =
+    mk_resp Version.Http11 Status.ok
+      (Headers.of_list_exn
+         [ ("content-type", "text/plain"); ("content-length", "999") ])
+  in
+  let (head11, mode11) = Response_serializer.serialize_stream_headers h11 in
+  Printf.printf "h11 mode=%s head=%S\n"
+    (match mode11 with `Chunked -> "Chunked" | `Close_delimited -> "Close")
+    (String.concat "\n" (List.map (fun l -> if String.length l > 0 && l.[String.length l - 1] = '\r' then String.sub l 0 (String.length l - 1) else l) (String.split_on_char '\n' head11)));
+  let h10 = mk_resp Version.Http10 Status.ok Headers.empty in
+  let (head10, mode10) = Response_serializer.serialize_stream_headers h10 in
+  Printf.printf "h10 mode=%s te=%b cl=%b connclose=%b\n"
+    (match mode10 with `Chunked -> "Chunked" | `Close_delimited -> "Close")
+    (contains_sub head10 "transfer-encoding")
+    (contains_sub head10 "content-length")
+    (contains_sub head10 "connection: close");
+  let n204 = mk_resp Version.Http11 Status.no_content Headers.empty in
+  let (head204, _) = Response_serializer.serialize_stream_headers n204 in
+  Printf.printf "204=%S\n"
+    (String.sub head204 0 (String.index head204 '\r'));
+  [%expect {|
+    h11 mode=Chunked head="HTTP/1.1 200 OK\ntransfer-encoding: chunked\ncontent-type: text/plain\n\n"
+    h10 mode=Close te=false cl=false connclose=true
+    204="HTTP/1.1 204 No Content"
+    |}]
+
+let%expect_test "fixed body with explicit Transfer-Encoding: chunked is framed" =
+  let resp =
+    Response.make ~version:Version.Http11 Status.ok
+      (Headers.of_list_exn [ ("transfer-encoding", "chunked") ])
+      (Body.of_string "hi")
+  in
+  (match Response_serializer.serialize resp with
+   | Ok bytes ->
+     let s = Bytes.to_string bytes in
+     Printf.printf "tail=%S framed=%b\n"
+       (String.sub s (String.length s - 9) 9)
+       (contains_sub s "2\r\nhi\r\n0\r\n\r\n")
+   | Error e -> Printf.printf "error: %s\n" (Error.to_debug_string e));
+  [%expect {| tail="hi\r\n0\r\n\r\n" framed=true |}]

@@ -27,7 +27,7 @@ module Target : sig
   val to_debug_string : t -> string
 end
 
-type t : value mod portable
+type t
 (** Abstract request value. Implementations may use unboxed spans internally,
     but the public contract exposes only smart constructors and accessors. *)
 

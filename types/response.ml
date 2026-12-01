@@ -1,4 +1,4 @@
-type t : value mod portable = { version : Version.t; status : Status.t; headers : Headers.t; body : Body.t }
+type t = { version : Version.t; status : Status.t; headers : Headers.t; body : Body.t }
 
 let make ?version status headers body =
   { version = (match version with Some v -> v | None -> Http11); status; headers; body }
@@ -9,12 +9,15 @@ let status_code t = Status.code t.status
 let headers t = t.headers
 let body t = t.body
 
-let with_content_type headers content_type =
-  if Headers.get headers "content-type" <> None then headers
+let with_header_if_absent name value headers =
+  if Headers.mem headers name then headers
   else
-    match Headers.add "content-type" content_type headers with
+    match Headers.add name value headers with
     | Ok h -> h
-    | Error _ -> assert false (* constant name/value pairs always validate *)
+    | Error _ -> headers
+
+let with_content_type headers content_type =
+  with_header_if_absent "content-type" content_type headers
 
 let empty_headers () =
   match Headers.of_list [] with
@@ -57,6 +60,22 @@ let with_cookie cookie t =
 
 let clear_cookie ?path ?domain name t =
   with_cookie (Cookie.clearing ?path ?domain name) t
+
+let stream ?status ?headers ?content_type pull =
+  let s = match status with Some s -> s | None -> Status.ok in
+  let h = match headers with Some h -> h | None -> empty_headers () in
+  let ct =
+    match content_type with Some c -> c | None -> "application/octet-stream"
+  in
+  make s (with_content_type h ct) (Body.of_stream pull)
+
+let sse ?status ?headers events =
+  let s = match status with Some s -> s | None -> Status.ok in
+  let h = match headers with Some h -> h | None -> empty_headers () in
+  let h = with_content_type h "text/event-stream; charset=utf-8" in
+  let h = with_header_if_absent "cache-control" "no-cache" h in
+  let h = with_header_if_absent "x-accel-buffering" "no" h in
+  make s h (Body.of_seq (Seq.map Sse.format events))
 
 let redirect ?status location =
   assert (location <> "");

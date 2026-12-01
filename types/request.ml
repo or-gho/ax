@@ -37,7 +37,7 @@ module Target = struct
   let to_debug_string t = Printf.sprintf "Target.make %S %S" (path t) (query t)
 end
 
-type t : value mod portable = { meth : Method.t; target : Target.t; version : Version.t; headers : Headers.t; body : Body.t }
+type t = { meth : Method.t; target : Target.t; version : Version.t; headers : Headers.t; body : Body.t }
 
 let make meth target version headers body = { meth; target; version; headers; body }
 

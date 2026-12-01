@@ -1,7 +1,7 @@
 
 @@ portable
 
-type t : value mod portable
+type t
 
 val make : ?version:Version.t -> Status.t -> Headers.t -> Body.t -> t
 (** [version] defaults to [Version.Http11]. *)
@@ -23,6 +23,26 @@ val html : ?status:Status.t -> ?headers:Headers.t -> string -> t
 
 val json : ?status:Status.t -> ?headers:Headers.t -> string -> t
 (** Like [text] with [application/json; charset=utf-8]. *)
+
+val stream :
+  ?status:Status.t ->
+  ?headers:Headers.t ->
+  ?content_type:string ->
+  (unit -> string option) ->
+  t
+(** Builds a streaming response backed by [Body.of_stream]. Sets
+    [content-type] (default ["application/octet-stream"]) if not already
+    present in [headers]. *)
+
+val sse :
+  ?status:Status.t ->
+  ?headers:Headers.t ->
+  Sse.event Seq.t ->
+  t
+(** Builds a Server-Sent Events streaming response ([Status.ok] default) with
+    [content-type: text/event-stream; charset=utf-8],
+    [cache-control: no-cache], and [x-accel-buffering: no] (unless overridden
+    in [headers]), formatting each [Sse.event] via [Sse.format]. *)
 
 val redirect : ?status:Status.t -> string -> t
 (** [redirect ?status location] builds an empty-body redirect with a
