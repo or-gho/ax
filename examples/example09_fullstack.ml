@@ -6,16 +6,28 @@ open Ax
 
 let () = Mirage_crypto_rng_unix.use_default ()
 
-(* [let@] is [( @@ )]: [let@ () = acquire in body] runs [body] under the
-   resource guard, e.g. [Mutex.protect lock]. *)
-let ( let@ ) = ( @@ )
-
 (* ---------- demo state ---------- *)
 
 let users = [ "ada", "s3cret"; "grace", "hunter2" ]
-let tasks_data = ref ([] : (int * string) list)
-let tasks_m = Mutex.create ()
-let next_task = Atomic.make 1
+
+(* Immutable board snapshot in a single [Atomic.t]: updates go through a
+   compare-and-set loop, so no [ref]/[Mutex] is needed even with several
+   worker domains. Tasks are (id, title, uploaded-filename option). *)
+type board =
+  { next_id : int
+  ; tasks : (int * string * string option) list
+  }
+
+let board_state = Atomic.make { next_id = 1; tasks = [] }
+
+let update_board f =
+  let rec loop () =
+    let s = Atomic.get board_state in
+    let s' = f s in
+    if Atomic.compare_and_set board_state s s' then s' else loop ()
+  in
+  loop ()
+;;
 
 let session_secret =
   Ax_crypto.Signed_cookie.secret_of_string "example09-fullstack-session-secret-32bytes"
@@ -23,11 +35,12 @@ let session_secret =
 
 let user_key : string Context.key = Context.create_key "example09_user"
 
-let add_task_row title =
-  let@ () = Mutex.protect tasks_m in
-  let id = Atomic.fetch_and_add next_task 1 in
-  tasks_data := (id, title) :: !tasks_data;
-  id
+let add_task_row title filename =
+  let s' =
+    update_board (fun s ->
+      { next_id = s.next_id + 1; tasks = (s.next_id, title, filename) :: s.tasks })
+  in
+  s'.next_id - 1
 ;;
 
 let escape_html s =
@@ -45,26 +58,24 @@ let escape_html s =
 ;;
 
 let task_items () =
-  let items =
-    let@ () = Mutex.protect tasks_m in
-    !tasks_data
-  in
+  let items = (Atomic.get board_state).tasks in
   String.concat
     ""
     (List.map
-       (fun (id, title) ->
+       (fun (id, title, filename) ->
           "<li><a href=\"/app/tasks/"
           ^ string_of_int id
           ^ "\">"
           ^ escape_html title
-          ^ "</a></li>")
+          ^ "</a>"
+          ^ (match filename with
+             | Some f -> " <small>(" ^ escape_html f ^ ")</small>"
+             | None -> "")
+          ^ "</li>")
        (List.rev items))
 ;;
 
-let find_task id =
-  let@ () = Mutex.protect tasks_m in
-  List.assoc_opt id !tasks_data
-;;
+let find_task id = List.find_opt (fun (i, _, _) -> i = id) (Atomic.get board_state).tasks
 
 let page title body =
   "<!doctype html><title>"
@@ -144,8 +155,28 @@ let add_task ctx =
     Extract.handle
       Extract.(Form.string "title")
       (fun title _ ->
-         ignore (add_task_row title);
+         ignore (add_task_row title None);
          Response.redirect "/app")
+      ctx
+;;
+
+let upload ctx =
+  match require_user ctx with
+  | Error resp -> resp
+  | Ok _ ->
+    Extract.handle
+      Extract.Multipart.multipart
+      (fun mp _ ->
+         match Extract.Multipart.field "title" mp with
+         | None -> Response.text ~status:Status.bad_request "missing title"
+         | Some title ->
+           let fname =
+             match Extract.Multipart.file "avatar" mp with
+             | Some f -> Some f.Extract.Multipart.filename
+             | None -> None
+           in
+           ignore (add_task_row title fname);
+           Response.redirect "/app")
       ctx
 ;;
 
@@ -160,11 +191,19 @@ let task_detail ctx =
        | Error resp -> resp
        | Ok user ->
          (match find_task id with
-          | Some title ->
+          | Some (_, title, fname) ->
             Response.html
               (page
                  "task"
-                 ("<p>" ^ escape_html title ^ "</p><p>for " ^ escape_html user ^ "</p>"))
+                 ("<p>"
+                  ^ escape_html title
+                  ^ "</p>"
+                  ^ (match fname with
+                     | Some f -> "<p>file: " ^ escape_html f ^ "</p>"
+                     | None -> "")
+                  ^ "<p>for "
+                  ^ escape_html user
+                  ^ "</p>"))
           | None -> Response.text ~status:Status.not_found "no such task"))
     ctx
 ;;
@@ -173,17 +212,15 @@ let events ctx =
   match require_user ctx with
   | Error resp -> resp
   | Ok _ ->
-    let items =
-      let@ () = Mutex.protect tasks_m in
-      !tasks_data
-    in
+    let items = (Atomic.get board_state).tasks in
     (* [Sse.event] splits multi-line data into consecutive [data:] fields and
        rejects CR/LF/NUL in [event]/[id], so titles cannot break the frame. *)
     Response.sse
       (List.to_seq
          (Sse.event ~event:"ready" "connected"
           :: List.map
-               (fun (id, title) -> Sse.event ~event:"task" ~id:(string_of_int id) title)
+               (fun (id, title, _) ->
+                  Sse.event ~event:"task" ~id:(string_of_int id) title)
                (List.rev items)))
 ;;
 
@@ -196,6 +233,7 @@ let app =
     |> App.get "/tasks/:id" task_detail
     |> App.get "/events" events
     |> App.post "/tasks" add_task
+    |> App.post "/upload" upload
   in
   App.create ()
   |> App.use Recover.default
@@ -241,6 +279,43 @@ let test_login client =
   hdrs
 ;;
 
+let test_upload client hdrs =
+  (* multipart upload: field + file part through Extract.Multipart *)
+  let boundary = "axbnd09" in
+  let mp_body =
+    "--"
+    ^ boundary
+    ^ "\r\n"
+    ^ "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
+    ^ "spec sheet\r\n"
+    ^ "--"
+    ^ boundary
+    ^ "\r\n"
+    ^ "Content-Disposition: form-data; name=\"avatar\"; filename=\"spec.pdf\"\r\n"
+    ^ "Content-Type: application/pdf\r\n\r\n"
+    ^ "%PDF-1.4 fake\r\n"
+    ^ "--"
+    ^ boundary
+    ^ "--\r\n"
+  in
+  let up =
+    Ax.Test.send
+      ~headers:
+        [ "x-csrf-token", List.assoc "csrf_token" (Ax.Test.cookies client)
+        ; "content-type", "multipart/form-data; boundary=" ^ boundary
+        ]
+      ~body:(Body.of_string mp_body)
+      client
+      Method.Post
+      "/app/upload"
+  in
+  assert (status_of up = 302);
+  let board = Ax.Test.get client "/app" in
+  let html = Body.contents (Response.body board) in
+  assert (find_sub html "spec sheet" >= 0);
+  assert (find_sub html "spec.pdf" >= 0)
+;;
+
 let test_board client hdrs =
   let add =
     Ax.Test.post_form ~headers:hdrs client "/app/tasks" [ "title", "write docs" ]
@@ -261,6 +336,7 @@ let test_board client hdrs =
   assert (find_sub html "write docs" >= 0);
   assert (find_sub html "&lt;script&gt;alert(1)&lt;/script&gt;" >= 0);
   assert (find_sub html "<script>alert(1)</script>" < 0);
+  test_upload client hdrs;
   (* detail route exercises the [and+] extractor pair *)
   let detail = Ax.Test.get client "/app/tasks/1" in
   assert (status_of detail = 200);

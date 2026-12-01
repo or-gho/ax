@@ -1649,3 +1649,36 @@ let%expect_test "connection state machine: keep-alive, close, error paths" =
   print_endline "conn-fsm: keep-alive reuse, close drain, 400/413 terminal paths ok";
   [%expect {| conn-fsm: keep-alive reuse, close drain, 400/413 terminal paths ok |}]
 ;;
+
+(* ---------- E8: SIGPIPE guard — abrupt client disconnects ---------- *)
+
+let%expect_test "e2e server survives abrupt disconnects (SIGPIPE ignored)" =
+  let app = mk_app () in
+  let port = probe_port () in
+  let stop = Atomic.make false in
+  let cfg = { Ax_io.Server.default with host = "127.0.0.1"; port; workers = 2 } in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  Unix.sleepf 0.1;
+  (* Clients that send a full request then close without reading: the
+     server's response write hits a dead socket. With SIGPIPE ignored
+     (serve's guard) this surfaces as EPIPE inside the worker, never as
+     process-fatal signal death — the health check below proves it. *)
+  let req = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  for _ = 1 to 60 do
+    let fd = tcp_connect port in
+    ignore (Unix.write_substring fd req 0 (String.length req));
+    Unix.close fd
+  done;
+  Unix.sleepf 0.3;
+  let oks = client_run port in
+  Atomic.set stop true;
+  Thread.join server;
+  Printf.printf "health_oks=%d\n" oks;
+  assert (oks = 3);
+  [%expect {| health_oks=3 |}]
+;;

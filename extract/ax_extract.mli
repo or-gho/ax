@@ -27,5 +27,6 @@ module Cookies = Cookies
 module Body = Body
 module Json = Json
 module Form = Form
+module Multipart = Multipart
 module Combinators = Combinators
 include module type of Combinators

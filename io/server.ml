@@ -395,6 +395,11 @@ let spawn_workers n f =
 ;;
 
 let serve ?(shutdown = fun () -> false) config app =
+  (* Client disconnects must surface as EPIPE exceptions in the worker
+     loops, never as process-fatal SIGPIPE (the runtime does not ignore
+     it). Idempotent and process-global by nature of signals. *)
+  (try Sys.set_signal Sys.sigpipe Sys.Signal_ignore with
+   | _ -> ());
   match validate config with
   | Error msg -> Error (Ax_types.Error.Internal { message = msg })
   | Ok cfg ->
