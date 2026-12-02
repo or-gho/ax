@@ -53,11 +53,13 @@ let ci_is name lit =
   else (
     let rec go i =
       i >= n
-      || (let a = Char.code (String.unsafe_get name i) in
-          let a = if a >= 65 && a <= 90 then a + 32 else a in
-          a = Char.code (String.unsafe_get lit i) && go (i + 1))
+      ||
+      let a = Char.code (String.unsafe_get name i) in
+      let a = if a >= 65 && a <= 90 then a + 32 else a in
+      a = Char.code (String.unsafe_get lit i) && go (i + 1)
     in
     go 0)
+;;
 
 let rec uint_len n = if n < 10 then 1 else 1 + uint_len (n / 10)
 
@@ -68,18 +70,21 @@ let rec write_uint buf pos n =
     pos + 1)
   else (
     let p = write_uint buf pos (n / 10) in
-    Bytes.unsafe_set buf p (Char.unsafe_chr (48 + n mod 10));
+    Bytes.unsafe_set buf p (Char.unsafe_chr (48 + (n mod 10)));
     p + 1)
+;;
 
 let blit_str buf pos s =
   let l = String.length s in
   Bytes.blit_string s 0 buf pos l;
   pos + l
+;;
 
 let set2 buf pos a b =
   Bytes.unsafe_set buf pos a;
   Bytes.unsafe_set buf (pos + 1) b;
   pos + 2
+;;
 
 (* Exact head length in bytes; must mirror [emit_head] precisely. *)
 let head_length resp hlen inject_cl body_len =
@@ -89,42 +94,50 @@ let head_length resp hlen inject_cl body_len =
   let reason = Ax_types.Status.reason status in
   let rlen = if reason = "" then 0 else 1 + String.length reason in
   (* version is always 8 chars ("HTTP/1.x"); code is always 3 digits. *)
-  8 + 1 + 3 + rlen + 2 + hlen
+  8
+  + 1
+  + 3
+  + rlen
+  + 2
+  + hlen
   + (if inject_cl then String.length "content-length" + 2 + uint_len body_len + 2 else 0)
   + 2
+;;
 
 type prepared =
   { headers : Ax_types.Headers.t
   ; inject_cl : bool
   ; body_len : int
   ; wire : string
-  ; wire_len : int
   ; head_len : int
   ; total : int
   }
 
 (* One pass over headers: detect framing fields and measure serialized
    header bytes; [ci_is] avoids the per-field lowercase copies of
-   [Headers.mem]. *)
+   [Headers.mem]. The accumulator packs (cl, te, bytes) into one int —
+   bit0 = transfer-encoding, bit1 = content-length, rest = byte count —
+   so the fold allocates nothing per header and returns an immediate. *)
 let header_stats headers =
-  Ax_types.Headers.fold
-    (fun (cl, te, l) name value ->
-       (
-         cl || ci_is name "content-length"
-       , te || ci_is name "transfer-encoding"
-       , l + String.length name + String.length value + 4
-       ))
-    (false, false, 0)
-    headers
+  let acc =
+    Ax_types.Headers.fold
+      (fun acc name value ->
+         let b = (acc lsr 2) + String.length name + String.length value + 4 in
+         (b lsl 2)
+         lor (acc land 3)
+         lor (if ci_is name "content-length" then 2 else 0)
+         lor if ci_is name "transfer-encoding" then 1 else 0)
+      0
+      headers
+  in
+  acc
+;;
 
 let wire_body has_te headers body =
   (* A fixed body under an explicit [Transfer-Encoding: chunked] must be
      framed — emitting raw bytes would produce a corrupt response. *)
-  if has_te && chunked_te headers
-  then
-    let w = encode_chunk body ^ final_chunk in
-    w, String.length w
-  else body, String.length body
+  if has_te && chunked_te headers then encode_chunk body ^ final_chunk else body
+;;
 
 let prepare resp =
   let body_t = Ax_types.Response.body resp in
@@ -139,20 +152,23 @@ let prepare resp =
       Error (Ax_types.Error.Internal { message = "response body already consumed" })
     | Some body ->
       let headers = Ax_types.Response.headers resp in
-      let has_cl, has_te, hlen = header_stats headers in
-      let inject_cl = not has_cl && not has_te in
+      let st = header_stats headers in
+      let has_cl = st land 2 <> 0 in
+      let has_te = st land 1 <> 0 in
+      let hlen = st lsr 2 in
+      let inject_cl = (not has_cl) && not has_te in
       let body_len = String.length body in
-      let wire, wire_len = wire_body has_te headers body in
+      let wire = wire_body has_te headers body in
       let head_len = head_length resp hlen inject_cl body_len in
       Ok
         { headers
         ; inject_cl
         ; body_len
         ; wire
-        ; wire_len
         ; head_len
-        ; total = head_len + wire_len
+        ; total = head_len + String.length wire
         })
+;;
 
 let emit_head buf pos resp p =
   let status = Ax_types.Response.status resp in
@@ -183,13 +199,14 @@ let emit_head buf pos resp p =
   in
   let pos =
     if p.inject_cl
-    then
+    then (
       let q = blit_str buf pos "content-length: " in
       let q = write_uint buf q p.body_len in
-      set2 buf q '\r' '\n'
+      set2 buf q '\r' '\n')
     else pos
   in
   set2 buf pos '\r' '\n'
+;;
 
 let serialize resp =
   match prepare resp with
@@ -198,7 +215,7 @@ let serialize resp =
     let out = Bytes.create p.total in
     let pos = emit_head out 0 resp p in
     assert (pos = p.head_len);
-    Bytes.blit_string p.wire 0 out pos p.wire_len;
+    Bytes.blit_string p.wire 0 out pos (String.length p.wire);
     Ok out
 ;;
 
@@ -212,7 +229,7 @@ let serialize_into resp ~buf ~off ~len =
     else (
       let pos = emit_head buf off resp p in
       assert (pos = off + p.head_len);
-      Bytes.blit_string p.wire 0 buf pos p.wire_len;
+      Bytes.blit_string p.wire 0 buf pos (String.length p.wire);
       Ok p.total)
 ;;
 

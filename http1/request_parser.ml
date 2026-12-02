@@ -5,7 +5,7 @@ type phase =
 
 type t =
   { limits : Limits.t
-  ; mutable line : Buffer.t
+  ; mutable line : Buffer.t option
   ; mutable line_cr : bool
   ; mutable phase : phase
   ; mutable method_ : Ax_types.Method.t option
@@ -42,12 +42,12 @@ let span_eq s pos len lit =
   let n = String.length lit in
   len = n
   && pos + len <= String.length s
-  && (
-    let rec go i =
-      i >= len
-      || (String.unsafe_get s (pos + i) = String.unsafe_get lit i && go (i + 1))
-    in
-    go 0)
+  &&
+  let rec go i =
+    i >= len || (String.unsafe_get s (pos + i) = String.unsafe_get lit i && go (i + 1))
+  in
+  go 0
+;;
 
 (* Case-insensitive compare of [s[pos..pos+len)] against an
    already-lowercase literal; bounds are established by the caller. *)
@@ -55,36 +55,40 @@ let span_eq_lower s pos len lit =
   let n = String.length lit in
   len = n
   && pos + len <= String.length s
-  && (
-    let rec go i =
-      i >= len
-      || (let a = Char.code (String.unsafe_get s (pos + i)) in
-          let a = if a >= 65 && a <= 90 then a + 32 else a in
-          a = Char.code (String.unsafe_get lit i) && go (i + 1))
-    in
-    go 0)
+  &&
+  let rec go i =
+    i >= len
+    ||
+    let a = Char.code (String.unsafe_get s (pos + i)) in
+    let a = if a >= 65 && a <= 90 then a + 32 else a in
+    a = Char.code (String.unsafe_get lit i) && go (i + 1)
+  in
+  go 0
+;;
 
 (* Case-insensitive full-string compare against a lowercase literal. *)
 let ci_is name lit =
   let n = String.length name in
-  n = String.length lit
-  && span_eq_lower name 0 n lit
+  n = String.length lit && span_eq_lower name 0 n lit
+;;
 
 let span_has_ctl s pos len =
   let rec go i =
     i < pos + len
-    && (
-      let c = Char.code (String.unsafe_get s i) in
-      (c < 0x20 || c = 0x7f) || go (i + 1))
+    &&
+    let c = Char.code (String.unsafe_get s i) in
+    (c < 0x20 || c = 0x7f) || go (i + 1)
   in
   go pos
+;;
 
 let parse_target s pos len =
   if len = 0 || String.unsafe_get s pos <> '/' || span_has_ctl s pos len
   then None
   else (
     let q =
-      try Some (String.index_from s pos '?') with Not_found -> None
+      try Some (String.index_from s pos '?') with
+      | Not_found -> None
     in
     match q with
     | Some i when i < pos + len ->
@@ -102,35 +106,34 @@ let parse_version_span s pos len =
   else None
 ;;
 
-let malformed message =
-  Stdlib.Error (Ax_types.Error.Malformed_request { message })
-;;
+let malformed message = Stdlib.Error (Ax_types.Error.Malformed_request { message })
 
 let parse_request_line s =
   let n = String.length s in
   let sp1 =
-    try String.index s ' ' with Not_found -> -1
+    try String.index s ' ' with
+    | Not_found -> -1
   in
   let sp2 =
     if sp1 < 0
     then -1
-    else
-      try String.index_from s (sp1 + 1) ' ' with Not_found -> -1
+    else (
+      try String.index_from s (sp1 + 1) ' ' with
+      | Not_found -> -1)
   in
   if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 >= n - 1 || String.contains_from s (sp2 + 1) ' '
   then malformed "malformed request line"
-  else
+  else (
     let m = String.sub s 0 sp1 in
     if not (token_valid m)
     then malformed "invalid method token"
     else (
       match
-        parse_target s (sp1 + 1) (sp2 - sp1 - 1),
-        parse_version_span s (sp2 + 1) (n - sp2 - 1)
+        ( parse_target s (sp1 + 1) (sp2 - sp1 - 1)
+        , parse_version_span s (sp2 + 1) (n - sp2 - 1) )
       with
-      | Some t, Some v ->
-        Stdlib.Ok (Ax_types.Method.of_string m, t, v)
-      | _ -> malformed "malformed request line")
+      | Some t, Some v -> Stdlib.Ok (Ax_types.Method.of_string m, t, v)
+      | _ -> malformed "malformed request line"))
 ;;
 
 let parse_content_length v =
@@ -150,14 +153,15 @@ let framing_headers headers =
     Ax_types.Headers.fold
       (fun (tes, cls) name value ->
          if ci_is name "transfer-encoding"
-         then (value :: tes, cls)
+         then value :: tes, cls
          else if ci_is name "content-length"
-         then (tes, value :: cls)
-         else (tes, cls))
+         then tes, value :: cls
+         else tes, cls)
       ([], [])
       headers
   in
   List.rev tes, List.rev cls
+;;
 
 let framing_of headers =
   let tes, cls = framing_headers headers in
@@ -207,7 +211,7 @@ let finish_line st bytes pos =
        st.method_ <- Some method_;
        st.target <- Some target_;
        st.version <- Some version_;
-       Buffer.clear st.line;
+       st.line <- None;
        st.line_cr <- false;
        st.head <- Some (Header_parser.create ~limits:st.limits ());
        st.phase <- Head;
@@ -216,19 +220,20 @@ let finish_line st bytes pos =
 
 let find_lf buf pos stop =
   let rec go i =
-    if i >= stop
-    then -1
-    else if Bytes.unsafe_get buf i = '\n' then i else go (i + 1)
+    if i >= stop then -1 else if Bytes.unsafe_get buf i = '\n' then i else go (i + 1)
   in
   (* [pos <= i < stop <= Bytes.length buf] is established by [feed]. *)
   go pos
+;;
 
-let line_step st buf pos stop =
+(* Partial request line already buffered: [line_cr] implies the buffer
+   ends with a '\\r' awaiting its '\\n'. *)
+let line_step_buffered st lb buf pos stop =
   if st.line_cr
   then
     if pos < stop && Bytes.get buf pos = '\n'
     then (
-      let bytes = Buffer.to_bytes st.line in
+      let bytes = Buffer.to_bytes lb in
       let bytes = Bytes.sub bytes 0 (Bytes.length bytes - 1) in
       finish_line st bytes (pos + 1))
     else if pos >= stop
@@ -239,7 +244,7 @@ let line_step st buf pos stop =
     let j = find_lf buf pos stop in
     if j < 0
     then (
-      Buffer.add_subbytes st.line buf pos (stop - pos);
+      Buffer.add_subbytes lb buf pos (stop - pos);
       st.line_cr <- stop > pos && Bytes.get buf (stop - 1) = '\r';
       S_need stop)
     else if j = pos
@@ -247,15 +252,39 @@ let line_step st buf pos stop =
       S_error (Ax_types.Error.Malformed_request { message = "bare LF in request line" })
     else if Bytes.get buf (j - 1) = '\r'
     then (
-      Buffer.add_subbytes st.line buf pos (j - 1 - pos);
-      finish_line st (Buffer.to_bytes st.line) (j + 1))
+      Buffer.add_subbytes lb buf pos (j - 1 - pos);
+      finish_line st (Buffer.to_bytes lb) (j + 1))
     else
       S_error (Ax_types.Error.Malformed_request { message = "bare LF in request line" }))
 ;;
 
+(* Fast path: the request line lies entirely inside this slice, so no
+   scratch buffer is allocated at all. *)
+let line_step_fresh st buf pos stop =
+  let j = find_lf buf pos stop in
+  if j < 0
+  then (
+    let lb = Buffer.create 128 in
+    Buffer.add_subbytes lb buf pos (stop - pos);
+    st.line <- Some lb;
+    st.line_cr <- stop > pos && Bytes.get buf (stop - 1) = '\r';
+    S_need stop)
+  else if j = pos
+  then S_error (Ax_types.Error.Malformed_request { message = "bare LF in request line" })
+  else if Bytes.get buf (j - 1) = '\r'
+  then finish_line st (Bytes.sub buf pos (j - 1 - pos)) (j + 1)
+  else S_error (Ax_types.Error.Malformed_request { message = "bare LF in request line" })
+;;
+
+let line_step st buf pos stop =
+  match st.line with
+  | Some lb -> line_step_buffered st lb buf pos stop
+  | None -> line_step_fresh st buf pos stop
+;;
+
 let create ?limits () =
   { limits = Option.value ~default:Limits.default limits
-  ; line = Buffer.create 128
+  ; line = None
   ; line_cr = false
   ; phase = Line
   ; method_ = None
