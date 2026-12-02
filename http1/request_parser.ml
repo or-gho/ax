@@ -37,41 +37,100 @@ let is_token_char c =
 let token_valid s = String.length s > 0 && String.for_all is_token_char s
 let has_ctl s = String.exists (fun c -> Char.code c < 0x20 || Char.code c = 0x7f) s
 
-let parse_target t =
-  if String.length t = 0 || t.[0] <> '/' || has_ctl t
+(* Case-sensitive span compare; bounds established by the caller. *)
+let span_eq s pos len lit =
+  let n = String.length lit in
+  len = n
+  && pos + len <= String.length s
+  && (
+    let rec go i =
+      i >= len
+      || (String.unsafe_get s (pos + i) = String.unsafe_get lit i && go (i + 1))
+    in
+    go 0)
+
+(* Case-insensitive compare of [s[pos..pos+len)] against an
+   already-lowercase literal; bounds are established by the caller. *)
+let span_eq_lower s pos len lit =
+  let n = String.length lit in
+  len = n
+  && pos + len <= String.length s
+  && (
+    let rec go i =
+      i >= len
+      || (let a = Char.code (String.unsafe_get s (pos + i)) in
+          let a = if a >= 65 && a <= 90 then a + 32 else a in
+          a = Char.code (String.unsafe_get lit i) && go (i + 1))
+    in
+    go 0)
+
+(* Case-insensitive full-string compare against a lowercase literal. *)
+let ci_is name lit =
+  let n = String.length name in
+  n = String.length lit
+  && span_eq_lower name 0 n lit
+
+let span_has_ctl s pos len =
+  let rec go i =
+    i < pos + len
+    && (
+      let c = Char.code (String.unsafe_get s i) in
+      (c < 0x20 || c = 0x7f) || go (i + 1))
+  in
+  go pos
+
+let parse_target s pos len =
+  if len = 0 || String.unsafe_get s pos <> '/' || span_has_ctl s pos len
   then None
   else (
-    match String.index_opt t '?' with
-    | None -> Some (Ax_types.Request.Target.make t)
-    | Some i ->
-      let path = String.sub t 0 i in
-      let query = String.sub t (i + 1) (String.length t - i - 1) in
-      if String.length path = 0 || path.[0] <> '/'
-      then None
-      else Some (Ax_types.Request.Target.make ~query path))
+    let q =
+      try Some (String.index_from s pos '?') with Not_found -> None
+    in
+    match q with
+    | Some i when i < pos + len ->
+      let path = String.sub s pos (i - pos) in
+      let query = String.sub s (i + 1) (pos + len - i - 1) in
+      Some (Ax_types.Request.Target.make ~query path)
+    | _ -> Some (Ax_types.Request.Target.make (String.sub s pos len)))
 ;;
 
-let parse_version = function
-  | "HTTP/1.1" -> Some Ax_types.Version.Http11
-  | "HTTP/1.0" -> Some Ax_types.Version.Http10
-  | _ -> None
+let parse_version_span s pos len =
+  if span_eq s pos len "HTTP/1.1"
+  then Some Ax_types.Version.Http11
+  else if span_eq s pos len "HTTP/1.0"
+  then Some Ax_types.Version.Http10
+  else None
+;;
+
+let malformed message =
+  Stdlib.Error (Ax_types.Error.Malformed_request { message })
 ;;
 
 let parse_request_line s =
-  match String.split_on_char ' ' s with
-  | [ m; target; version ] when m <> "" && target <> "" && version <> "" ->
+  let n = String.length s in
+  let sp1 =
+    try String.index s ' ' with Not_found -> -1
+  in
+  let sp2 =
+    if sp1 < 0
+    then -1
+    else
+      try String.index_from s (sp1 + 1) ' ' with Not_found -> -1
+  in
+  if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 >= n - 1 || String.contains_from s (sp2 + 1) ' '
+  then malformed "malformed request line"
+  else
+    let m = String.sub s 0 sp1 in
     if not (token_valid m)
-    then
-      Stdlib.Error (Ax_types.Error.Malformed_request { message = "invalid method token" })
+    then malformed "invalid method token"
     else (
-      let meth = Ax_types.Method.of_string m in
-      match parse_target target, parse_version version with
-      | Some t, Some v -> Stdlib.Ok (meth, t, v)
-      | _ ->
-        Stdlib.Error
-          (Ax_types.Error.Malformed_request { message = "malformed request line" }))
-  | _ ->
-    Stdlib.Error (Ax_types.Error.Malformed_request { message = "malformed request line" })
+      match
+        parse_target s (sp1 + 1) (sp2 - sp1 - 1),
+        parse_version_span s (sp2 + 1) (n - sp2 - 1)
+      with
+      | Some t, Some v ->
+        Stdlib.Ok (Ax_types.Method.of_string m, t, v)
+      | _ -> malformed "malformed request line")
 ;;
 
 let parse_content_length v =
@@ -83,9 +142,25 @@ let parse_content_length v =
   else None
 ;;
 
+(* Single fold collecting transfer-encoding/content-length values in
+   field order; [ci_is] avoids the per-field lowercase copies of
+   [Headers.get_all]. *)
+let framing_headers headers =
+  let tes, cls =
+    Ax_types.Headers.fold
+      (fun (tes, cls) name value ->
+         if ci_is name "transfer-encoding"
+         then (value :: tes, cls)
+         else if ci_is name "content-length"
+         then (tes, value :: cls)
+         else (tes, cls))
+      ([], [])
+      headers
+  in
+  List.rev tes, List.rev cls
+
 let framing_of headers =
-  let tes = Ax_types.Headers.get_all headers "transfer-encoding" in
-  let cls = Ax_types.Headers.get_all headers "content-length" in
+  let tes, cls = framing_headers headers in
   let is_chunked v =
     List.exists
       (fun t -> String.lowercase_ascii (String.trim t) = "chunked")
@@ -126,7 +201,7 @@ let finish_line st bytes pos =
   match Limits.check_request_line st.limits (Bytes.length bytes) with
   | Some e -> S_error e
   | None ->
-    (match parse_request_line (Bytes.to_string bytes) with
+    (match parse_request_line (Bytes.unsafe_to_string bytes) with
      | Stdlib.Error e -> S_error e
      | Stdlib.Ok (method_, target_, version_) ->
        st.method_ <- Some method_;
@@ -138,6 +213,15 @@ let finish_line st bytes pos =
        st.phase <- Head;
        S_ok pos)
 ;;
+
+let find_lf buf pos stop =
+  let rec go i =
+    if i >= stop
+    then -1
+    else if Bytes.unsafe_get buf i = '\n' then i else go (i + 1)
+  in
+  (* [pos <= i < stop <= Bytes.length buf] is established by [feed]. *)
+  go pos
 
 let line_step st buf pos stop =
   if st.line_cr
@@ -152,10 +236,7 @@ let line_step st buf pos stop =
     else
       S_error (Ax_types.Error.Malformed_request { message = "bare CR in request line" })
   else (
-    let rec find i =
-      if i >= stop then -1 else if Bytes.get buf i = '\n' then i else find (i + 1)
-    in
-    let j = find pos in
+    let j = find_lf buf pos stop in
     if j < 0
     then (
       Buffer.add_subbytes st.line buf pos (stop - pos);

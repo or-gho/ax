@@ -15,23 +15,23 @@ type fend =
   | Found of int
 
 let find_end b =
-  let len = Bytes.length b in
+  let len = Buffer.length b in
   let rec go i =
     if i >= len
     then Need_more
     else (
-      let c = Bytes.get b i in
+      let c = Buffer.nth b i in
       if c = '\r'
       then
         if
           i + 3 < len
-          && Bytes.get b (i + 1) = '\n'
-          && Bytes.get b (i + 2) = '\r'
-          && Bytes.get b (i + 3) = '\n'
+          && Buffer.nth b (i + 1) = '\n'
+          && Buffer.nth b (i + 2) = '\r'
+          && Buffer.nth b (i + 3) = '\n'
         then Found i
         else if i + 1 < len
         then
-          if Bytes.get b (i + 1) = '\n' then go (i + 2) else Bad "bare CR in header block"
+          if Buffer.nth b (i + 1) = '\n' then go (i + 2) else Bad "bare CR in header block"
         else Need_more
       else if c = '\n'
       then Bad "bare LF in header block"
@@ -40,42 +40,57 @@ let find_end b =
   go 0
 ;;
 
-let parse_headers (limits : Limits.t) block =
-  let s = Bytes.to_string block in
-  if String.length s = 0
+(* Index of the first [c] in [s[i..endpos)], or [endpos] when absent.
+   Callers establish [0 <= i <= endpos <= String.length s]. *)
+let rec find_byte s i endpos c =
+  if i >= endpos
+  then i
+  else if String.unsafe_get s i = c then i else find_byte s (i + 1) endpos c
+
+(* Parses one header line span [ls,le) into a (name, value) pair;
+   [None] when no colon is present. *)
+let header_field s ls le =
+  let c = find_byte s ls le ':' in
+  if c >= le
+  then None
+  else
+    let name = String.sub s ls (c - ls) in
+    let value = String.trim (String.sub s (c + 1) (le - c - 1)) in
+    Some (name, value)
+
+(* Scans header lines directly over [s[0..endpos)) — the block excludes the
+   terminating CRLFCRLF but intermediate line breaks are all CRLF (bare
+   CR/LF is rejected by [find_end]). Equivalent to splitting on '\\n' and
+   stripping a trailing '\\r' per line, without intermediate substrings.
+   Returns fields reversed with their count. *)
+let rec scan_lines s endpos ls fields count =
+  if ls >= endpos
+  then Ok (fields, count)
+  else
+    let nl = find_byte s ls endpos '\n' in
+    let le =
+      if nl > ls && String.unsafe_get s (nl - 1) = '\r' then nl - 1 else nl
+    in
+    if le <= ls
+    then scan_lines s endpos (nl + 1) fields count
+    else (
+      match header_field s ls le with
+      | None ->
+        Error
+          (Ax_types.Error.Malformed_request { message = "header line missing colon" })
+      | Some field -> scan_lines s endpos (nl + 1) (field :: fields) (count + 1))
+
+let parse_headers (limits : Limits.t) s endpos =
+  if endpos = 0
   then Ok Ax_types.Headers.empty
   else (
-    let fields = ref [] in
-    let rec loop = function
-      | [] -> Ok (List.rev !fields)
-      | line :: rest ->
-        let line =
-          if String.length line > 0 && line.[String.length line - 1] = '\r'
-          then String.sub line 0 (String.length line - 1)
-          else line
-        in
-        if line = ""
-        then loop rest
-        else (
-          match String.index_opt line ':' with
-          | None ->
-            Error
-              (Ax_types.Error.Malformed_request { message = "header line missing colon" })
-          | Some idx ->
-            let name = String.sub line 0 idx in
-            let value =
-              String.trim (String.sub line (idx + 1) (String.length line - idx - 1))
-            in
-            fields := (name, value) :: !fields;
-            loop rest)
-    in
-    match loop (String.split_on_char '\n' s) with
+    match scan_lines s endpos 0 [] 0 with
     | Error e -> Error e
-    | Ok fields ->
-      if List.length fields > limits.max_header_count
+    | Ok (fields, count) ->
+      if count > limits.max_header_count
       then Error (Ax_types.Error.Malformed_request { message = "too many headers" })
       else (
-        match Ax_types.Headers.of_list fields with
+        match Ax_types.Headers.of_list (List.rev fields) with
         | Ok headers -> Ok headers
         | Error msg -> Error (Ax_types.Error.Malformed_request { message = msg })))
 ;;
@@ -95,8 +110,7 @@ let feed st ~buf ~off ~len =
     let prev = Buffer.length st.buf in
     Buffer.add_subbytes st.buf buf off len;
     let total = Buffer.length st.buf in
-    let bytes = Buffer.to_bytes st.buf in
-    match find_end bytes with
+    match find_end st.buf with
     | Need_more ->
       (match Limits.check_header_bytes st.limits total with
        | Some e -> Error e, len
@@ -106,8 +120,11 @@ let feed st ~buf ~off ~len =
       (match Limits.check_header_bytes st.limits (endpos + 4) with
        | Some e -> Error e, len
        | None ->
-         let block = Bytes.sub bytes 0 endpos in
-         (match parse_headers st.limits block with
+         (* [Buffer.to_bytes] returns a fresh, never-mutated bytes; the
+            unsafe alias is safe because [st.buf] is not read again once
+            [finished] is set. *)
+         let s = Bytes.unsafe_to_string (Buffer.to_bytes st.buf) in
+         (match parse_headers st.limits s endpos with
           | Error e -> Error e, len
           | Ok headers ->
             st.finished <- true;

@@ -44,7 +44,89 @@ let head_string resp headers =
   Buffer.contents buf
 ;;
 
-let serialize resp =
+(* Case-insensitive compare of [name] against an already-lowercase literal;
+   equivalent to [String.lowercase_ascii name = lit] but allocation-free. *)
+let ci_is name lit =
+  let n = String.length name in
+  if n <> String.length lit
+  then false
+  else (
+    let rec go i =
+      i >= n
+      || (let a = Char.code (String.unsafe_get name i) in
+          let a = if a >= 65 && a <= 90 then a + 32 else a in
+          a = Char.code (String.unsafe_get lit i) && go (i + 1))
+    in
+    go 0)
+
+let rec uint_len n = if n < 10 then 1 else 1 + uint_len (n / 10)
+
+let rec write_uint buf pos n =
+  if n < 10
+  then (
+    Bytes.unsafe_set buf pos (Char.unsafe_chr (48 + n));
+    pos + 1)
+  else (
+    let p = write_uint buf pos (n / 10) in
+    Bytes.unsafe_set buf p (Char.unsafe_chr (48 + n mod 10));
+    p + 1)
+
+let blit_str buf pos s =
+  let l = String.length s in
+  Bytes.blit_string s 0 buf pos l;
+  pos + l
+
+let set2 buf pos a b =
+  Bytes.unsafe_set buf pos a;
+  Bytes.unsafe_set buf (pos + 1) b;
+  pos + 2
+
+(* Exact head length in bytes; must mirror [emit_head] precisely. *)
+let head_length resp hlen inject_cl body_len =
+  let status = Ax_types.Response.status resp in
+  let code = Ax_types.Status.code status in
+  assert (code >= 100 && code <= 599);
+  let reason = Ax_types.Status.reason status in
+  let rlen = if reason = "" then 0 else 1 + String.length reason in
+  (* version is always 8 chars ("HTTP/1.x"); code is always 3 digits. *)
+  8 + 1 + 3 + rlen + 2 + hlen
+  + (if inject_cl then String.length "content-length" + 2 + uint_len body_len + 2 else 0)
+  + 2
+
+type prepared =
+  { headers : Ax_types.Headers.t
+  ; inject_cl : bool
+  ; body_len : int
+  ; wire : string
+  ; wire_len : int
+  ; head_len : int
+  ; total : int
+  }
+
+(* One pass over headers: detect framing fields and measure serialized
+   header bytes; [ci_is] avoids the per-field lowercase copies of
+   [Headers.mem]. *)
+let header_stats headers =
+  Ax_types.Headers.fold
+    (fun (cl, te, l) name value ->
+       (
+         cl || ci_is name "content-length"
+       , te || ci_is name "transfer-encoding"
+       , l + String.length name + String.length value + 4
+       ))
+    (false, false, 0)
+    headers
+
+let wire_body has_te headers body =
+  (* A fixed body under an explicit [Transfer-Encoding: chunked] must be
+     framed — emitting raw bytes would produce a corrupt response. *)
+  if has_te && chunked_te headers
+  then
+    let w = encode_chunk body ^ final_chunk in
+    w, String.length w
+  else body, String.length body
+
+let prepare resp =
   let body_t = Ax_types.Response.body resp in
   if Ax_types.Body.is_stream body_t
   then
@@ -57,40 +139,81 @@ let serialize resp =
       Error (Ax_types.Error.Internal { message = "response body already consumed" })
     | Some body ->
       let headers = Ax_types.Response.headers resp in
-      let has_cl = Ax_types.Headers.mem headers "content-length" in
-      let has_te = Ax_types.Headers.mem headers "transfer-encoding" in
-      let headers =
-        if (not has_cl) && not has_te
-        then (
-          match
-            Ax_types.Headers.add
-              "content-length"
-              (string_of_int (String.length body))
-              headers
-          with
-          | Ok h -> h
-          | Error _ -> headers)
-        else headers
-      in
-      (* A fixed body under an explicit [Transfer-Encoding: chunked] must be
-         framed — emitting raw bytes would produce a corrupt response. *)
-      let wire =
-        if has_te && chunked_te headers then encode_chunk body ^ final_chunk else body
-      in
-      Ok (Bytes.of_string (head_string resp headers ^ wire)))
+      let has_cl, has_te, hlen = header_stats headers in
+      let inject_cl = not has_cl && not has_te in
+      let body_len = String.length body in
+      let wire, wire_len = wire_body has_te headers body in
+      let head_len = head_length resp hlen inject_cl body_len in
+      Ok
+        { headers
+        ; inject_cl
+        ; body_len
+        ; wire
+        ; wire_len
+        ; head_len
+        ; total = head_len + wire_len
+        })
+
+let emit_head buf pos resp p =
+  let status = Ax_types.Response.status resp in
+  let code = Ax_types.Status.code status in
+  let reason = Ax_types.Status.reason status in
+  let pos =
+    blit_str buf pos (Ax_types.Version.to_string (Ax_types.Response.version resp))
+  in
+  Bytes.unsafe_set buf pos ' ';
+  let pos = write_uint buf (pos + 1) code in
+  let pos =
+    if reason = ""
+    then pos
+    else (
+      Bytes.unsafe_set buf pos ' ';
+      blit_str buf (pos + 1) reason)
+  in
+  let pos = set2 buf pos '\r' '\n' in
+  let pos =
+    Ax_types.Headers.fold
+      (fun p name value ->
+         let p = blit_str buf p name in
+         let p = set2 buf p ':' ' ' in
+         let p = blit_str buf p value in
+         set2 buf p '\r' '\n')
+      pos
+      p.headers
+  in
+  let pos =
+    if p.inject_cl
+    then
+      let q = blit_str buf pos "content-length: " in
+      let q = write_uint buf q p.body_len in
+      set2 buf q '\r' '\n'
+    else pos
+  in
+  set2 buf pos '\r' '\n'
+
+let serialize resp =
+  match prepare resp with
+  | Error e -> Error e
+  | Ok p ->
+    let out = Bytes.create p.total in
+    let pos = emit_head out 0 resp p in
+    assert (pos = p.head_len);
+    Bytes.blit_string p.wire 0 out pos p.wire_len;
+    Ok out
 ;;
 
 let serialize_into resp ~buf ~off ~len =
   assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
-  match serialize resp with
+  match prepare resp with
   | Error e -> Error e
-  | Ok bytes ->
-    let n = Bytes.length bytes in
-    if n > len
+  | Ok p ->
+    if p.total > len
     then Error (Ax_types.Error.Internal { message = "serialize_into buffer too small" })
     else (
-      Bytes.blit bytes 0 buf off n;
-      Ok n)
+      let pos = emit_head buf off resp p in
+      assert (pos = off + p.head_len);
+      Bytes.blit_string p.wire 0 buf pos p.wire_len;
+      Ok p.total)
 ;;
 
 let status_allows_body resp =
