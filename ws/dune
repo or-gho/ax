@@ -1,0 +1,8 @@
+(library
+ (name ax_ws)
+ (public_name ax.ws)
+ (libraries ax.types))
+
+(mdx
+ (files README.md)
+ (libraries ax ax.ws))
