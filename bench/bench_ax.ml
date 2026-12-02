@@ -367,6 +367,76 @@ let bench_tcp_concurrent () =
   ]
 ;;
 
+(* ---------- 5c. Poller readiness latency ----------
+   Socketpair ping-pong: write one byte, wait for read readiness,
+   drain. Run under AX_POLLER=epoll|poll to compare backends; the
+   selected backend is printed with the latency distribution. *)
+
+let extra_lines = ref []
+
+let bench_poller () =
+  let iters = 20_000 in
+  let warmup = 1_000 in
+  let a, b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let p = Io.Poller.create () ~max_events:16 in
+  Io.Poller.add p b ~id:1 ~read:true ~write:false;
+  let wbuf = Bytes.make 1 'x' in
+  let rbuf = Bytes.create 1 in
+  let lat = Array.make iters 0.0 in
+  let idx = ref 0 in
+  let op () =
+    ignore (Unix.write a wbuf 0 1);
+    let t0 = Unix.gettimeofday () in
+    let n = Io.Poller.wait p ~timeout_ms:5000 in
+    lat.(!idx) <- (Unix.gettimeofday () -. t0) *. 1e9;
+    incr idx;
+    assert (n >= 1);
+    ignore (Unix.read b rbuf 0 1)
+  in
+  for _ = 1 to warmup do
+    op ()
+  done;
+  idx := 0;
+  Gc.full_major ();
+  let overhead = Bench_harness.baseline_overhead iters in
+  let s0 = Gc.quick_stat () in
+  let t0 = Unix.gettimeofday () in
+  for _ = 1 to iters do
+    op ()
+  done;
+  let secs = Unix.gettimeofday () -. t0 in
+  let s1 = Gc.quick_stat () in
+  let words =
+    Float.max
+      0.0
+      ((s1.Gc.minor_words -. s0.Gc.minor_words -. overhead) /. float_of_int iters)
+  in
+  let sorted = Array.sub lat 0 iters in
+  Array.sort compare sorted;
+  let pct q = sorted.(min (iters - 1) (iters * q / 100)) in
+  extra_lines
+  := Printf.sprintf
+       "poller.wait backend=%s iters=%d latency_ns: min=%.0f p50=%.0f p99=%.0f max=%.0f"
+       (Io.Poller.backend_name p)
+       iters
+       sorted.(0)
+       (pct 50)
+       (pct 99)
+       sorted.(iters - 1)
+     :: !extra_lines;
+  Io.Poller.close p;
+  Unix.close a;
+  Unix.close b;
+  [ { Bench_harness.name = "poller.wait.readiness"
+    ; iterations = iters
+    ; seconds = secs
+    ; ops_per_sec = float_of_int iters /. secs
+    ; ns_per_op = secs *. 1e9 /. float_of_int iters
+    ; words_per_op = words
+    }
+  ]
+;;
+
 (* ---------- main ---------- *)
 
 let () =
@@ -377,6 +447,8 @@ let () =
     @ [ bench_pipeline () ]
     @ bench_tcp ()
     @ bench_tcp_concurrent ()
+    @ bench_poller ()
   in
-  Bench_harness.print_table results
+  Bench_harness.print_table results;
+  List.iter print_endline !extra_lines
 ;;

@@ -40,7 +40,8 @@ val configure_client_socket : Unix.file_descr -> unit
     listener sockets via SO_REUSEPORT, spawns one long-lived worker Domain
     per listener, and passes [Ax_core.App.handle app] as the sole request
     callback. Each worker multiplexes its listener plus active connections
-    through [Unix.poll], enforcing per-connection read/write deadlines.
+    through [Poller] (epoll/kqueue/poll readiness multiplexer), enforcing
+    per-connection read/write deadlines.
     [shutdown] is polled each iteration; once it returns [true] the worker
     stops accepting (listener receive-shutdown + pending accepts discarded),
     immediately closes idle connections, keeps servicing in-flight requests

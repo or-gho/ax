@@ -49,23 +49,16 @@ let validate config =
 
 (* ---------------- fixed N-domain worker pool ---------------- *)
 
-(* poll(2) event masks (POSIX values; OCaml's Unix exposes no poll binding). *)
-module Poll = struct
-  let in_ = 0x001
-  let out = 0x004
-  let err = 0x008
-  let hup = 0x010
-  let nval = 0x020
-end
-
-external c_poll : Unix.file_descr array -> int array -> int -> int = "ax_poll"
-
+(* [Poller] id == fd: listener and connection descriptors are registered
+   under their own descriptor number, so ready events map straight back
+   into [conns]. *)
 type worker_conn =
   { fd : Unix.file_descr
   ; c : Connection.t
   ; rbuf : bytes
   ; mutable last_read : float
   ; mutable last_write : float
+  ; mutable reg_wr : bool
   }
 
 let io_error msg = Error (Ax_types.Error.Io { message = msg })
@@ -171,14 +164,15 @@ let service_read kfd =
   | Error `Closed -> false
 ;;
 
-let close_conn conns kfd =
+let close_conn poller conns kfd =
+  Poller.remove poller kfd.fd;
   Connection.close kfd.c;
   (try Unix.close kfd.fd with
    | _ -> ());
-  Hashtbl.remove conns kfd.fd
+  Hashtbl.remove conns (Poller.descr_of_fd kfd.fd)
 ;;
 
-let rec accept_all listen_fd cfg app conns =
+let rec accept_all poller listen_fd cfg app conns =
   match
     try Ok (Unix.accept listen_fd) with
     | e when is_would_block e -> Error `Again
@@ -197,14 +191,16 @@ let rec accept_all listen_fd cfg app conns =
     let now = Unix.gettimeofday () in
     Hashtbl.replace
       conns
-      fd
+      (Poller.descr_of_fd fd)
       { fd
       ; c = Connection.create ~limits app
       ; rbuf = Bytes.create 65536
       ; last_read = now
       ; last_write = now
+      ; reg_wr = false
       };
-    accept_all listen_fd cfg app conns
+    Poller.add poller fd ~id:(Poller.descr_of_fd fd) ~read:true ~write:false;
+    accept_all poller listen_fd cfg app conns
 ;;
 
 (* Accepts and immediately closes pending connections; used while draining so
@@ -235,7 +231,7 @@ let conn_timeouts cfg kfd =
 ;;
 
 (* Closes every connection not actively servicing a request. *)
-let close_idle conns =
+let close_idle poller conns =
   let idle = ref [] in
   Hashtbl.iter
     (fun fd kfd -> if not (Connection.in_flight kfd.c) then idle := fd :: !idle)
@@ -243,18 +239,18 @@ let close_idle conns =
   List.iter
     (fun fd ->
        match Hashtbl.find_opt conns fd with
-       | Some kfd -> close_conn conns kfd
+       | Some kfd -> close_conn poller conns kfd
        | None -> ())
     !idle
 ;;
 
-let close_all conns =
+let close_all poller conns =
   let remaining = Hashtbl.fold (fun _ kfd acc -> kfd :: acc) conns [] in
-  List.iter (fun kfd -> close_conn conns kfd) remaining
+  List.iter (fun kfd -> close_conn poller conns kfd) remaining
 ;;
 
 (* Deadline sweep: close connections past their read/write/idle timeout. *)
-let sweep_expired cfg conns =
+let sweep_expired poller cfg conns =
   let now = Unix.gettimeofday () in
   let expired = ref [] in
   Hashtbl.iter
@@ -265,55 +261,72 @@ let sweep_expired cfg conns =
   List.iter
     (fun fd ->
        match Hashtbl.find_opt conns fd with
-       | Some kfd -> close_conn conns kfd
+       | Some kfd -> close_conn poller conns kfd
        | None -> ())
     !expired
 ;;
 
 (* Starts graceful drain: stop accepting on this worker's listener, close idle
    connections, and arm the grace deadline for in-flight requests. *)
-let begin_drain cfg listen_fd drain_deadline conns =
+let begin_drain cfg listen_fd drain_deadline poller conns =
   drain_deadline := Unix.gettimeofday () +. (float_of_int cfg.shutdown_grace_ms /. 1000.);
   (try Unix.shutdown listen_fd Unix.SHUTDOWN_RECEIVE with
    | _ -> ());
-  close_idle conns
+  close_idle poller conns
 ;;
 
 (* One drain iteration: closes connections that went idle; returns [true] when
    the worker may stop (nothing left, or the grace deadline has passed). *)
-let drain_step conns drain_deadline =
-  close_idle conns;
+let drain_step poller conns drain_deadline =
+  close_idle poller conns;
   Hashtbl.length conns = 0 || Unix.gettimeofday () > !drain_deadline
 ;;
 
-(* Services every connection flagged in [poll_ev]: reads pending input,
-   drains pending output, and closes dead/finished connections. *)
-let service_events conns poll_fds poll_ev n_conns =
-  for j = 1 to n_conns do
-    let rev = poll_ev.(j) in
-    match Hashtbl.find_opt conns poll_fds.(j) with
+(* Keeps the poller write-interest in sync with pending output: a
+   connection only asks for POLLOUT/EPOLLOUT while it has bytes to
+   flush, so level-triggered readiness cannot spin on a writable
+   socket with an empty queue. *)
+let sync_write poller kfd =
+  let want = Connection.readable kfd.c > 0 in
+  if want <> kfd.reg_wr
+  then (
+    Poller.modify poller kfd.fd ~id:(Poller.descr_of_fd kfd.fd) ~read:true ~write:want;
+    kfd.reg_wr <- want)
+;;
+
+(* Services one ready connection flagged by [Poller] event [flags]. *)
+let service_event poller conns kfd flags =
+  let want_pump = Connection.want_pump kfd.c in
+  if flags <> 0 || want_pump
+  then (
+    let hup = flags land (Poller.flag_error lor Poller.flag_hup) <> 0 in
+    let alive =
+      (if flags land Poller.flag_read <> 0 then service_read kfd else true)
+      && if flags land Poller.flag_write <> 0 || want_pump then drain_conn kfd else true
+    in
+    if
+      (hup && flags land Poller.flag_read = 0)
+      || (not alive)
+      || Connection.state kfd.c = Connection.Closed
+    then close_conn poller conns kfd
+    else sync_write poller kfd)
+;;
+
+(* Services every connection reported ready by [Poller.wait]. *)
+let service_events poller conns nready =
+  for i = 0 to nready - 1 do
+    let id = Poller.event_id poller i in
+    let flags = Poller.event_flags poller i in
+    match Hashtbl.find_opt conns id with
     | None -> ()
-    | Some kfd ->
-      let want_pump = Connection.want_pump kfd.c in
-      if rev <> 0 || want_pump
-      then (
-        let hup = rev land (Poll.err lor Poll.nval lor Poll.hup) <> 0 in
-        let alive =
-          (if rev land Poll.in_ <> 0 then service_read kfd else true)
-          && if rev land Poll.out <> 0 || want_pump then drain_conn kfd else true
-        in
-        if
-          (hup && rev land Poll.in_ = 0)
-          || (not alive)
-          || Connection.state kfd.c = Connection.Closed
-        then close_conn conns kfd)
+    | Some kfd -> service_event poller conns kfd flags
   done
 ;;
 
 (* One poll-and-dispatch tick: computes the next deadline-bounded wait,
-   polls listener + connections, accepts (or discards while draining), and
-   services ready connections. *)
-let step_once cfg listen_fd conns draining app =
+   waits on the poller (listener + connections are pre-registered),
+   accepts (or discards while draining), and services ready connections. *)
+let step_once cfg listen_fd conns draining app poller =
   let now = Unix.gettimeofday () in
   let pollto = ref 250 in
   Hashtbl.iter
@@ -326,25 +339,24 @@ let step_once cfg listen_fd conns draining app =
          next [read_out], so cap the idle wait at 25 ms. *)
        if Connection.want_pump kfd.c then pollto := min !pollto 25)
     conns;
-  let n_conns = Hashtbl.length conns in
-  let poll_fds = Array.make (n_conns + 1) listen_fd in
-  let poll_ev = Array.make (n_conns + 1) 0 in
-  poll_ev.(0) <- Poll.in_;
-  let i = ref 1 in
-  Hashtbl.iter
-    (fun fd kfd ->
-       poll_fds.(!i) <- fd;
-       poll_ev.(!i) <- (Poll.in_ lor if Connection.readable kfd.c > 0 then Poll.out else 0);
-       incr i)
-    conns;
-  let _ready = c_poll poll_fds poll_ev !pollto in
-  if poll_ev.(0) land Poll.in_ <> 0
-  then if !draining then discard_pending listen_fd else accept_all listen_fd cfg app conns;
-  service_events conns poll_fds poll_ev n_conns
+  let nready = Poller.wait poller ~timeout_ms:!pollto in
+  for i = 0 to nready - 1 do
+    if
+      Poller.event_id poller i = Poller.descr_of_fd listen_fd
+      && Poller.event_flags poller i land Poller.flag_read <> 0
+    then
+      if !draining
+      then discard_pending listen_fd
+      else accept_all poller listen_fd cfg app conns
+  done;
+  service_events poller conns nready
 ;;
 
-let worker_loop listen_fd cfg app shutdown =
+let worker_loop listen_fd cfg app shutdown register_poller =
   let conns = Hashtbl.create 64 in
+  let poller = Poller.create () ~max_events:1024 in
+  register_poller poller;
+  Poller.add poller listen_fd ~id:(Poller.descr_of_fd listen_fd) ~read:true ~write:false;
   let stop = ref false in
   let draining = ref false in
   let drain_deadline = ref 0.0 in
@@ -352,22 +364,24 @@ let worker_loop listen_fd cfg app shutdown =
     if (not !draining) && shutdown ()
     then (
       draining := true;
-      begin_drain cfg listen_fd drain_deadline conns);
+      begin_drain cfg listen_fd drain_deadline poller conns);
     if !draining && Hashtbl.length conns = 0
     then stop := true
     else (
-      step_once cfg listen_fd conns draining app;
-      sweep_expired cfg conns;
+      step_once cfg listen_fd conns draining app poller;
+      sweep_expired poller cfg conns;
       (* graceful drain: close connections that went idle, and stop once
          nothing is in flight or the grace deadline has passed. *)
-      if !draining && drain_step conns drain_deadline
+      if !draining && drain_step poller conns drain_deadline
       then (
-        close_all conns;
+        close_all poller conns;
         stop := true))
   done;
+  close_all poller conns;
+  Poller.remove poller listen_fd;
   (try Unix.close listen_fd with
    | _ -> ());
-  close_all conns
+  Poller.close poller
 ;;
 
 let spawn_workers n f =
@@ -392,11 +406,32 @@ let serve ?(shutdown = fun () -> false) config app =
        (match open_listeners cfg.host cfg.port cfg.workers with
         | Error _ as e -> e
         | Ok fds ->
+          (* Live pollers registered by workers so the monitor domain can
+             wake every blocked [Poller.wait] the moment [shutdown] flips. *)
+          let poller_lock = Mutex.create () in
+          let pollers = ref [] in
+          let register_poller p =
+            Mutex.protect poller_lock (fun () -> pollers := p :: !pollers)
+          in
           let domains =
             List.map
-              (fun fd -> Domain.spawn (fun () -> worker_loop fd cfg app shutdown))
+              (fun fd ->
+                 Domain.spawn (fun () -> worker_loop fd cfg app shutdown register_poller))
               fds
           in
+          let monitor =
+            Domain.spawn (fun () ->
+              let rec loop () =
+                if shutdown ()
+                then
+                  Mutex.protect poller_lock (fun () -> List.iter Poller.wakeup !pollers)
+                else (
+                  Unix.sleepf 0.01;
+                  loop ())
+              in
+              loop ())
+          in
           List.iter Domain.join domains;
+          Domain.join monitor;
           Ok ()))
 ;;
