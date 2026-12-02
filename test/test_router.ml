@@ -258,7 +258,7 @@ let%expect_test "radix lookup allocation by match kind" =
     param_w
     wild_w
     fail_w;
-  [%expect {| radix.lookup static=40 param=38 wild=20 fail=0 |}]
+  [%expect {| radix.lookup static=36 param=38 wild=16 fail=0 |}]
 ;;
 
 (* ---------- oracle equivalence: Radix vs Simple ---------- *)

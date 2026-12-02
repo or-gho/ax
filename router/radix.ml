@@ -203,9 +203,14 @@ let lookup router method_ path =
     match best with
     | Some (t, caps) ->
       let params =
-        match Params.of_list (materialize path caps []) with
-        | Ok params -> params
-        | Error _ -> assert false
+        match caps with
+        | [] -> Params.empty
+        | _ ->
+          match Params.of_list (materialize path caps []) with
+          | Ok params -> params
+          (* Unreachable: [Path_pattern.compile] rejects duplicate parameter
+             names, so the captured (name, value) pairs are unique. *)
+          | Error _ -> assert false
       in
       assert (Params.length params = t.param_count);
       Match (t.value, params)
