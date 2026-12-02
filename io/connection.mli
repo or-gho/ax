@@ -6,7 +6,13 @@ type state =
   | Streaming
   | Keep_alive
   | Closing
+  | Upgraded
   | Closed
+
+(** [Upgraded] means the connection produced a [101 Switching Protocols]
+    response whose bytes have been fully flushed; ownership of the socket
+    is being handed to the response's upgrade handler outside the HTTP
+    state machine. *)
 
 (** [Streaming] means a streaming response body is being pulled incrementally:
     headers are already in the output buffer and chunks are framed
@@ -15,6 +21,17 @@ type state =
 
 type t
 
+(** Optional admission gate for protocol upgrades (e.g. WebSocket). When
+    a dispatched response carries [Response.upgrade_handler], [acquire]
+    runs BEFORE the 101 is serialized: [false] replaces the response with
+    [503 Service Unavailable]; [true] reserves a slot released exactly
+    once — by the upgrade runner on handoff, or by [close] if the
+    connection dies first. *)
+type upgrade_gate =
+  { acquire : unit -> bool
+  ; release : unit -> unit
+  }
+
 (** Creates a sequential request/response state machine for one connection.
     The machine owns no socket: callers shuttle bytes via [feed]/[read_out].
     Phase 1 keeps alive HTTP/1.1 connections unless [Connection: close] is
@@ -22,7 +39,7 @@ type t
     Streaming responses ([Ax_types.Body.is_stream]) are pumped lazily whenever
     the output buffer has headroom — both right after dispatch and inside
     [read_out] as the socket drains. *)
-val create : ?limits:Ax_http1.Limits.t -> Ax_core.App.t -> t
+val create : ?limits:Ax_http1.Limits.t -> ?upgrade_gate:upgrade_gate -> Ax_core.App.t -> t
 
 val state : t -> state
 
@@ -90,5 +107,20 @@ val pending_writev : t -> int
     with a full buffer). *)
 val out_advance : t -> int -> unit
 
-(** Releases buffers and moves to [Closed]; idempotent. *)
+(** Releases buffers and moves to [Closed]; idempotent. Releases a held
+    upgrade-gate slot when the upgrade was never taken. *)
 val close : t -> unit
+
+(** [Some fn] once the connection reaches [Upgraded]: the response's
+    upgrade handler plus proof that the 101 bytes are fully flushed.
+    Taking clears the pending upgrade so [close] will not release the
+    gate slot — ownership (and the release obligation) transfers to the
+    caller. Returns [None] in every other state. *)
+val take_upgrade : t -> (Ax_types.Response.upgrade_transport -> unit) option
+
+(** Snapshot of unread input bytes still buffered after the last parsed
+    request — pipelined bytes that belong to the upgraded protocol (e.g.
+    a WebSocket frame sent in the same TCP segment as the Upgrade
+    request). Callers must drain this into the upgrade transport BEFORE
+    reading the socket. *)
+val take_input : t -> bytes

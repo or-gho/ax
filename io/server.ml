@@ -9,6 +9,7 @@ type config =
   ; shutdown_grace_ms : int
   ; tls : Tls.config option
   ; workers : int
+  ; max_upgraded_connections : int
   }
 
 let default =
@@ -22,6 +23,7 @@ let default =
   ; shutdown_grace_ms = 10000
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
+  ; max_upgraded_connections = 256
   }
 ;;
 
@@ -44,6 +46,8 @@ let validate config =
   then Error "shutdown_grace_ms must be >= 0"
   else if config.workers < 1
   then Error "workers must be >= 1"
+  else if config.max_upgraded_connections < 0
+  then Error "max_upgraded_connections must be >= 0"
   else Ok config
 ;;
 
@@ -60,6 +64,60 @@ type worker_conn =
   ; mutable last_write : float
   ; mutable reg_wr : bool
   }
+
+(* Tracks live protocol-upgrade (e.g. WebSocket) handler domains across
+   workers so [serve] can join them during shutdown. The gate enforces
+   [max_upgraded_connections]: [acquire] is called at dispatch time
+   (before the 101 is serialized), [release] exactly once per acquired
+   slot — by the upgrade domain's finalizer, or by [Connection.close]
+   if the connection dies before handoff. *)
+type upgrade_pool =
+  { gate : Connection.upgrade_gate
+  ; lock : Mutex.t
+  ; mutable domains : (int * unit Domain.t) list
+  ; mutable next_id : int
+  }
+
+let make_upgrade_gate max_upgrades =
+  let lock = Mutex.create () in
+  let count = ref 0 in
+  let g : Connection.upgrade_gate =
+    { acquire =
+        (fun () ->
+          Mutex.protect lock (fun () ->
+            if !count < max_upgrades
+            then (
+              incr count;
+              true)
+            else false))
+    ; release = (fun () -> Mutex.protect lock (fun () -> decr count))
+    }
+  in
+  g
+;;
+
+let make_upgrade_pool max_upgrades =
+  { gate = make_upgrade_gate max_upgrades
+  ; lock = Mutex.create ()
+  ; domains = []
+  ; next_id = 0
+  }
+;;
+
+let pool_track pool d =
+  let id =
+    Mutex.protect pool.lock (fun () ->
+      pool.next_id <- pool.next_id + 1;
+      pool.next_id)
+  in
+  Mutex.protect pool.lock (fun () -> pool.domains <- (id, d) :: pool.domains);
+  id
+;;
+
+let pool_untrack pool id =
+  Mutex.protect pool.lock (fun () ->
+    pool.domains <- List.filter (fun (i, _) -> i <> id) pool.domains)
+;;
 
 let io_error msg = Error (Ax_types.Error.Io { message = msg })
 
@@ -172,7 +230,7 @@ let close_conn poller conns kfd =
   Hashtbl.remove conns (Poller.descr_of_fd kfd.fd)
 ;;
 
-let rec accept_all poller listen_fd cfg app conns =
+let rec accept_all poller listen_fd cfg app conns pool =
   match
     try Ok (Unix.accept listen_fd) with
     | e when is_would_block e -> Error `Again
@@ -193,14 +251,14 @@ let rec accept_all poller listen_fd cfg app conns =
       conns
       (Poller.descr_of_fd fd)
       { fd
-      ; c = Connection.create ~limits app
+      ; c = Connection.create ~limits ~upgrade_gate:pool.gate app
       ; rbuf = Bytes.create 65536
       ; last_read = now
       ; last_write = now
       ; reg_wr = false
       };
     Poller.add poller fd ~id:(Poller.descr_of_fd fd) ~read:true ~write:false;
-    accept_all poller listen_fd cfg app conns
+    accept_all poller listen_fd cfg app conns pool
 ;;
 
 (* Accepts and immediately closes pending connections; used while draining so
@@ -294,8 +352,100 @@ let sync_write poller kfd =
     kfd.reg_wr <- want)
 ;;
 
+(* Blocking transport for an upgraded connection: the fd leaves the
+   Poller and runs inside a dedicated Domain, so reads may block. A
+   250 ms SO_RCVTIMEO tick lets [read] observe the server shutdown flag
+   between waits; it returns -1 then so the handler can close gracefully.
+   [leftover] carries bytes already buffered by the HTTP parser (e.g. a
+   pipelined first WebSocket frame) and is drained before the socket. *)
+let socket_transport shutdown fd leftover =
+  (try Unix.clear_nonblock fd with
+   | _ -> ());
+  (try
+     Unix.setsockopt_float fd Unix.SO_RCVTIMEO 0.25;
+     Unix.setsockopt_float fd Unix.SO_SNDTIMEO 0.25
+   with
+   | _ -> ());
+  let lbuf = ref leftover in
+  let loff = ref 0 in
+  let llen = ref (Bytes.length leftover) in
+  let closed = ref false in
+  let read buf off len =
+    if !llen > 0
+    then (
+      let n = min len !llen in
+      Bytes.blit !lbuf !loff buf off n;
+      loff := !loff + n;
+      llen := !llen - n;
+      n)
+    else (
+      let rec loop () =
+        (* The shutdown flag is checked before every blocking wait, not
+           just on timeout, so a busy upgraded connection still drains
+           promptly when [serve ~shutdown] flips. *)
+        if shutdown ()
+        then -1
+        else (
+          match
+            try Ok (Unix.read fd buf off len) with
+            | e when is_would_block e -> Error `Timeout
+            | _ -> Error `Eof
+          with
+          | Ok n -> n
+          | Error `Timeout -> loop ()
+          | Error `Eof -> 0)
+      in
+      loop ())
+  in
+  let write s =
+    let b = Bytes.unsafe_of_string s in
+    let rec go off len =
+      if len > 0
+      then (
+        let n = Unix.write fd b off len in
+        if n > 0 then go (off + n) (len - n))
+    in
+    go 0 (Bytes.length b)
+  in
+  let close () =
+    if not !closed
+    then (
+      closed := true;
+      try Unix.close fd with
+      | _ -> ())
+  in
+  ({ read; write; close } : Ax_types.Response.upgrade_transport)
+;;
+
+(* Hands an upgraded fd to a dedicated handler domain. Paired airlock:
+   [Poller.remove] + conns removal run BEFORE socket ownership transfers,
+   so the fd is never double-polled or closed by the HTTP path; the
+   domain's finalizer always closes the fd and releases the gate slot. *)
+let handoff_upgrade pool shutdown poller conns kfd fn =
+  let leftover = Connection.take_input kfd.c in
+  Connection.close kfd.c;
+  Poller.remove poller kfd.fd;
+  Hashtbl.remove conns (Poller.descr_of_fd kfd.fd);
+  let transport = socket_transport shutdown kfd.fd leftover in
+  let domain = ref None in
+  let d =
+    Domain.spawn (fun () ->
+      Fun.protect
+        ~finally:(fun () ->
+          transport.close ();
+          pool.gate.release ();
+          match !domain with
+          | None -> ()
+          | Some id -> pool_untrack pool id)
+        (fun () ->
+           try fn transport with
+           | _ -> ()))
+  in
+  domain := Some (pool_track pool d)
+;;
+
 (* Services one ready connection flagged by [Poller] event [flags]. *)
-let service_event poller conns kfd flags =
+let service_event pool shutdown poller conns kfd flags =
   let want_pump = Connection.want_pump kfd.c in
   if flags <> 0 || want_pump
   then (
@@ -304,7 +454,15 @@ let service_event poller conns kfd flags =
       (if flags land Poller.flag_read <> 0 then service_read kfd else true)
       && if flags land Poller.flag_write <> 0 || want_pump then drain_conn kfd else true
     in
-    if
+    (* A fully-flushed 101 hands the fd to a dedicated upgrade domain:
+       [handoff_upgrade] removes it from the Poller and conns BEFORE the
+       socket ownership transfers, so the fd is never double-polled. *)
+    if alive && Connection.state kfd.c = Connection.Upgraded
+    then (
+      match Connection.take_upgrade kfd.c with
+      | Some fn -> handoff_upgrade pool shutdown poller conns kfd fn
+      | None -> close_conn poller conns kfd)
+    else if
       (hup && flags land Poller.flag_read = 0)
       || (not alive)
       || Connection.state kfd.c = Connection.Closed
@@ -313,20 +471,20 @@ let service_event poller conns kfd flags =
 ;;
 
 (* Services every connection reported ready by [Poller.wait]. *)
-let service_events poller conns nready =
+let service_events pool shutdown poller conns nready =
   for i = 0 to nready - 1 do
     let id = Poller.event_id poller i in
     let flags = Poller.event_flags poller i in
     match Hashtbl.find_opt conns id with
     | None -> ()
-    | Some kfd -> service_event poller conns kfd flags
+    | Some kfd -> service_event pool shutdown poller conns kfd flags
   done
 ;;
 
 (* One poll-and-dispatch tick: computes the next deadline-bounded wait,
    waits on the poller (listener + connections are pre-registered),
    accepts (or discards while draining), and services ready connections. *)
-let step_once cfg listen_fd conns draining app poller =
+let step_once cfg listen_fd conns draining app poller pool shutdown =
   let now = Unix.gettimeofday () in
   let pollto = ref 250 in
   Hashtbl.iter
@@ -347,12 +505,12 @@ let step_once cfg listen_fd conns draining app poller =
     then
       if !draining
       then discard_pending listen_fd
-      else accept_all poller listen_fd cfg app conns
+      else accept_all poller listen_fd cfg app conns pool
   done;
-  service_events poller conns nready
+  service_events pool shutdown poller conns nready
 ;;
 
-let worker_loop listen_fd cfg app shutdown register_poller =
+let worker_loop listen_fd cfg app shutdown register_poller pool =
   let conns = Hashtbl.create 64 in
   let poller = Poller.create () ~max_events:1024 in
   register_poller poller;
@@ -368,7 +526,7 @@ let worker_loop listen_fd cfg app shutdown register_poller =
     if !draining && Hashtbl.length conns = 0
     then stop := true
     else (
-      step_once cfg listen_fd conns draining app poller;
+      step_once cfg listen_fd conns draining app poller pool shutdown;
       sweep_expired poller cfg conns;
       (* graceful drain: close connections that went idle, and stop once
          nothing is in flight or the grace deadline has passed. *)
@@ -427,14 +585,26 @@ let serve ?(shutdown = fun () -> false) config app =
           let register_poller p =
             Mutex.protect poller_lock (fun () -> pollers := p :: !pollers)
           in
+          (* Shared across workers: caps concurrent upgraded connections
+             and tracks their domains so [serve] joins them on shutdown. *)
+          let pool = make_upgrade_pool cfg.max_upgraded_connections in
           let domains =
             List.map
               (fun fd ->
-                 Domain.spawn (fun () -> worker_loop fd cfg app shutdown register_poller))
+                 Domain.spawn (fun () ->
+                   worker_loop fd cfg app shutdown register_poller pool))
               fds
           in
           let monitor = spawn_monitor shutdown poller_lock pollers in
           List.iter Domain.join domains;
           Domain.join monitor;
+          (* Upgraded handlers observe [shutdown] through their transport
+             read tick and exit; join them so sockets close cleanly. *)
+          let upgrades = Mutex.protect pool.lock (fun () -> pool.domains) in
+          List.iter
+            (fun (_, d) ->
+               try Domain.join d with
+               | _ -> ())
+            upgrades;
           Ok ()))
 ;;

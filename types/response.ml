@@ -1,8 +1,15 @@
+type upgrade_transport =
+  { read : bytes -> int -> int -> int
+  ; write : string -> unit
+  ; close : unit -> unit
+  }
+
 type t =
   { version : Version.t
   ; status : Status.t
   ; headers : Headers.t
   ; body : Body.t
+  ; upgrade : (upgrade_transport -> unit) option
   }
 
 let make ?version status headers body =
@@ -13,6 +20,7 @@ let make ?version status headers body =
   ; status
   ; headers
   ; body
+  ; upgrade = None
   }
 ;;
 
@@ -62,10 +70,10 @@ let with_header name value t =
     | Ok h -> h
     | Error msg -> invalid_arg ("Response.with_header: " ^ msg)
   in
-  make ~version:t.version t.status h t.body
+  { t with headers = h }
 ;;
 
-let with_status status t = make ~version:t.version status t.headers t.body
+let with_status status t = { t with status }
 
 let with_cookie cookie t =
   let value = Cookie.to_set_cookie_header cookie in
@@ -75,9 +83,11 @@ let with_cookie cookie t =
     | Error msg -> invalid_arg ("Response.with_cookie: " ^ msg)
   in
   assert (Headers.mem headers "set-cookie");
-  make ~version:t.version t.status headers t.body
+  { t with headers }
 ;;
 
+let with_upgrade fn t = { t with upgrade = Some fn }
+let upgrade_handler t = t.upgrade
 let clear_cookie ?path ?domain name t = with_cookie (Cookie.clearing ?path ?domain name) t
 
 let stream ?status ?headers ?content_type pull =
@@ -129,11 +139,12 @@ let redirect ?status location =
 
 let to_debug_string t =
   Printf.sprintf
-    "Response.make ~version:%s %s %s %s"
+    "Response.make ~version:%s %s %s %s%s"
     (Version.to_debug_string t.version)
     (Status.to_debug_string t.status)
     (Headers.to_debug_string t.headers)
     (Body.to_debug_string t.body)
+    (if t.upgrade = None then "" else " ~upgrade")
 ;;
 
 let pp ppf t = Format.pp_print_string ppf (to_debug_string t)

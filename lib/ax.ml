@@ -26,3 +26,12 @@ module Config = Config
 module Server = Server
 module Io = Ax_io
 module Test = Test_client
+
+module Ws = struct
+  include Ax_ws.Types
+  include Ax_ws.Conn
+  include Ax_ws.Upgrade
+  module Frame = Ax_ws.Frame
+  module Decoder = Ax_ws.Decoder
+  module Handshake = Ax_ws.Handshake
+end

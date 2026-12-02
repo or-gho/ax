@@ -139,6 +139,11 @@ let wire_body has_te headers body =
   if has_te && chunked_te headers then encode_chunk body ^ final_chunk else body
 ;;
 
+let status_allows_body resp =
+  let code = Ax_types.Status.code (Ax_types.Response.status resp) in
+  not ((code >= 100 && code < 200) || code = 204 || code = 304)
+;;
+
 let prepare resp =
   let body_t = Ax_types.Response.body resp in
   if Ax_types.Body.is_stream body_t
@@ -156,7 +161,8 @@ let prepare resp =
       let has_cl = st land 2 <> 0 in
       let has_te = st land 1 <> 0 in
       let hlen = st lsr 2 in
-      let inject_cl = (not has_cl) && not has_te in
+      (* 1xx/204/304 forbid a body: never inject Content-Length there. *)
+      let inject_cl = (not has_cl) && (not has_te) && status_allows_body resp in
       let body_len = String.length body in
       let wire = wire_body has_te headers body in
       let head_len = head_length resp hlen inject_cl body_len in
@@ -231,11 +237,6 @@ let serialize_into resp ~buf ~off ~len =
       assert (pos = off + p.head_len);
       Bytes.blit_string p.wire 0 buf pos (String.length p.wire);
       Ok p.total)
-;;
-
-let status_allows_body resp =
-  let code = Ax_types.Status.code (Ax_types.Response.status resp) in
-  not ((code >= 100 && code < 200) || code = 204 || code = 304)
 ;;
 
 let serialize_stream_headers resp =

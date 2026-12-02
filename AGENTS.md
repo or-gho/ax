@@ -10,7 +10,7 @@
 - **Dependency Direction:** `ax (lib) → io, core`; `io → http1, core`; `core → router, types`; `extract/ → core, types`; `middleware → core`. Never introduce cycles.
 
 ## 2. Package & Module Names (post-E6a)
-- One opam package `ax` contains namespaced sub-libraries: `ax.types` (`Ax_types`), `ax.router` (`Ax_router`), `ax.http1` (`Ax_http1`), `ax.core` (`Ax_core`), `ax.extract` (`Ax_extract`), `ax.middleware` (`Ax_middleware`), `ax.io` (`Ax_io`). Optional plugins: `ax-yojson`, `ax-compress`, `ax-crypto`, `ax-tls`.
+- One opam package `ax` contains namespaced sub-libraries: `ax.types` (`Ax_types`), `ax.router` (`Ax_router`), `ax.http1` (`Ax_http1`), `ax.core` (`Ax_core`), `ax.extract` (`Ax_extract`), `ax.middleware` (`Ax_middleware`), `ax.io` (`Ax_io`), `ax.ws` (`Ax_ws`). Optional plugins: `ax-yojson`, `ax-compress`, `ax-crypto`, `ax-tls`.
 - `lib/` is the `ax` facade: `module App = Ax_core.App`, `module Extract = Ax_extract`, etc. User code should `open Ax`; box internals qualify with `Ax_*` names. Never reference the old bare `Core`/`Router`/`Io` names — they collide with Jane Street `Core`.
 - `lib/dune` uses `(re_export ax.types) …` so `(libraries ax)` alone suffices downstream. `mdx` stanzas still list the `ax.*` libraries explicitly (the toplevel does not see re-exports).
 

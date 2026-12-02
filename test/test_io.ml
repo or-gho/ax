@@ -100,6 +100,7 @@ let%expect_test "connection keep-alive sequential requests" =
      | Ax_io.Connection.Streaming -> "Streaming"
      | Ax_io.Connection.Keep_alive -> "Keep_alive"
      | Ax_io.Connection.Closing -> "Closing"
+     | Ax_io.Connection.Upgraded -> "Upgraded"
      | Ax_io.Connection.Closed -> "Closed")
     (Ax_io.Connection.readable conn);
   let out1 = drain_all conn in
@@ -1582,6 +1583,7 @@ let expect_state conn states =
     | Ax_io.Connection.Reading_head
     | Ax_io.Connection.Keep_alive
     | Ax_io.Connection.Closing
+    | Ax_io.Connection.Upgraded
     | Ax_io.Connection.Closed -> false
   in
   assert (Ax_io.Connection.in_flight conn = active)

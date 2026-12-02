@@ -7,4 +7,5 @@
   (re_export ax.core)
   (re_export ax.extract)
   (re_export ax.middleware)
-  (re_export ax.io)))
+  (re_export ax.io)
+  (re_export ax.ws)))

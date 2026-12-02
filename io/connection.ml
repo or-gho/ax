@@ -6,6 +6,7 @@ type state =
   | Streaming
   | Keep_alive
   | Closing
+  | Upgraded
   | Closed
 
 type stream =
@@ -81,9 +82,15 @@ type writev_view =
 
 let writev_cap = 64
 
+type upgrade_gate =
+  { acquire : unit -> bool
+  ; release : unit -> unit
+  }
+
 type t =
   { app : Ax_core.App.t
   ; limits : Ax_http1.Limits.t
+  ; upgrade_gate : upgrade_gate option
   ; mutable parser : Ax_http1.Request_parser.t
   ; inbuf : Buffers.t
   ; mutable out : ring
@@ -94,6 +101,8 @@ type t =
   ; mutable closing : bool
   ; mutable first_error : Ax_types.Error.t option
   ; mutable stream : stream option
+  ; mutable pending_upgrade : (Ax_types.Response.upgrade_transport -> unit) option
+  ; mutable upgrade_held : bool
   }
 
 let scratch_size = 16384
@@ -111,7 +120,7 @@ let max_yields = 1024
    generator. Exceeding it fails the connection cleanly. *)
 let max_pending = 8 * 1024 * 1024
 
-let create ?limits app =
+let create ?limits ?upgrade_gate app =
   let lim =
     match limits with
     | Some l -> l
@@ -119,6 +128,7 @@ let create ?limits app =
   in
   { app
   ; limits = lim
+  ; upgrade_gate
   ; parser = Ax_http1.Request_parser.create ~limits:lim ()
   ; inbuf = Buffers.create 65536
   ; out = ring_create 16
@@ -133,6 +143,8 @@ let create ?limits app =
   ; closing = false
   ; first_error = None
   ; stream = None
+  ; pending_upgrade = None
+  ; upgrade_held = false
   }
 ;;
 
@@ -141,7 +153,7 @@ let error c = c.first_error
 
 let in_flight c =
   match c.st with
-  | Reading_body | Handling | Writing | Streaming -> true
+  | Reading_body | Handling | Writing | Streaming | Upgraded -> true
   | Reading_head | Keep_alive | Closing | Closed -> false
 ;;
 
@@ -387,10 +399,29 @@ let rec pump_stream c =
       | `Fail e -> stream_fail c s e)
 ;;
 
+let service_unavailable () =
+  match Ax_types.Status.make 503 "Service Unavailable" with
+  | Some s -> Ax_types.Response.text ~status:s "too many upgraded connections"
+  | None -> assert false
+;;
+
 let dispatch c req =
   c.st <- Handling;
   c.closing <- not (keep_alive req);
   let resp = Ax_core.App.handle c.app req in
+  let resp =
+    match Ax_types.Response.upgrade_handler resp with
+    | None -> resp
+    | Some fn ->
+      (match c.upgrade_gate with
+       | Some g when not (g.acquire ()) ->
+         (* Upgrade cap reached: refuse with 503 instead of serializing 101. *)
+         service_unavailable ()
+       | g ->
+         c.upgrade_held <- g <> None;
+         c.pending_upgrade <- Some fn;
+         resp)
+  in
   let body = Ax_types.Response.body resp in
   let code = Ax_types.Status.code (Ax_types.Response.status resp) in
   let no_body_status = (code >= 100 && code < 200) || code = 204 || code = 304 in
@@ -465,7 +496,7 @@ let feed c buf ~off ~len =
   assert (len >= 0);
   assert (off + len <= Bytes.length buf);
   match c.st with
-  | Closed | Closing -> ()
+  | Closed | Closing | Upgraded -> ()
   | _ ->
     if c.st = Keep_alive then c.st <- Reading_head;
     let written = Buffers.write c.inbuf buf ~off ~len in
@@ -485,8 +516,11 @@ let feed c buf ~off ~len =
 let finish_drain c =
   match c.st with
   | Writing ->
-    c.st <- (if c.closing then Closed else Keep_alive);
-    if c.st = Keep_alive then pump c
+    if c.pending_upgrade <> None
+    then c.st <- Upgraded
+    else (
+      c.st <- (if c.closing then Closed else Keep_alive);
+      if c.st = Keep_alive then pump c)
   | Closing -> c.st <- Closed
   | _ -> ()
 ;;
@@ -572,7 +606,28 @@ let writev_view c = c.wv
 let close c =
   c.st <- Closed;
   c.stream <- None;
+  (match c.pending_upgrade with
+   | Some _ ->
+     c.pending_upgrade <- None;
+     if c.upgrade_held
+     then (
+       (match c.upgrade_gate with
+        | Some g -> g.release ()
+        | None -> ());
+       c.upgrade_held <- false)
+   | None -> ());
   Buffers.clear c.inbuf;
   c.out <- ring_create 16;
   c.out_len <- 0
 ;;
+
+let take_upgrade c =
+  match c.pending_upgrade with
+  | Some fn when c.st = Upgraded ->
+    c.pending_upgrade <- None;
+    c.upgrade_held <- false;
+    Some fn
+  | _ -> None
+;;
+
+let take_input c = Buffers.to_bytes c.inbuf
