@@ -264,6 +264,61 @@ let%expect_test "chunk-split invariance for Content-Length and chunked" =
          same_outcome whole split));
   [%expect {| |}]
 
+(* Deterministic CR/LF boundary coverage: every 1-byte and 2-byte chunk
+   split must produce the identical Ok / Need_more / Error outcome as the
+   single-slice feed, including a lone trailing '\r' that resolves '\r\n'
+   vs. bare '\r' only on the next feed. *)
+(* Non-destructive outcome signature: [same_outcome] takes the request
+   body, so it cannot be reused across comparisons of one parsed value. *)
+(* Error kind only: a split feed can diagnose a bare '\\r' one byte
+earlier than the single-slice parse ("bare CR" vs. the downstream
+"malformed request line"), so messages legitimately differ while the
+outcome class must not. *)
+let outcome_sig = function
+  | ORequest r ->
+    "R:" ^ Ax_types.Request.to_debug_string r
+    ^ "|" ^ Ax_types.Body.contents (Ax_types.Request.body r)
+  | OError e -> "E:" ^ Ax_types.Error.kind e
+  | OIncomplete -> "I"
+
+let%expect_test "CR/LF split-boundary invariance" =
+  let wires =
+    [ "GET /users/42?id=1 HTTP/1.1\r\nHost: example.com\r\nAccept: text/html\r\n\r\n";
+      "POST /submit HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello";
+      "GET / HTTP/1.1\r\nBad: v\rX\r\n\r\n";
+      "GET / HTTP/1.1\nHost: x\n\n";
+      "GET /a\rX HTTP/1.1\r\n\r\n";
+      "GET / HTTP/1.1\r\nHost: x\r\n\r" ]
+  in
+  List.iteri
+    (fun wi wire ->
+      let buf = Bytes.of_string wire in
+      let len = Bytes.length buf in
+      let whole = outcome_sig (run_request buf) in
+      for p = 1 to len - 1 do
+        let sp = outcome_sig (run_request ~sizes:[ p; len - p ] buf) in
+        if sp <> whole then
+          Printf.printf "DIVERGE wire=%d p=%d whole=%s split=%s\n" wi p whole sp;
+        assert (sp = whole)
+      done;
+      assert
+        (outcome_sig (run_request ~sizes:(List.init len (fun _ -> 1)) buf)
+         = whole);
+      assert
+        (outcome_sig
+           (run_request ~sizes:(List.init ((len + 1) / 2) (fun _ -> 2)) buf)
+         = whole);
+      print_endline (String.sub whole 0 (min 2 (String.length whole))))
+    wires;
+  [%expect {|
+    R:
+    R:
+    E:
+    E:
+    E:
+    I
+    |}]
+
 let resp_names = [ "content-type"; "x-id"; "cache-control"; "etag"; "x-frame" ]
 let gen_rname = QCheck.map (fun i -> List.nth resp_names (i mod List.length resp_names)) gen_natural
 

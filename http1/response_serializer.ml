@@ -180,33 +180,33 @@ type prepared =
   ; inject_cl : bool
   ; body_len : int
   ; wire : string
-  ; wire_len : int
   ; head_len : int
   ; total : int
   }
 
 (* One pass over headers: detect framing fields and measure serialized
    header bytes; [ci_is] avoids the per-field lowercase copies of
-   [Headers.mem]. *)
+   [Headers.mem]. The accumulator packs (cl, te, bytes) into one int —
+   bit0 = transfer-encoding, bit1 = content-length, rest = byte count —
+   so the fold allocates nothing per header and returns an immediate. *)
 let header_stats headers =
-  Ax_types.Headers.fold
-    (fun (cl, te, l) name value ->
-       (
-         cl || ci_is name "content-length"
-       , te || ci_is name "transfer-encoding"
-       , l + String.length name + String.length value + 4
-       ))
-    (false, false, 0)
-    headers
+  let acc =
+    Ax_types.Headers.fold
+      (fun acc name value ->
+         let b = (acc lsr 2) + String.length name + String.length value + 4 in
+         (b lsl 2)
+         lor (acc land 3)
+         lor (if ci_is name "content-length" then 2 else 0)
+         lor if ci_is name "transfer-encoding" then 1 else 0)
+      0
+      headers
+  in
+  acc
 
 let wire_body has_te headers body =
   (* A fixed body under an explicit [Transfer-Encoding: chunked] must be
      framed — emitting raw bytes would produce a corrupt response. *)
-  if has_te && chunked_te headers
-  then
-    let w = encode_chunk body ^ final_chunk in
-    w, String.length w
-  else body, String.length body
+  if has_te && chunked_te headers then encode_chunk body ^ final_chunk else body
 
 let prepare resp =
   let body_t = Ax_types.Response.body resp in
@@ -220,19 +220,21 @@ let prepare resp =
       Error (Ax_types.Error.Internal { message = "response body already consumed" })
     | Some body ->
       let headers = Ax_types.Response.headers resp in
-      let has_cl, has_te, hlen = header_stats headers in
-      let inject_cl = not has_cl && not has_te in
+      let st = header_stats headers in
+      let has_cl = st land 2 <> 0 in
+      let has_te = st land 1 <> 0 in
+      let hlen = st lsr 2 in
+      let inject_cl = (not has_cl) && not has_te in
       let body_len = String.length body in
-      let wire, wire_len = wire_body has_te headers body in
+      let wire = wire_body has_te headers body in
       let head_len = head_length resp hlen inject_cl body_len in
       Ok
         { headers
         ; inject_cl
         ; body_len
         ; wire
-        ; wire_len
         ; head_len
-        ; total = head_len + wire_len
+        ; total = head_len + String.length wire
         }
 
 let emit_head buf pos resp p =
@@ -279,7 +281,7 @@ let serialize resp =
     let out = Bytes.create p.total in
     let pos = emit_head out 0 resp p in
     assert (pos = p.head_len);
-    Bytes.blit_string p.wire 0 out pos p.wire_len;
+    Bytes.blit_string p.wire 0 out pos (String.length p.wire);
     Ok out
 ;;
 

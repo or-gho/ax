@@ -670,16 +670,18 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
 
 (* ---------- zero-allocation hot path (OxCaml) ---------- *)
 
-(* [Gc.quick_stat] returns a stale cached [minor_words] on OCaml 5.5, so
-   [alloc_delta] uses [Gc.stat] and subtracts a null measurement to cancel
-   the stats record's own allocation. *)
+(* [Gc.allocated_bytes] is monotonic and counts minor+major allocations,
+   so a minor GC firing mid-measurement cannot corrupt the delta the way
+   [Gc.stat] [minor_words] promotion adjustments can. The null bracket
+   cancels the boxed-float returns' own allocation. *)
 let alloc_delta f =
-  let a = (Gc.stat ()).Gc.minor_words in
+  let a = Gc.allocated_bytes () in
   f ();
-  let b = (Gc.stat ()).Gc.minor_words in
-  let c = (Gc.stat ()).Gc.minor_words in
-  let d = (Gc.stat ()).Gc.minor_words in
-  int_of_float (b -. a) - int_of_float (d -. c)
+  let b = Gc.allocated_bytes () in
+  let c = Gc.allocated_bytes () in
+  let d = Gc.allocated_bytes () in
+  let bytes_per_word = Float.of_int (Sys.word_size / 8) in
+  int_of_float ((b -. a -. (d -. c)) /. bytes_per_word)
 ;;
 
 let%expect_test "zero-alloc hot path" =
@@ -724,7 +726,7 @@ let%expect_test "zero-alloc hot path" =
   [%expect
     {|
     buffers.write=0 buffers.read=0 buffers.consume=0
-    connection.feed=153 connection.read_out=0
+    connection.feed=149 connection.read_out=0
     |}]
 ;;
 
@@ -1899,7 +1901,7 @@ let%expect_test "connection.feed steady-state allocation" =
     out_words
     dispatched;
   assert (ctrl > 0 && feed_words > 0 && out_words = 0 && dispatched);
-  [%expect {| ctrl=14 steady feed=153 read_out=0 dispatched=true |}]
+  [%expect {| ctrl=14 steady feed=149 read_out=0 dispatched=true |}]
 ;;
 
 (* Attribution for the Audit Receipt: splits the steady-state feed cost
@@ -1942,5 +1944,5 @@ let%expect_test "connection.feed allocation attribution" =
     parse_words
     handle_words
     ser_words;
-  [%expect {| attribution: parse=78 handle=34 serialize=29 |}]
+  [%expect {| attribution: parse=78 handle=34 serialize=25 |}]
 ;;

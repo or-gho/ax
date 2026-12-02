@@ -216,15 +216,18 @@ let%expect_test "radix router lookup snapshot" =
     DELETE /users/42 -> Method_not_allowed [GET, POST]
     |}]
 
-(* [Gc.stat]-based delta: [Gc.quick_stat] returns a stale [minor_words]
-   on OCaml 5.5; the null bracket cancels the stats record allocation. *)
+(* [Gc.allocated_bytes] is monotonic and counts minor+major allocations,
+   so a minor GC firing mid-measurement cannot corrupt the delta the way
+   [Gc.stat] [minor_words] promotion adjustments can. The null bracket
+   cancels the boxed-float returns' own allocation. *)
 let alloc_delta f =
-  let a = (Gc.stat ()).Gc.minor_words in
+  let a = Gc.allocated_bytes () in
   f ();
-  let b = (Gc.stat ()).Gc.minor_words in
-  let c = (Gc.stat ()).Gc.minor_words in
-  let d = (Gc.stat ()).Gc.minor_words in
-  int_of_float (b -. a) - int_of_float (d -. c)
+  let b = Gc.allocated_bytes () in
+  let c = Gc.allocated_bytes () in
+  let d = Gc.allocated_bytes () in
+  let bytes_per_word = Float.of_int (Sys.word_size / 8) in
+  int_of_float ((b -. a -. (d -. c)) /. bytes_per_word)
 ;;
 
 (* Steady-state allocation per lookup kind. Routes cover static, param,
