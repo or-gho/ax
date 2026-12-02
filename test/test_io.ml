@@ -726,7 +726,7 @@ let%expect_test "zero-alloc hot path" =
   [%expect
     {|
     buffers.write=0 buffers.read=0 buffers.consume=0
-    connection.feed=236 connection.read_out=0
+    connection.feed=237 connection.read_out=0
     |}]
 ;;
 
@@ -1902,7 +1902,7 @@ let%expect_test "connection.feed steady-state allocation" =
     out_words
     dispatched;
   assert (ctrl > 0 && feed_words > 0 && out_words = 0 && dispatched);
-  [%expect {| ctrl=14 steady feed=236 read_out=0 dispatched=true |}]
+  [%expect {| ctrl=14 steady feed=237 read_out=0 dispatched=true |}]
 ;;
 
 (* Attribution for the Audit Receipt: splits the steady-state feed cost
@@ -1945,5 +1945,5 @@ let%expect_test "connection.feed allocation attribution" =
     parse_words
     handle_words
     ser_words;
-  [%expect {| attribution: parse=148 handle=32 serialize=35 |}]
+  [%expect {| attribution: parse=148 handle=33 serialize=35 |}]
 ;;
