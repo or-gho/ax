@@ -139,4 +139,27 @@ let to_set_cookie_header t =
   s
 ;;
 
-let pp ppf t = Format.pp_print_string ppf (to_set_cookie_header t)
+let dbg_str = function
+  | Some s -> Printf.sprintf "Some %S" s
+  | None -> "None"
+;;
+
+let to_debug_string t =
+  Printf.sprintf
+    "Cookie.make ~name:%S ~value:%S ~path:%s ~domain:%s ~max_age:%s ~secure:%b \
+     ~http_only:%b ~same_site:%s"
+    t.name
+    t.value
+    (dbg_str t.path)
+    (dbg_str t.domain)
+    (match t.max_age with
+     | Some n -> string_of_int n
+     | None -> "None")
+    t.secure
+    t.http_only
+    (match t.same_site with
+     | Some s -> same_site_string s
+     | None -> "None")
+;;
+
+let pp ppf t = Format.pp_print_string ppf (to_debug_string t)

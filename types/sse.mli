@@ -16,3 +16,8 @@ val event : ?event:string -> ?id:string -> ?retry_ms:int -> string -> event
 
 (** Formats [event] into a valid SSE frame ending with ["\n\n"]. *)
 val format : event -> string
+
+(** Constructor-style debug rendering for snapshot tests. *)
+val to_debug_string : event -> string
+
+val pp : Format.formatter -> event -> unit

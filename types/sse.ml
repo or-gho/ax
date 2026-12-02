@@ -50,3 +50,21 @@ let format ev =
   assert (n >= 2 && out.[n - 1] = '\n' && out.[n - 2] = '\n');
   out
 ;;
+
+let dbg_str = function
+  | Some s -> Printf.sprintf "Some %S" s
+  | None -> "None"
+;;
+
+let to_debug_string ev =
+  Printf.sprintf
+    "Sse.event ~data:%S ~event:%s ~id:%s ~retry_ms:%s"
+    ev.data
+    (dbg_str ev.event)
+    (dbg_str ev.id)
+    (match ev.retry_ms with
+     | Some r -> string_of_int r
+     | None -> "None")
+;;
+
+let pp ppf t = Format.pp_print_string ppf (to_debug_string t)

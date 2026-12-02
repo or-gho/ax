@@ -390,6 +390,20 @@ let spawn_workers n f =
   Array.of_list (List.map Domain.join domains)
 ;;
 
+(* Shutdown monitor: once [shutdown] flips, wakes every registered
+   worker poller so blocked [Poller.wait] calls return immediately. *)
+let spawn_monitor shutdown poller_lock pollers =
+  Domain.spawn (fun () ->
+    let rec loop () =
+      if shutdown ()
+      then Mutex.protect poller_lock (fun () -> List.iter Poller.wakeup !pollers)
+      else (
+        Unix.sleepf 0.01;
+        loop ())
+    in
+    loop ())
+;;
+
 let serve ?(shutdown = fun () -> false) config app =
   (* Client disconnects must surface as EPIPE exceptions in the worker
      loops, never as process-fatal SIGPIPE (the runtime does not ignore
@@ -419,18 +433,7 @@ let serve ?(shutdown = fun () -> false) config app =
                  Domain.spawn (fun () -> worker_loop fd cfg app shutdown register_poller))
               fds
           in
-          let monitor =
-            Domain.spawn (fun () ->
-              let rec loop () =
-                if shutdown ()
-                then
-                  Mutex.protect poller_lock (fun () -> List.iter Poller.wakeup !pollers)
-                else (
-                  Unix.sleepf 0.01;
-                  loop ())
-              in
-              loop ())
-          in
+          let monitor = spawn_monitor shutdown poller_lock pollers in
           List.iter Domain.join domains;
           Domain.join monitor;
           Ok ()))

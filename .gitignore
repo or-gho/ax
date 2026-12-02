@@ -22,3 +22,6 @@ ax.install
 
 # Dune-generated compilation database
 compile_commands.json
+
+# Jujutsu merge-conflict scratch dirs
+.jjconflict-*/

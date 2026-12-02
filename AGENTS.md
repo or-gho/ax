@@ -37,3 +37,10 @@
 - `.agents/skills/layer-descent/SKILL.md` — Checklist for descending into remaining boxes.
 - `.agents/skills/code-audit/SKILL.md` — Anti-bloat audit required before marking work complete.
 - `.agents/skills/oxcaml-idioms/SKILL.md` — OxCaml syntax/unboxed-layout rules (oxcaml workspace only).
+
+## 7. Shell Environment (`fish`)
+- The host interactive shell is **`fish`**, NOT `bash`/`sh`.
+- Prefer `just` recipes (`just check`, `just pkg <dir>`, `just test-only <file>`, `just bench`, `just gate`, `just advance "<msg>"`) for build and test commands.
+- When running shell commands directly:
+  - Never use `VAR=val cmd` prefix assignment (use `env VAR=val cmd`), `$(...)` (use `(...)`), or POSIX heredocs (`<< 'EOF'`).
+  - For complex pipelines, loops, or multi-step scripts, wrap them in `bash -c '...'`.

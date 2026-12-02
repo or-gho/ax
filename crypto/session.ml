@@ -99,22 +99,27 @@ let frame_decode s =
       pos := !pos + len;
       Some v)
   in
+  let read_field () =
+    match read_int () with
+    | None -> None
+    | Some klen ->
+      (match read_bytes klen with
+       | None -> None
+       | Some k ->
+         (match read_int () with
+          | None -> None
+          | Some vlen ->
+            (match read_bytes vlen with
+             | None -> None
+             | Some v -> Some (k, v))))
+  in
   let rec parse acc =
     if !pos = n
     then Some (List.rev acc)
     else (
-      match read_int () with
+      match read_field () with
       | None -> None
-      | Some klen ->
-        (match read_bytes klen with
-         | None -> None
-         | Some k ->
-           (match read_int () with
-            | None -> None
-            | Some vlen ->
-              (match read_bytes vlen with
-               | None -> None
-               | Some v -> parse ((k, v) :: acc)))))
+      | Some kv -> parse (kv :: acc))
   in
   match parse [] with
   | Some pairs -> Some (List.fold_left (fun acc (k, v) -> set k v acc) empty pairs)

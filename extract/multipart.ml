@@ -222,11 +222,7 @@ let boundary_of headers =
   | None ->
     Error (Extractor.Missing_field { source = "multipart"; name = "content-type" })
   | Some ct ->
-    let base =
-      match String.index_opt ct ';' with
-      | Some i -> String.sub ct 0 i
-      | None -> ct
-    in
+    let base = Internal.strip_media_params ct in
     if String.trim (lower base) <> content_type
     then
       Error
