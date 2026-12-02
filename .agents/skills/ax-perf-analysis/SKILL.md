@@ -25,9 +25,9 @@ Allocation attribution is **mandatory before editing code**. Never assume where 
 - **Avoid intrusive GC triggers in hot loops:** Do **not** call `Gc.compact ()` or `Gc.full_major ()` immediately before and after every measured loop—both alter heap state and introduce extraneous GC work.
 - **Warmup until steady state:** Do not rely on a fixed warmup count alone. Run repeated warmup passes until consecutive samples stabilize—especially for stateful paths such as `Date_cache`, lazy tables, and ring buffers.
 - **Raw vs. control-adjusted reporting:**
-  1. Sample `Gc.minor_words ()` around a tight `K`-iteration loop (`K = 1_000` or `10_000`) alongside an empty-loop diagnostic control (`ctrl`).
-  2. Report **both** the raw measured allocation per op and the `ctrl`-adjusted value separately—do not silently subtract `ctrl` unless the harness demonstrates that subtraction is valid for that call pattern.
-  3. Run multiple repeated samples (at least 3 runs) under identical compiler version, build profile, inputs, and single-domain conditions (no concurrent background domains allocating during measurement), and report the distribution/stability across runs.
+  1. Sample `Gc.minor_words ()` around a tight loop—typically `K = 1_000` or `10_000` iterations as a starting point, not a mandatory count—alongside an empty-loop diagnostic control (`ctrl`). Choose a different count when needed to produce a reliable measurement for the target function.
+  2. Report the **raw measured allocation per op** and, only when the control is demonstrably comparable to the measured call pattern, the `ctrl`-adjusted value separately. Never silently subtract `ctrl` or present adjusted results as more authoritative than raw measurements.
+  3. Run multiple repeated samples (at least 3 runs) under identical compiler version, build profile, inputs, and single-domain conditions (no concurrent background domains allocating during measurement). Report the individual samples and their spread, using a median or other clearly stated summary. If measurements remain unstable, report that uncertainty rather than spending excessive time chasing stability or presenting a misleading single number.
   4. If `ctrl` spikes (e.g., `ctrl = 101` vs typical `ctrl = 14`), investigate why process-wide `Gc.stat` shifted rather than blindly adjusting expect snapshots.
 - **Measure both micro and macro boundaries:** Capture before/after allocations for the **specific function** being changed (`Radix.lookup`, `Http1.parse`, `App.handle`, etc.) *in addition* to end-to-end `connection.feed`. Do not assume isolated sub-stage counts sum linearly to `connection.feed`, as stages may share state or have distinct measurement boundaries.
 
@@ -41,12 +41,13 @@ Allocation attribution is **mandatory before editing code**. Never assume where 
   - `Radix.lookup` static match (currently ~40 words on both branches)
   - `core handle` / `App.handle` (currently ~36 words on `main`, ~38 on `oxcaml`)
   - `http1` parse & serialize (currently ~219 / ~119 words on `main`; ~78 / ~20 words on `oxcaml`)
+- **Invariant revalidation scope:** Revalidate every hard invariant affected by the change, including invariants that share modified code or relevant compiler-sensitive paths. A full invariant sweep is required for broad changes, shared low-level changes, compiler/toolchain changes, or an explicit batch-level verification. Do not remeasure every unrelated invariant for every narrow optimization, and never weaken an affected hard invariant simply because it is inconvenient to preserve.
 
 ---
 
 ## 3. Prioritized Hot-Path Inspection Guide
 
-Use this order as a prioritization guide after profiling, not a rigid checklist. Inspect generated representations and actual allocation sites before changing data structures:
+Use this order as a prioritization guide after profiling, not a rigid checklist. The tactics suggested below—avoiding a particular Stdlib function, deferring construction, reusing constants, or changing a data structure—are profiling hypotheses, not mandatory transformations; none is automatically faster or lower-allocation. Inspect generated representations and measure the actual allocation site before implementing such changes:
 
 ### Priority 1: `router/` (`radix.ml`, `params.ml`)
 - Inspect what allocates during a static route match (~40 words): check whether zero-parameter matches construct fresh parameter maps/lists, result wrappers, or intermediate closures.
@@ -91,9 +92,10 @@ Inspect `test/dune` and `bench/dune` first to confirm exact target names in the 
 
 ## 5. Required Audit Receipt Format
 
-Every optimization batch must end with an Audit Receipt containing:
-1. **Before/After `Gc.stat` table** for both isolated target functions and `connection.feed` (reporting raw and `ctrl`-adjusted values separately, plus multi-run stability).
-2. **Before/After benchmark table** (`words/op` and `ops/sec` from the executed benchmark runner under identical conditions).
-3. **Confirmation of all 4 zero-allocation invariants** under their exact preconditions.
-4. **Correctness & regression verification:** Confirmation that QCheck, expect, E2E, `example09 --test`, and `mdx` gates pass without weakening tests.
-5. **Cross-branch & static audit:** `jj diff --stat`, `jj status`, `jj log -n 5`, bounds checks on any `unsafe_*` calls, zero compiler warnings/alerts, and readiness for `oxcaml` forward-merge.
+Every optimization batch must end with an Audit Receipt containing the evidence applicable to that batch. Report what exists; never fabricate numbers or require measurements that are unavailable or irrelevant—state explicitly when evidence is missing and why.
+
+1. **Allocation measurements:** Always report before/after `Gc.stat` numbers for the target function when claiming an allocation improvement (raw and `ctrl`-adjusted values reported separately per §2.1, plus sample spread/summary). Include the relevant end-to-end path (`connection.feed`) when the change can affect it; mark it not applicable when it cannot.
+2. **Benchmark results:** Include a before/after benchmark table (`words/op` and `ops/sec` under identical conditions) when the change is expected to affect throughput or latency and a suitable benchmark exists; otherwise state that no applicable benchmark is available.
+3. **Zero-allocation invariants:** Confirm every invariant affected by the change under its exact preconditions, including shared-code and compiler-sensitive paths per §2.2. Mark unrelated invariants as not applicable rather than inventing measurements.
+4. **Correctness & regression verification:** Strict—run the relevant test gates (`dune build @check`, `dune build @all @runtest`, plus `example09 --test` and `mdx` where applicable) without weakening tests or accepting performance gains that break existing behavior. The full test suite remains the standard verification target for a completed optimization batch.
+5. **Cross-branch & static audit:** `jj diff --stat`, `jj status`, `jj log -n 5`, bounds checks on any `unsafe_*` calls, zero compiler warnings/alerts, and readiness for `oxcaml` forward-merge where applicable to the batch.
