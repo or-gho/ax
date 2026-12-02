@@ -216,6 +216,51 @@ let%expect_test "radix router lookup snapshot" =
     DELETE /users/42 -> Method_not_allowed [GET, POST]
     |}]
 
+(* [Gc.stat]-based delta: [Gc.quick_stat] returns a stale [minor_words]
+   on OCaml 5.5; the null bracket cancels the stats record allocation. *)
+let alloc_delta f =
+  let a = (Gc.stat ()).Gc.minor_words in
+  f ();
+  let b = (Gc.stat ()).Gc.minor_words in
+  let c = (Gc.stat ()).Gc.minor_words in
+  let d = (Gc.stat ()).Gc.minor_words in
+  int_of_float (b -. a) - int_of_float (d -. c)
+;;
+
+(* Steady-state allocation per lookup kind. Routes cover static, param,
+   and wildcard branches plus a deep miss. *)
+let%expect_test "radix lookup allocation by match kind" =
+  let router = Radix.create () in
+  let add r m p v =
+    match Radix.add r m p v with
+    | Ok r -> r
+    | Error e -> failwith e
+  in
+  let router = add router Method.Get "/users/new" 1 in
+  let router = add router Method.Get "/users/:id" 2 in
+  let router = add router Method.Get "/files/*" 3 in
+  let router = add router Method.Get "/a/b/c/d/e" 4 in
+  let lookup_words path =
+    alloc_delta (fun () -> ignore (Radix.lookup router Method.Get path))
+  in
+  (* warmup: first lookups pay one-time costs *)
+  ignore (Radix.lookup router Method.Get "/users/new");
+  ignore (Radix.lookup router Method.Get "/users/42");
+  ignore (Radix.lookup router Method.Get "/files/a/b");
+  ignore (Radix.lookup router Method.Get "/missing");
+  let static_w = lookup_words "/users/new" in
+  let param_w = lookup_words "/users/42" in
+  let wild_w = lookup_words "/files/a/b/c" in
+  let fail_w = lookup_words "/missing/deep/path" in
+  Printf.printf
+    "radix.lookup static=%d param=%d wild=%d fail=%d\n"
+    static_w
+    param_w
+    wild_w
+    fail_w;
+  [%expect {| radix.lookup static=40 param=38 wild=20 fail=0 |}]
+;;
+
 (* ---------- oracle equivalence: Radix vs Simple ---------- *)
 
 type oracle_outcome =
