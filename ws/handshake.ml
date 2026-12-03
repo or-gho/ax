@@ -303,7 +303,7 @@ let response ?subprotocol accept =
     Ax_types.Response.make
       (must_status 101 "Switching Protocols")
       (Ax_types.Headers.of_list_exn fields)
-      Ax_types.Body.empty
+      (Ax_types.Body.of_string "")
   in
   assert (Ax_types.Status.code (Ax_types.Response.status resp) = 101);
   assert (Ax_types.Headers.mem (Ax_types.Response.headers resp) "sec-websocket-accept");

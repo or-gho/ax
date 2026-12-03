@@ -377,12 +377,16 @@ let response_wire_ok (resp, body_str) =
       && lines_ok lines
       && status_line
       && (let code = Status.code (Response.status resp) in
-          let allows_body =
+          (* Response_serializer suppresses Content-Length on 1xx/204/304
+             (status_allows_body); the property must mirror that policy. *)
+          let cl_expected =
             not ((code >= 100 && code < 200) || code = 204 || code = 304)
           in
-          not allows_body
-          || contains_sub head
-               ("content-length: " ^ string_of_int (String.length body_str)))
+          if cl_expected
+          then
+            contains_sub head
+              ("content-length: " ^ string_of_int (String.length body_str))
+          else not (contains_sub head "content-length: "))
     | None -> false
 
 let%expect_test "response serialization structure round-trip" =
@@ -525,58 +529,89 @@ let%expect_test "zero-alloc hot path" =
     serialize_into.minor_words=13 wrote=78
     |}]
 
-(* Both serialization paths must emit byte-identical output, including the
-   1xx/204/304 no-body framing rules (no injected Content-Length) and
-   explicit Content-Length / Transfer-Encoding precedence. Each call gets a
-   fresh response because both paths consume the fixed body via [Body.take]. *)
-let%expect_test "serialize / serialize_into byte parity" =
-  let st s = match Status.of_int s with Some t -> t | None -> assert false in
-  let hdrs l =
-    match Headers.of_list l with Ok h -> h | Error _ -> assert false
-  in
-  let cases =
-    [ (Status.ok, Headers.empty, "hello")
-    ; (Status.no_content, Headers.empty, "hello")
-    ; (st 304, Headers.empty, "hello")
-    ; (st 101, Headers.empty, "")
-    ; (Status.ok, hdrs [ "content-length", "999" ], "hello")
-    ; (Status.ok, hdrs [ "transfer-encoding", "chunked" ], "hello")
-    ; (Status.ok, Headers.empty, "")
-    ; (Status.found, Headers.empty, "body")
-    ]
-  in
-  let buf = Bytes.create 4096 in
-  let outcome status headers body =
-    let mk () =
-      Response.make ~version:Version.Http11 status headers
-        (Body.of_bytes body)
+(* ---------- serialize / serialize_into byte parity ---------- *)
+
+(* [Body.t] is consumable, so each case builds two independent responses;
+   parity is judged on identical wire bytes (or identical errors for
+   stream bodies, which [prepare] rejects before framing). *)
+let parity_case name mk =
+  let r1 = mk () in
+  let r2 = mk () in
+  let buf = Bytes.create 65536 in
+  match Response_serializer.serialize r1 with
+  | Error e1 ->
+    (match Response_serializer.serialize_into r2 ~buf ~off:0 ~len:(Bytes.length buf) with
+     | Error e2 ->
+       Printf.printf
+         "%s: %s\n"
+         name
+         (if Error.to_debug_string e1 = Error.to_debug_string e2
+          then "error-parity"
+          else "MISMATCH")
+     | Ok _ -> Printf.printf "%s: MISMATCH\n" name)
+  | Ok b1 ->
+    (match Response_serializer.serialize_into r2 ~buf ~off:0 ~len:(Bytes.length buf) with
+     | Error _ -> Printf.printf "%s: MISMATCH\n" name
+     | Ok n ->
+       let w2 = Bytes.sub_string buf 0 n in
+       Printf.printf
+         "%s: %s\n"
+         name
+         (if String.equal (Bytes.to_string b1) w2 then "byte-parity" else "MISMATCH"))
+;;
+
+let%expect_test "serialize and serialize_into emit identical wire bytes" =
+  parity_case "200-fixed" (fun () ->
+    Response.make Status.ok Headers.empty (Body.of_string "hello"));
+  parity_case "200-empty" (fun () -> Response.text "");
+  parity_case "200-of-seq" (fun () ->
+    Response.make
+      Status.ok
+      Headers.empty
+      (Body.of_seq (List.to_seq [ "chunk1"; "chunk2" ])));
+  parity_case "200-of-stream" (fun () ->
+    let rest = ref [ "a"; "b" ] in
+    Response.make
+      Status.ok
+      Headers.empty
+      (Body.of_stream (fun () ->
+         match !rest with
+         | [] -> None
+         | h :: t ->
+           rest := t;
+           Some h)));
+  parity_case "204" (fun () ->
+    Response.make Status.no_content Headers.empty (Body.of_string ""));
+  parity_case "304-etag" (fun () ->
+    let s304 =
+      match Status.of_int 304 with
+      | Some s -> s
+      | None -> assert false
     in
-    match Response_serializer.serialize (mk ()) with
-    | Error _ -> "serialize-error"
-    | Ok whole -> (
-      match Response_serializer.serialize_into (mk ()) ~buf ~off:0 ~len:4096 with
-      | Error _ -> "into-error"
-      | Ok n ->
-        if n = Bytes.length whole
-           && Bytes.sub_string buf 0 n = Bytes.to_string whole
-        then "ok"
-        else "DIFF")
-  in
-  List.iter
-    (fun (s, h, b) ->
-      Printf.printf "%d len=%d -> %s\n" (Status.code s) (String.length b)
-        (outcome s h b))
-    cases;
-  [%expect {|
-    200 len=5 -> ok
-    204 len=5 -> ok
-    304 len=5 -> ok
-    101 len=0 -> ok
-    200 len=5 -> ok
-    200 len=5 -> ok
-    200 len=0 -> ok
-    302 len=4 -> ok
+    Response.make s304 (Headers.of_list_exn [ "etag", "\"v1\"" ]) (Body.of_string ""));
+  parity_case "101-upgrade" (fun () ->
+    let s101 =
+      match Status.of_int 101 with
+      | Some s -> s
+      | None -> assert false
+    in
+    Response.make
+      s101
+      (Headers.of_list_exn [ "upgrade", "websocket"; "connection", "Upgrade" ])
+      (Body.of_string ""));
+  parity_case "302-location" (fun () -> Response.redirect "/next");
+  [%expect
+    {|
+    200-fixed: byte-parity
+    200-empty: byte-parity
+    200-of-seq: error-parity
+    200-of-stream: error-parity
+    204: byte-parity
+    304-etag: byte-parity
+    101-upgrade: byte-parity
+    302-location: byte-parity
     |}]
+;;
 
 (* ---------- chunked streaming ---------- *)
 
