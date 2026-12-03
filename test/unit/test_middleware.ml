@@ -554,6 +554,370 @@ let%expect_test "request_id response header always wire-safe" =
   [%expect {| |}]
 ;;
 
+(* ---------- Rate_limit ---------- *)
+
+let rl_app ?(capacity = 2) ?(refill = 1) ?(max_keys = 10) ~now key_headers () =
+  let cfg =
+    { MW.Rate_limit.default_config with
+      capacity
+    ; refill_per_sec = refill
+    ; max_keys
+    ; now_ms = (fun () -> !now)
+    }
+  in
+  let key =
+    match key_headers with
+    | Some kh ->
+      fun ctx ->
+        (match Context.header ctx kh with
+         | Some v -> v
+         | None -> "global")
+    | None -> MW.Rate_limit.default_config.key
+  in
+  MW.Rate_limit.layer ~config:{ cfg with key } () (fun _ -> Response.text "ok")
+;;
+
+let rl_req ?xff () =
+  let hs =
+    match xff with
+    | Some v -> headers [ "x-forwarded-for", v ]
+    | None -> Headers.empty
+  in
+  mk_ctx Method.Get "/" "" hs Body.empty empty_params
+;;
+
+let%expect_test "rate_limit burst exhaustion, retry-after, refill" =
+  let now = ref 0L in
+  let app = rl_app ~now None () in
+  let show tag resp =
+    Printf.printf
+      "%s status=%d limit=%s rem=%s retry=%s\n"
+      tag
+      (status_code resp)
+      (opt (rh resp "x-ratelimit-limit"))
+      (opt (rh resp "x-ratelimit-remaining"))
+      (opt (rh resp "retry-after"))
+  in
+  show "t0-a" (app (rl_req ()));
+  (* allowed, rem=1 *)
+  show "t0-b" (app (rl_req ()));
+  (* allowed, rem=0 *)
+  show "t0-c" (app (rl_req ()));
+  (* 429 *)
+  now := Int64.add !now 1000L;
+  show "t1-a" (app (rl_req ()));
+  (* 1 token refilled -> allowed rem=0 *)
+  show "t1-b" (app (rl_req ()));
+  (* 429 again *)
+  now := Int64.add !now 2000L;
+  show "t3-a" (app (rl_req ()));
+  (* full again -> rem=1 *)
+  [%expect
+    {|
+    t0-a status=200 limit=2 rem=1 retry=<none>
+    t0-b status=200 limit=2 rem=0 retry=<none>
+    t0-c status=429 limit=2 rem=0 retry=1
+    t1-a status=200 limit=2 rem=0 retry=<none>
+    t1-b status=429 limit=2 rem=0 retry=1
+    t3-a status=200 limit=2 rem=1 retry=<none>
+    |}]
+;;
+
+let%expect_test "rate_limit keys on first x-forwarded-for hop" =
+  let now = ref 0L in
+  let app = rl_app ~capacity:1 ~now None () in
+  let show tag resp =
+    Printf.printf
+      "%s status=%d rem=%s\n"
+      tag
+      (status_code resp)
+      (opt (rh resp "x-ratelimit-remaining"))
+  in
+  show "xff-a" (app (rl_req ~xff:"1.1.1.1, 2.2.2.2" ()));
+  (* allowed *)
+  show "xff-a2" (app (rl_req ~xff:"1.1.1.1, 9.9.9.9" ()));
+  (* same first hop -> 429 *)
+  show "xff-b" (app (rl_req ~xff:"5.6.7.8" ()));
+  (* new key -> allowed *)
+  show "global-1" (app (rl_req ()));
+  (* "global" bucket -> allowed *)
+  show "global-2" (app (rl_req ()));
+  (* -> 429 *)
+  [%expect
+    {|
+    xff-a status=200 rem=0
+    xff-a2 status=429 rem=0
+    xff-b status=200 rem=0
+    global-1 status=200 rem=0
+    global-2 status=429 rem=0
+    |}]
+;;
+
+let%expect_test "rate_limit max_keys evicts stalest bucket" =
+  let now = ref 0L in
+  let app = rl_app ~capacity:10 ~max_keys:2 ~now None () in
+  let hit k = app (rl_req ~xff:k ()) in
+  for _ = 1 to 5 do
+    ignore (hit "a") (* t=0 -> a holds 5000 milli, last=0 *)
+  done;
+  now := 100L;
+  for _ = 1 to 5 do
+    ignore (hit "b") (* t=100 -> b holds 5000 milli, last=100 *)
+  done;
+  now := 200L;
+  let show tag resp =
+    Printf.printf
+      "%s status=%d rem=%s\n"
+      tag
+      (status_code resp)
+      (opt (rh resp "x-ratelimit-remaining"))
+  in
+  show "c-new" (hit "c");
+  (* table full -> evicts a (stale last=0) *)
+  show "b-kept" (hit "b");
+  (* b retained: topped=5100 -> rem=4 *)
+  show "a-gone" (hit "a");
+  (* a was evicted -> fresh bucket -> rem=9 *)
+  [%expect
+    {|
+    c-new status=200 rem=9
+    b-kept status=200 rem=4
+    a-gone status=200 rem=9
+    |}]
+;;
+
+(* ---------- Etag ---------- *)
+
+let etag_ctx ?(headers = Headers.empty) m path =
+  mk_ctx m path "" headers Body.empty empty_params
+;;
+
+let etag_inner _ =
+  Response.make
+    Status.ok
+    (headers
+       [ "content-type", "text/plain"
+       ; "cache-control", "max-age=60"
+       ; "vary", "Accept-Encoding"
+       ; "expires", "Wed, 21 Oct 2030 07:28:00 GMT"
+       ; "last-modified", "Tue, 15 Nov 1994 12:45:26 GMT"
+       ; "x-custom", "drop-me"
+       ])
+    (Body.of_string "hello")
+;;
+
+let%expect_test "etag emits digest; if-none-match -> 304 preserving cache headers" =
+  let app = MW.Etag.layer () etag_inner in
+  let resp1 = app (etag_ctx Method.Get "/r") in
+  let et = opt (rh resp1 "etag") in
+  Printf.printf
+    "first status=%d etag=%s body=%S\n"
+    (status_code resp1)
+    et
+    (resp_body resp1);
+  let resp2 = app (etag_ctx Method.Get "/r" ~headers:(headers [ "if-none-match", et ])) in
+  Printf.printf
+    "match status=%d body=%S etag=%s cc=%s vary=%s exp=%s lm=%s custom=%s ct=%s\n"
+    (status_code resp2)
+    (resp_body resp2)
+    (opt (rh resp2 "etag"))
+    (opt (rh resp2 "cache-control"))
+    (opt (rh resp2 "vary"))
+    (opt (rh resp2 "expires"))
+    (opt (rh resp2 "last-modified"))
+    (opt (rh resp2 "x-custom"))
+    (opt (rh resp2 "content-type"));
+  [%expect
+    {|
+    first status=200 etag="a430d84680aabd0b" body="hello"
+    match status=304 body="" etag="a430d84680aabd0b" cc=max-age=60 vary=Accept-Encoding exp=Wed, 21 Oct 2030 07:28:00 GMT lm=Tue, 15 Nov 1994 12:45:26 GMT custom=<none> ct=<none>
+    |}]
+;;
+
+let%expect_test "etag if-none-match star, list, weak comparison" =
+  let app = MW.Etag.layer () etag_inner in
+  let resp1 = app (etag_ctx Method.Get "/r") in
+  let et = Option.get (rh resp1 "etag") in
+  let weak_et = "W/" ^ et in
+  let show tag inm =
+    let resp =
+      app (etag_ctx Method.Get "/r" ~headers:(headers [ "if-none-match", inm ]))
+    in
+    Printf.printf "%s -> status=%d\n" tag (status_code resp)
+  in
+  show "star" "*";
+  show "exact" et;
+  show "weak-prefix" weak_et;
+  show "list-with-weak" ("\"bogus\", " ^ weak_et ^ ", \"other\"");
+  show "list-no-match" "\"bogus\", \"other\"";
+  [%expect
+    {|
+    star -> status=304
+    exact -> status=304
+    weak-prefix -> status=304
+    list-with-weak -> status=304
+    list-no-match -> status=200
+    |}]
+;;
+
+let%expect_test "etag weak emission still matches strong if-none-match" =
+  let app = MW.Etag.layer ~weak:true () etag_inner in
+  let resp1 = app (etag_ctx Method.Get "/r") in
+  let et = Option.get (rh resp1 "etag") in
+  Printf.printf "weak etag=%s\n" et;
+  let strong_form = String.sub et 2 (String.length et - 2) in
+  let resp2 =
+    app (etag_ctx Method.Get "/r" ~headers:(headers [ "if-none-match", strong_form ]))
+  in
+  Printf.printf "strong-candidate status=%d\n" (status_code resp2);
+  [%expect
+    {|
+    weak etag=W/"a430d84680aabd0b"
+    strong-candidate status=304
+    |}]
+;;
+
+let%expect_test "etag preserves handler-set etag and evaluates it" =
+  let inner _ =
+    Response.make
+      Status.ok
+      (headers [ "etag", "\"custom-1\""; "cache-control", "no-cache" ])
+      (Body.of_string "data")
+  in
+  let app = MW.Etag.layer () inner in
+  let resp1 = app (etag_ctx Method.Get "/r") in
+  Printf.printf "first etag=%s status=%d\n" (opt (rh resp1 "etag")) (status_code resp1);
+  let resp2 =
+    app (etag_ctx Method.Get "/r" ~headers:(headers [ "if-none-match", "\"custom-1\"" ]))
+  in
+  Printf.printf
+    "match status=%d cc=%s body=%S\n"
+    (status_code resp2)
+    (opt (rh resp2 "cache-control"))
+    (resp_body resp2);
+  let resp3 =
+    app (etag_ctx Method.Get "/r" ~headers:(headers [ "if-none-match", "\"other\"" ]))
+  in
+  Printf.printf "miss status=%d etag=%s\n" (status_code resp3) (opt (rh resp3 "etag"));
+  [%expect
+    {|
+    first etag="custom-1" status=200
+    match status=304 cc=no-cache body=""
+    miss status=200 etag="custom-1"
+    |}]
+;;
+
+let%expect_test "etag bypasses POST, streams, and non-2xx" =
+  let inner ctx =
+    let path =
+      Ax_types.Request.Target.path (Ax_types.Request.target (Context.request ctx))
+    in
+    if path = "/stream"
+    then Response.make Status.ok Headers.empty (Body.of_stream (fun () -> Some "x"))
+    else if path = "/err"
+    then Response.make Status.not_found Headers.empty (Body.of_string "no")
+    else Response.text "ok"
+  in
+  let app = MW.Etag.layer () inner in
+  let show tag m path =
+    let resp = app (etag_ctx m path) in
+    Printf.printf
+      "%s %s %s status=%d etag=%s\n"
+      tag
+      (Ax_types.Method.to_string m)
+      path
+      (status_code resp)
+      (opt (rh resp "etag"))
+  in
+  show "get-ok" Method.Get "/ok";
+  show "post-ok" Method.Post "/ok";
+  show "get-stream" Method.Get "/stream";
+  show "get-err" Method.Get "/err";
+  [%expect
+    {|
+    get-ok GET /ok status=200 etag="08b05d07b5566bef"
+    post-ok POST /ok status=200 etag=<none>
+    get-stream GET /stream status=200 etag=<none>
+    get-err GET /err status=404 etag=<none>
+    |}]
+;;
+
+(* ---------- E4 QCheck properties ---------- *)
+
+let%expect_test "rate_limit token conservation and header invariants" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"rate limit conservation"
+       ~count:200
+       (QCheck.list_size (QCheck.Gen.int_range 1 60) (QCheck.int_range 0 2000))
+       (fun gaps ->
+          let now = ref 0L in
+          let cfg : MW.Rate_limit.config =
+            { capacity = 5
+            ; refill_per_sec = 3
+            ; max_keys = 1000
+            ; key = (fun _ -> "k")
+            ; now_ms = (fun () -> !now)
+            }
+          in
+          let limiter = MW.Rate_limit.layer ~config:cfg () in
+          let app = limiter (fun _ -> Response.text "ok") in
+          let ctx = rl_req ~xff:"k" () in
+          let allows = ref 0
+          and span = ref 0 in
+          List.iter
+            (fun g ->
+               now := Int64.add !now (Int64.of_int g);
+               span := !span + g;
+               let resp = app ctx in
+               match status_code resp with
+               | 200 ->
+                 incr allows;
+                 (match rh resp "x-ratelimit-limit", rh resp "x-ratelimit-remaining" with
+                  | Some "5", Some r ->
+                    let ri = int_of_string r in
+                    assert (ri >= 0 && ri < 5)
+                  | _ -> assert false)
+               | 429 ->
+                 assert (rh resp "x-ratelimit-remaining" = Some "0");
+                 (match rh resp "retry-after" with
+                  | Some s -> assert (int_of_string s >= 1)
+                  | None -> assert false)
+               | _ -> assert false)
+            gaps;
+          (* consumed milli-tokens <= initial capacity + accrued refill *)
+          assert (!allows * 1000 <= 5000 + (!span * 3));
+          true));
+  [%expect {| |}]
+;;
+
+let%expect_test "etag determinism and weak-comparison round-trip" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"etag properties" ~count:300 gen_bytes (fun s ->
+       let app =
+         MW.Etag.layer () (fun _ ->
+           Response.make Status.ok Headers.empty (Body.of_string s))
+       in
+       let mk_inm v =
+         etag_ctx Method.Get "/e" ~headers:(headers [ "if-none-match", v ])
+       in
+       let resp1 = app (etag_ctx Method.Get "/e") in
+       (match rh resp1 "etag" with
+        | Some et ->
+          assert (String.length et = 18 && et.[0] = '"' && et.[17] = '"');
+          (* deterministic: identical body -> identical tag *)
+          let resp2 = app (etag_ctx Method.Get "/e") in
+          assert (rh resp2 "etag" = Some et);
+          (* emitted tag and weak-prefixed tag both yield 304 *)
+          assert (status_code (app (mk_inm et)) = 304);
+          assert (status_code (app (mk_inm ("W/" ^ et))) = 304);
+          (* an unrelated well-formed tag never matches *)
+          assert (status_code (app (mk_inm "\"deadbeefdeadbeef\"")) = 200)
+        | None -> assert false);
+       true));
+  [%expect {| |}]
+;;
+
 (* ---------- minor_words hot-path snapshot (full pipeline) ---------- *)
 
 let%expect_test "minor_words hot path — Cors + Logger + App.handle" =
