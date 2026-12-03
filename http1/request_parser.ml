@@ -145,22 +145,22 @@ let parse_content_length v =
   else None
 ;;
 
-(* Single fold collecting transfer-encoding/content-length values in
-   field order; [ci_is] avoids the per-field lowercase copies of
-   [Headers.get_all]. *)
+(* Single tail-recursive pass collecting transfer-encoding/content-length
+   values in field order; [ci_is] avoids the per-field lowercase copies of
+   [Headers.get_all]. Top-level recursion over [Headers.to_list] keeps the
+   per-request path free of fold-closure allocation. *)
+let rec framing_headers_loop tes cls = function
+  | [] -> List.rev tes, List.rev cls
+  | (name, value) :: rest ->
+    if ci_is name "transfer-encoding"
+    then framing_headers_loop (value :: tes) cls rest
+    else if ci_is name "content-length"
+    then framing_headers_loop tes (value :: cls) rest
+    else framing_headers_loop tes cls rest
+;;
+
 let framing_headers headers =
-  let tes, cls =
-    Ax_types.Headers.fold
-      (fun (tes, cls) name value ->
-         if ci_is name "transfer-encoding"
-         then value :: tes, cls
-         else if ci_is name "content-length"
-         then tes, value :: cls
-         else tes, cls)
-      ([], [])
-      headers
-  in
-  List.rev tes, List.rev cls
+  framing_headers_loop [] [] (Ax_types.Headers.to_list headers)
 ;;
 
 let framing_of headers =

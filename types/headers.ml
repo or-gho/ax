@@ -82,6 +82,7 @@ let get_all t name =
 let mem t name = Option.is_some (get t name)
 let iter f t = List.iter (fun (n, v) -> f n v) t.fields
 let fold f acc t = List.fold_left (fun a (n, v) -> f a n v) acc t.fields
+let to_list t = t.fields
 let length t = List.length t.fields
 
 let to_debug_string t =
