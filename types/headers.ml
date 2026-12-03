@@ -105,6 +105,68 @@ let[@inline] [@zero_alloc] field_name_eq field name =
   | Fspan (b, #{ noff; nlen; _ }) ->
     ci_eq_bytes name b (int16_sharp_to_int noff) (int16_sharp_to_int nlen)
 
+(* Zero-allocation field views for hot serializers: lengths and
+   case-insensitive name checks read the unboxed span fields directly
+   and never materialize [string]s. *)
+let[@inline] [@zero_alloc] field_name_len = function
+  | Fstr (n, _) -> String.length n
+  | Fspan (_, #{ nlen; _ }) -> int16_sharp_to_int nlen
+
+let[@inline] [@zero_alloc] field_value_len = function
+  | Fstr (_, v) -> String.length v
+  | Fspan (_, #{ vlen; _ }) -> int16_sharp_to_int vlen
+
+let[@zero_alloc] fields t = t.fields
+let field_name = name_of_field
+let field_value = value_of_field
+
+(* Allocation-free comma-token scan over [b[off..off+len)): true when a
+   token trimmed of OWS equals [lit] case-insensitively — the bytes twin
+   of [List.exists (fun t -> lowercase (trim t) = lit)
+      (split_on_char ',' s)]. All helpers are top-level recursions so no
+   closure is allocated per call. *)
+let[@inline] [@zero_alloc] is_ows c = c = ' ' || c = '\t'
+
+let[@zero_alloc] rec skip_sep b i stop =
+  if i < stop && (Bytes.unsafe_get b i = ',' || is_ows (Bytes.unsafe_get b i))
+  then skip_sep b (i + 1) stop
+  else i
+
+let[@zero_alloc] rec endtok b i stop =
+  if i >= stop || Bytes.unsafe_get b i = ',' then i else endtok b (i + 1) stop
+
+let[@zero_alloc] rec trim_end b i lo =
+  if i > lo && is_ows (Bytes.unsafe_get b (i - 1)) then trim_end b (i - 1) lo else i
+
+let[@zero_alloc] rec token_eq_at b pos lit k =
+  k >= String.length lit
+  ||
+  let a = Char.code (Bytes.unsafe_get b pos) in
+  let a = if a >= 65 && a <= 90 then a + 32 else a in
+  a = Char.code (String.unsafe_get lit k) && token_eq_at b (pos + 1) lit (k + 1)
+
+let[@zero_alloc] rec scan_tokens b i stop lit m =
+  let i = skip_sep b i stop in
+  if i >= stop
+  then false
+  else
+    let j = endtok b i stop in
+    let j = trim_end b j i in
+    (j - i = m && token_eq_at b i lit 0) || scan_tokens b j stop lit m
+
+let[@zero_alloc] has_token_in b off len lit =
+  scan_tokens b off (off + len) lit (String.length lit)
+
+(* [field_value_has_token f lit] is [has_token_in] over the field's raw
+   value bytes: [Fstr] values are viewed through [Bytes.unsafe_of_string]
+   (read-only) and [Fspan] values through their backing slice, so neither
+   representation materializes a string. *)
+let[@zero_alloc] field_value_has_token f lit =
+  match f with
+  | Fstr (_, v) -> has_token_in (Bytes.unsafe_of_string v) 0 (String.length v) lit
+  | Fspan (b, #{ voff; vlen; _ }) ->
+    has_token_in b (int16_sharp_to_int voff) (int16_sharp_to_int vlen) lit
+
 (* Top-level recursions keep the hot accessors allocation-free: a [let rec]
    inside a function body would allocate a fresh closure on every call. *)
 let rec find_value name = function

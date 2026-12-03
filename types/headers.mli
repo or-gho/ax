@@ -41,6 +41,27 @@ val span_field : bytes -> int -> int -> int -> int -> field
     Internal airlock for [Http1.Header_parser]; not part of the user API. *)
 val of_fields : field list -> (t, string) result
 
+(** [fields h] returns the header fields in order. Internal airlock for
+    [Http1] serializers; fields must only be read through the [field_*]
+    accessors below. *)
+val fields : t -> field list
+
+(** Zero-allocation field accessors for [Http1] hot paths:
+    [field_name_len], [field_value_len], and [field_name_eq] never
+    materialize span-backed strings; [field_name] and [field_value]
+    return the string form (allocating for span-backed fields). *)
+val field_name_len : field -> int
+val field_value_len : field -> int
+val field_name_eq : field -> string -> bool
+val field_name : field -> string
+val field_value : field -> string
+
+(** [field_value_has_token f lit] is true when the field's value contains
+    a comma-separated token that, after trimming optional whitespace,
+    equals [lit] case-insensitively. Allocation-free for both string- and
+    span-backed fields. Internal airlock for [Http1]. *)
+val field_value_has_token : field -> string -> bool
+
 val add : string -> string -> t -> (t, string) result
 
 (** [append t1 t2] concatenates the fields of [t1] and [t2] in order:

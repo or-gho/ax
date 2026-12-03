@@ -24,11 +24,11 @@ let make ?version status headers body =
   }
 ;;
 
-let version t = t.version
-let status t = t.status
+let[@zero_alloc] version t = t.version
+let[@zero_alloc] status t = t.status
 let status_code t = Status.code t.status
-let headers t = t.headers
-let body t = t.body
+let[@zero_alloc] headers t = t.headers
+let[@zero_alloc] body t = t.body
 
 let with_header_if_absent name value headers =
   if Headers.mem headers name

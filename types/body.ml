@@ -20,14 +20,14 @@ let of_seq s =
           cur := Some t;
           Some h))
 
-let is_stream = function Fixed _ -> false | Stream _ -> true
+let[@zero_alloc] is_stream = function Fixed _ -> false | Stream _ -> true
 
 let take_stream = function
   | Fixed (data, _) -> if data = "" then Error `Empty else Error `Not_a_stream
   | Stream (pull, taken) ->
     if Atomic.exchange taken true then Error `Already_taken else Ok pull
 
-let length = function Fixed (data, _) -> String.length data | Stream _ -> 0
+let[@zero_alloc] length = function Fixed (data, _) -> String.length data | Stream _ -> 0
 
 let is_empty = function
   | Fixed (data, _) -> String.length data = 0

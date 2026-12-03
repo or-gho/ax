@@ -526,7 +526,7 @@ let%expect_test "zero-alloc hot path" =
     feed.minor_words=95
     headers.mem_hit.minor_words=0 headers.mem_miss.minor_words=0
     target.path.minor_words=3 path=/users/42
-    serialize_into.minor_words=13 wrote=78
+    serialize_into.minor_words=4 wrote=78
     |}]
 
 (* ---------- serialize / serialize_into byte parity ---------- *)
@@ -537,27 +537,39 @@ let%expect_test "zero-alloc hot path" =
 let parity_case name mk =
   let r1 = mk () in
   let r2 = mk () in
+  let r3 = mk () in
   let buf = Bytes.create 65536 in
-  match Response_serializer.serialize r1 with
+  (* [serialized_size] is non-consuming: safe to call on a third
+     independent response before either serializer runs. *)
+  let size = Response_serializer.serialized_size r3 in
+  let s1 = Response_serializer.serialize r1 in
+  let size_note =
+    match s1 with
+    | Error _ -> if size = -1 then "size-na" else "SIZE-MISMATCH"
+    | Ok b1 -> if size = Bytes.length b1 then "size-ok" else "SIZE-MISMATCH"
+  in
+  match s1 with
   | Error e1 ->
     (match Response_serializer.serialize_into r2 ~buf ~off:0 ~len:(Bytes.length buf) with
      | Error e2 ->
        Printf.printf
-         "%s: %s\n"
+         "%s: %s %s\n"
          name
          (if Error.to_debug_string e1 = Error.to_debug_string e2
           then "error-parity"
           else "MISMATCH")
-     | Ok _ -> Printf.printf "%s: MISMATCH\n" name)
+         size_note
+     | Ok _ -> Printf.printf "%s: MISMATCH %s\n" name size_note)
   | Ok b1 ->
     (match Response_serializer.serialize_into r2 ~buf ~off:0 ~len:(Bytes.length buf) with
-     | Error _ -> Printf.printf "%s: MISMATCH\n" name
+     | Error _ -> Printf.printf "%s: MISMATCH %s\n" name size_note
      | Ok n ->
        let w2 = Bytes.sub_string buf 0 n in
        Printf.printf
-         "%s: %s\n"
+         "%s: %s %s\n"
          name
-         (if String.equal (Bytes.to_string b1) w2 then "byte-parity" else "MISMATCH"))
+         (if String.equal (Bytes.to_string b1) w2 then "byte-parity" else "MISMATCH")
+         size_note)
 ;;
 
 let%expect_test "serialize and serialize_into emit identical wire bytes" =
@@ -602,17 +614,174 @@ let%expect_test "serialize and serialize_into emit identical wire bytes" =
   parity_case "302-location" (fun () -> Response.redirect "/next");
   [%expect
     {|
-    200-fixed: byte-parity
-    200-empty: byte-parity
-    200-of-seq: error-parity
-    200-of-stream: error-parity
-    204: byte-parity
-    304-etag: byte-parity
-    101-upgrade: byte-parity
-    302-location: byte-parity
+    200-fixed: byte-parity size-ok
+    200-empty: byte-parity size-ok
+    200-of-seq: error-parity size-na
+    200-of-stream: error-parity size-na
+    204: byte-parity size-ok
+    304-etag: byte-parity size-ok
+    101-upgrade: byte-parity size-ok
+    302-location: byte-parity size-ok
     |}]
 ;;
 
+(* [serialize_into]'s size check runs before the body is taken, so an
+   undersized buffer must leave the response serializable via [serialize]. *)
+let%expect_test "serialize_into undersized buffer does not consume body" =
+  let resp = Response.text "retry-me" in
+  let tiny = Bytes.create 4 in
+  (match Response_serializer.serialize_into resp ~buf:tiny ~off:0 ~len:4 with
+   | Error _ -> ()
+   | Ok _ -> print_endline "unexpected fit");
+  (match Response_serializer.serialize resp with
+   | Ok b -> Printf.printf "recovered=%d\n" (Bytes.length b)
+   | Error _ -> print_endline "MISMATCH");
+  [%expect {| recovered=87 |}]
+;;
+
+ let tiny_limits : Limits.t =
+   { max_request_line_bytes = 8
+   ; max_header_count = 1
+   ; max_header_bytes = 8
+   ; max_body_bytes = 4
+   }
+ ;;
+ 
+ let body_limited : Limits.t =
+   { max_request_line_bytes = 8192
+   ; max_header_count = 128
+   ; max_header_bytes = 16384
+   ; max_body_bytes = 4
+   }
+ ;;
+ 
+ let header_limited : Limits.t =
+   { max_request_line_bytes = 8192
+   ; max_header_count = 128
+   ; max_header_bytes = 16
+   ; max_body_bytes = 1048576
+   }
+ ;;
+ 
+ let bad_fixed =
+   [ "GET / HTTP/1.1\nHost: x\n\n"
+   ; "POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+   ; "POST /a HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!"
+   ; "G@T / HTTP/1.1\r\n\r\n"
+   ; "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc"
+   ]
+ ;;
+ 
+ let gen_bad =
+   QCheck.map
+     (fun (i, t) ->
+        match i mod 9 with
+        | 5 -> "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", Some tiny_limits
+        | 6 -> t ^ " / HTTP/1.1\n\n", None
+        | 7 -> "POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\n0123456789", Some body_limited
+        | 8 ->
+          ( "GET / HTTP/1.1\r\nX-Big: abcdefghijklmnopqrstuvwxyz\r\n\r\n"
+          , Some header_limited )
+        | k -> List.nth bad_fixed k, None)
+     (QCheck.pair gen_natural gen_token)
+ ;;
+ 
+ let%expect_test "adversarial negatives never produce a request" =
+   QCheck.Test.check_exn
+     (QCheck.Test.make ~name:"adversarial negatives" gen_bad (fun (wire, limits) ->
+        let buf = Bytes.of_string wire in
+        match run_request ?limits buf with
+        | ORequest _ -> false
+        | OError _ | OIncomplete -> true));
+   [%expect {| |}]
+ ;;
+ 
+ (* ---------- zero-allocation hot path (OxCaml) ---------- *)
+ 
+ (* [Gc.quick_stat] allocates its own stats record (~24 words) after sampling
+    [minor_words], so every raw delta carries that constant phantom offset.
+    [alloc_delta] brackets the call with a second null measurement and
+    subtracts it, yielding the true allocation of [f]. *)
+ let alloc_delta f =
+   let a = (Gc.quick_stat ()).Gc.minor_words in
+   f ();
+   let b = (Gc.quick_stat ()).Gc.minor_words in
+   let c = (Gc.quick_stat ()).Gc.minor_words in
+   let d = (Gc.quick_stat ()).Gc.minor_words in
+   int_of_float (b -. a) - int_of_float (d -. c)
+ ;;
+ 
+ let%expect_test "zero-alloc hot path" =
+   let wire =
+     "GET /users/42?id=1 HTTP/1.1\r\nHost: example.com\r\nAccept: text/html\r\n\r\n"
+   in
+   let buf = Bytes.of_string wire in
+   (* warmup: parser/serializer first-call caches *)
+   let p0 = Request_parser.create () in
+   ignore (fst (Request_parser.feed p0 ~buf ~off:0 ~len:(Bytes.length buf)));
+   let headers =
+     match Headers.of_list [ "Content-Type", "text/plain"; "X-Id", "7" ] with
+     | Ok h -> h
+     | Error _ -> Headers.empty
+   in
+   let resp0 =
+     Response.make ~version:Version.Http11 Status.ok headers (Body.of_string "hello")
+   in
+   let obuf0 = Bytes.create 256 in
+   ignore (Response_serializer.serialize_into resp0 ~buf:obuf0 ~off:0 ~len:256);
+   let parser = Request_parser.create () in
+   let feed_out =
+     ref (Request_parser.Error (Ax_types.Error.Internal { message = "unrun" }), 0)
+   in
+   let feed_words =
+     alloc_delta (fun () ->
+       feed_out := Request_parser.feed parser ~buf ~off:0 ~len:(Bytes.length buf))
+   in
+   Printf.printf "feed.minor_words=%d\n" feed_words;
+   let res, _ = !feed_out in
+   let req =
+     match res with
+     | Request_parser.Request (r, _) -> r
+     | _ -> failwith "expected complete request"
+   in
+   let hdrs = Request.headers req in
+   let mem_hit = alloc_delta (fun () -> assert (Headers.mem hdrs "host")) in
+   let mem_miss = alloc_delta (fun () -> assert (not (Headers.mem hdrs "x-missing"))) in
+   Printf.printf
+     "headers.mem_hit.minor_words=%d headers.mem_miss.minor_words=%d\n"
+     mem_hit
+     mem_miss;
+   assert (mem_hit = 0 && mem_miss = 0);
+   let path_words, path =
+     let p = ref "" in
+     let w = alloc_delta (fun () -> p := Request.Target.path (Request.target req)) in
+     w, !p
+   in
+   Printf.printf "target.path.minor_words=%d path=%s\n" path_words path;
+   let resp =
+     Response.make ~version:Version.Http11 Status.ok headers (Body.of_string "hello")
+   in
+   let obuf = Bytes.create 256 in
+   let ser_words, ser_res =
+     let r = ref (Error (Ax_types.Error.Internal { message = "unrun" })) in
+     let w =
+       alloc_delta (fun () ->
+         r := Response_serializer.serialize_into resp ~buf:obuf ~off:0 ~len:256)
+     in
+     w, !r
+   in
+   (match ser_res with
+    | Ok n -> Printf.printf "serialize_into.minor_words=%d wrote=%d\n" ser_words n
+    | Error _ -> print_endline "serialize_into error");
+   [%expect
+     {|
+     feed.minor_words=95
+     headers.mem_hit.minor_words=0 headers.mem_miss.minor_words=0
+     target.path.minor_words=3 path=/users/42
+     serialize_into.minor_words=4 wrote=78
+     |}]
+ ;;
+ 
 (* ---------- chunked streaming ---------- *)
 
 let%expect_test "encode_chunk framing invariants" =

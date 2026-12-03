@@ -230,7 +230,13 @@ let close_conn poller conns kfd =
   Hashtbl.remove conns (Poller.descr_of_fd kfd.fd)
 ;;
 
-let rec accept_all poller listen_fd cfg app conns pool =
+(* Per-worker reusable response serialization slab: packed via
+   [Connection]'s [~write_slab] path so steady-state keep-alive responses
+   avoid a per-response [Bytes.t] allocation. 32 KiB covers many pipelined
+   responses per checkout; overflow falls back to [serialize]. *)
+let write_slab_size = 32 * 1024
+
+let rec accept_all poller listen_fd cfg app conns pool slab =
   match
     try Ok (Unix.accept listen_fd) with
     | e when is_would_block e -> Error `Again
@@ -251,14 +257,14 @@ let rec accept_all poller listen_fd cfg app conns pool =
       conns
       (Poller.descr_of_fd fd)
       { fd
-      ; c = Connection.create ~limits ~upgrade_gate:pool.gate app
+      ; c = Connection.create ~limits ~upgrade_gate:pool.gate ~write_slab:slab app
       ; rbuf = Bytes.create 65536
       ; last_read = now
       ; last_write = now
       ; reg_wr = false
       };
     Poller.add poller fd ~id:(Poller.descr_of_fd fd) ~read:true ~write:false;
-    accept_all poller listen_fd cfg app conns pool
+    accept_all poller listen_fd cfg app conns pool slab
 ;;
 
 (* Accepts and immediately closes pending connections; used while draining so
@@ -484,7 +490,7 @@ let service_events pool shutdown poller conns nready =
 (* One poll-and-dispatch tick: computes the next deadline-bounded wait,
    waits on the poller (listener + connections are pre-registered),
    accepts (or discards while draining), and services ready connections. *)
-let step_once cfg listen_fd conns draining app poller pool shutdown =
+let step_once cfg listen_fd conns draining app poller pool shutdown slab =
   let now = Unix.gettimeofday () in
   (* While draining, re-check [shutdown]/connection state at least every
      50 ms so a worker that missed the monitor's one-shot wakeup still
@@ -508,7 +514,7 @@ let step_once cfg listen_fd conns draining app poller pool shutdown =
     then
       if !draining
       then discard_pending listen_fd
-      else accept_all poller listen_fd cfg app conns pool
+      else accept_all poller listen_fd cfg app conns pool slab
   done;
   service_events pool shutdown poller conns nready
 ;;
@@ -521,6 +527,7 @@ let worker_loop listen_fd cfg app shutdown register_poller pool =
   let stop = ref false in
   let draining = ref false in
   let drain_deadline = ref 0.0 in
+  let slab = Bytes.create write_slab_size in
   while not !stop do
     if (not !draining) && shutdown ()
     then (
@@ -529,7 +536,7 @@ let worker_loop listen_fd cfg app shutdown register_poller pool =
     if !draining && Hashtbl.length conns = 0
     then stop := true
     else (
-      step_once cfg listen_fd conns draining app poller pool shutdown;
+      step_once cfg listen_fd conns draining app poller pool shutdown slab;
       sweep_expired poller cfg conns;
       (* graceful drain: close connections that went idle, and stop once
          nothing is in flight or the grace deadline has passed. *)

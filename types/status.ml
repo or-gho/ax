@@ -21,8 +21,8 @@ let reason_phrase = function
 let of_int code =
   if code < 100 || code > 599 then None else make code (reason_phrase code)
 
-let code s = s.code
-let reason s = s.reason
+let[@zero_alloc] code s = s.code
+let[@zero_alloc] reason s = s.reason
 let to_int = code
 let classify s = match s.code / 100 with 1 -> Informational | 2 -> Success | 3 -> Redirection | 4 -> Client_error | _ -> Server_error
 

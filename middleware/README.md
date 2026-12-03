@@ -4,7 +4,7 @@
 
 **Owns:**
 - Concrete middleware wrappers: `cors`, `logger`, `auth`, `recover`,
-  `request_id`, `security_headers`, `static`
+  `request_id`, `security_headers`, `rate_limit`, `etag`, `static`
 - Per-middleware configuration records
 - Documentation of each wrapper's pre-handler and post-handler behavior
 
@@ -40,6 +40,8 @@
 - `recover/` - unhandled-exception guard (500 safety net)
 - `request_id/` - `X-Request-Id` correlation
 - `security_headers/` - safe default security headers
+- `rate_limit/` - domain-safe token-bucket rate limiter (429 + Retry-After)
+- `etag/` - RFC 9110 conditional caching (ETag + 304 Not Modified)
 - `static/` - hardened directory file server
 
 ```ocaml
@@ -116,6 +118,62 @@ let () =
     (match Headers.get (Response.headers resp) "x-content-type-options" with
      | Some s -> s
      | None -> "<none>")
+```
+
+`Rate_limit` keeps a per-key token bucket inside the middleware instance
+(`Atomic.t` CAS state — safe across domains, no module-level mutable
+state). `Etag` emits a deterministic FNV-1a digest on fixed-body `GET`/`HEAD`
+responses and answers matching `If-None-Match` requests with `304`:
+
+```ocaml
+open Ax_types
+
+let () =
+  let now = ref 0L in
+  let limiter =
+    Ax_middleware.Rate_limit.layer
+      ~config:{ Ax_middleware.Rate_limit.default_config with
+                capacity = 2
+              ; refill_per_sec = 1
+              ; now_ms = (fun () -> !now) }
+      ()
+  in
+  let app =
+    Ax_core.Middleware.chain [ limiter; Ax_middleware.Etag.default ]
+      (fun _ -> Response.text "hello")
+  in
+  let call ?headers () =
+    let req = Request.get ?headers "/" in
+    let ctx = Ax_core.Context.create req Ax_router.Params.empty in
+    app ctx
+  in
+  let show tag resp =
+    Printf.printf "%s status=%d etag=%s remaining=%s\n" tag
+      (Status.code (Response.status resp))
+      (match Headers.get (Response.headers resp) "etag" with
+       | Some s -> s
+       | None -> "-")
+      (match Headers.get (Response.headers resp) "x-ratelimit-remaining" with
+       | Some s -> s
+       | None -> "-")
+  in
+  let resp1 = call () in
+  let et =
+    match Headers.get (Response.headers resp1) "etag" with
+    | Some s -> s
+    | None -> failwith "missing etag"
+  in
+  show "req1" resp1;
+  show "req2-if-none-match" (call ~headers:(Headers.of_list_exn [ "if-none-match", et ]) ());
+  show "req3" (call ())
+```
+
+Expected output:
+
+```text
+req1 status=200 etag="a430d84680aabd0b" remaining=1
+req2-if-none-match status=304 etag="a430d84680aabd0b" remaining=0
+req3 status=429 etag=- remaining=0
 ```
 
 **Decisions:**

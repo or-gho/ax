@@ -1,88 +1,3 @@
-(* Writer state for emitting a response directly into a caller-owned slice.
-   [limit] is the absolute end offset; every put checks bounds so
-   [serialize_into] can fail cleanly on a too-small buffer. *)
-type w = { buf : bytes; mutable pos : int; limit : int }
-
-let[@inline] [@zero_alloc] put_str w s =
-  let n = String.length s in
-  if w.pos + n > w.limit then false
-  else begin
-    Bytes.blit_string s 0 w.buf w.pos n;
-    w.pos <- w.pos + n;
-    true
-  end
-
-let[@inline] [@zero_alloc] put_char w c =
-  if w.pos + 1 > w.limit then false
-  else begin
-    Bytes.unsafe_set w.buf w.pos c;
-    w.pos <- w.pos + 1;
-    true
-  end
-
-let[@inline] [@zero_alloc] rec put_uint w n =
-  (* writes the decimal digits of [n >= 0], most significant first *)
-  if n >= 10 then
-    put_uint w (n / 10)
-    &&
-    let d = n mod 10 in
-    put_char w (Char.chr (Char.code '0' + d))
-  else put_char w (Char.chr (Char.code '0' + n))
-
-let[@inline] [@zero_alloc] put_body w body =
-  let n = String.length body in
-  if w.pos + n > w.limit then false
-  else begin
-    Bytes.blit_string body 0 w.buf w.pos n;
-    w.pos <- w.pos + n;
-    true
-  end
-
-let status_allows_body resp =
-  let code = Ax_types.Status.code (Ax_types.Response.status resp) in
-  not ((code >= 100 && code < 200) || code = 204 || code = 304)
-
-(* Emits status line, headers, optional Content-Length, blank line, and body
-   in wire order. Returns [false] on the first write that would exceed
-   [w.limit]; partial output is allowed because callers only inspect the
-   buffer on [Ok]. *)
-let emit resp body w =
-  let status = Ax_types.Response.status resp in
-  let code = Ax_types.Status.code status in
-  assert (code >= 100 && code <= 599);
-  let reason = Ax_types.Status.reason status in
-  let version = Ax_types.Version.to_string (Ax_types.Response.version resp) in
-  let headers = Ax_types.Response.headers resp in
-  let has_cl = Ax_types.Headers.mem headers "content-length" in
-  let has_te = Ax_types.Headers.mem headers "transfer-encoding" in
-  let body_len = String.length body in
-  let status_ok =
-    put_str w version
-    && put_char w ' '
-    && put_uint w code
-    && (reason = "" || (put_char w ' ' && put_str w reason))
-    && put_str w "\r\n"
-  in
-  let headers_ok =
-    status_ok
-    &&
-    Ax_types.Headers.fold
-      (fun acc name value ->
-        acc
-        && (put_str w name
-           && put_str w ": "
-           && put_str w value
-           && put_str w "\r\n"))
-      true headers
-  in
-  headers_ok
-  && ((has_cl || has_te || not (status_allows_body resp))
-      || (put_str w "content-length: "
-          && put_uint w body_len
-          && put_str w "\r\n"))
-  && put_str w "\r\n"
-  && put_body w body
-
 let encode_chunk payload =
   if payload = "" then ""
   else begin
@@ -96,19 +11,10 @@ let encode_chunk payload =
 
 let final_chunk = "0\r\n\r\n"
 
-let is_chunked_token t = String.lowercase_ascii (String.trim t) = "chunked"
-
-let chunked_te headers =
-  match Ax_types.Headers.get headers "transfer-encoding" with
-  | None -> false
-  | Some v -> List.exists is_chunked_token (String.split_on_char ',' v)
-
-(* A fixed body under an explicit [Transfer-Encoding: chunked] must be
-   framed — emitting raw bytes would produce a corrupt response. *)
-let fixed_wire resp body =
-  if chunked_te (Ax_types.Response.headers resp) then
-    encode_chunk body ^ final_chunk
-  else body
+let status_allows_body resp =
+  let code = Ax_types.Status.code (Ax_types.Response.status resp) in
+  not ((code >= 100 && code < 200) || code = 204 || code = 304)
+;;
 
 let head_string resp headers =
   let status = Ax_types.Response.status resp in
@@ -131,21 +37,7 @@ let head_string resp headers =
   assert (Buffer.nth buf (head_len - 2) = '\r');
   assert (Buffer.nth buf (head_len - 1) = '\n');
   Buffer.contents buf
-
-(* Case-insensitive compare of [name] against an already-lowercase literal;
-   equivalent to [String.lowercase_ascii name = lit] but allocation-free. *)
-let ci_is name lit =
-  let n = String.length name in
-  if n <> String.length lit
-  then false
-  else (
-    let rec go i =
-      i >= n
-      || (let a = Char.code (String.unsafe_get name i) in
-          let a = if a >= 65 && a <= 90 then a + 32 else a in
-          a = Char.code (String.unsafe_get lit i) && go (i + 1))
-    in
-    go 0)
+;;
 
 let rec uint_len n = if n < 10 then 1 else 1 + uint_len (n / 10)
 
@@ -180,69 +72,111 @@ let head_length resp hlen inject_cl body_len =
   8 + 1 + 3 + rlen + 2 + hlen
   + (if inject_cl then String.length "content-length" + 2 + uint_len body_len + 2 else 0)
   + 2
+;;
 
+(* Unboxed planning state: scalar fields and one boxed [headers] pointer,
+   held in registers/stack slots — zero heap block per [plan] call.
+   [total = -1] marks a non-serializable (streaming) response; callers
+   map it to the same [Error] the old result-returning [plan] produced. *)
 type prepared =
-  { headers : Ax_types.Headers.t
-  ; inject_cl : bool
-  ; body_len : int
-  ; wire : string
-  ; head_len : int
-  ; total : int
-  }
+  #{ headers : Ax_types.Headers.t
+   ; inject_cl : bool
+   ; body_len : int
+   ; chunked : bool
+   ; head_len : int
+   ; total : int }
 
-(* One pass over headers: detect framing fields and measure serialized
-   header bytes; [ci_is] avoids the per-field lowercase copies of
-   [Headers.mem]. The accumulator packs (cl, te, bytes) into one int —
-   bit0 = transfer-encoding, bit1 = content-length, rest = byte count —
-   so the fold allocates nothing per header and returns an immediate. *)
-let header_stats headers =
-  let acc =
-    Ax_types.Headers.fold
-      (fun acc name value ->
-         let b = (acc lsr 2) + String.length name + String.length value + 4 in
-         (b lsl 2)
-         lor (acc land 3)
-         lor (if ci_is name "content-length" then 2 else 0)
-         lor if ci_is name "transfer-encoding" then 1 else 0)
-      0
-      headers
-  in
-  acc
+(* One pass over fields via the zero-allocation [Headers.field_*]
+   accessors: accumulates (content-length, transfer-encoding, bytes)
+   packed into one int — bit0 = transfer-encoding, bit1 = content-length,
+   rest = serialized header byte count. Works identically for [Fstr] and
+   span-backed fields without materializing strings. *)
+let rec stat_fields acc = function
+  | [] -> acc
+  | f :: rest ->
+    let b =
+      (acc lsr 2)
+      + Ax_types.Headers.field_name_len f
+      + Ax_types.Headers.field_value_len f
+      + 4
+    in
+    stat_fields
+      ((b lsl 2)
+       lor (acc land 3)
+       lor (if Ax_types.Headers.field_name_eq f "content-length" then 2 else 0)
+       lor (if Ax_types.Headers.field_name_eq f "transfer-encoding" then 1 else 0))
+      rest
 
-let wire_body has_te headers body =
-  (* A fixed body under an explicit [Transfer-Encoding: chunked] must be
-     framed — emitting raw bytes would produce a corrupt response. *)
-  if has_te && chunked_te headers then encode_chunk body ^ final_chunk else body
+let header_stats headers = stat_fields 0 (Ax_types.Headers.fields headers)
+;;
 
-let prepare resp =
+(* True when a [transfer-encoding] field carries a [chunked] token —
+   allocation-free for both string- and span-backed fields via
+   [Headers.field_value_has_token]. *)
+let rec te_has_chunked = function
+  | [] -> false
+  | f :: rest ->
+    (Ax_types.Headers.field_name_eq f "transfer-encoding"
+     && Ax_types.Headers.field_value_has_token f "chunked")
+    || te_has_chunked rest
+
+let chunked_te headers =
+  te_has_chunked (Ax_types.Headers.fields headers)
+;;
+
+let rec hex_len n = if n < 16 then 1 else 1 + hex_len (n lsr 4)
+
+(* [plan resp] computes the full framing decision WITHOUT consuming the
+   body and WITHOUT heap-allocating: the result is an unboxed record.
+   The size check inside [serialize_into] runs before the body is taken,
+   so a failed [serialize_into] leaves [serialize] viable. *)
+let plan resp =
   let body_t = Ax_types.Response.body resp in
-  if Ax_types.Body.is_stream body_t then
-    Error
-      (Ax_types.Error.Internal
-         { message = "streaming body requires incremental serialization" })
-  else
-    match Ax_types.Body.take body_t with
-    | None ->
-      Error (Ax_types.Error.Internal { message = "response body already consumed" })
-    | Some body ->
-      let headers = Ax_types.Response.headers resp in
-      let st = header_stats headers in
-      let has_cl = st land 2 <> 0 in
-      let has_te = st land 1 <> 0 in
-      let hlen = st lsr 2 in
-      (* 1xx/204/304 forbid a body: never inject Content-Length there. *)
-      let inject_cl = (not has_cl) && (not has_te) && status_allows_body resp in
-      let body_len = String.length body in
-      let wire = wire_body has_te headers body in
-      let head_len = head_length resp hlen inject_cl body_len in
-      Ok
-        { headers
-        ; inject_cl
-        ; body_len
-        ; wire
-        ; head_len
-        ; total = head_len + String.length wire
-        }
+  if Ax_types.Body.is_stream body_t
+  then
+    #{ headers = Ax_types.Response.headers resp
+     ; inject_cl = false
+     ; body_len = 0
+     ; chunked = false
+     ; head_len = 0
+     ; total = -1 }
+  else (
+    let headers = Ax_types.Response.headers resp in
+    let st = header_stats headers in
+    let has_cl = st land 2 <> 0 in
+    let has_te = st land 1 <> 0 in
+    let hlen = st lsr 2 in
+    (* 1xx/204/304 forbid a body: never inject Content-Length there. *)
+    let inject_cl = (not has_cl) && (not has_te) && status_allows_body resp in
+    let chunked = has_te && chunked_te headers in
+    let body_len = Ax_types.Body.length body_t in
+    let wire_len =
+      if chunked
+      then
+        (* [encode_chunk body ^ final_chunk]: empty payloads emit only the
+           terminal chunk; non-empty add [hex(len)\\r\\n + body + \\r\\n]. *)
+        if body_len = 0
+        then String.length final_chunk
+        else hex_len body_len + 2 + body_len + 2 + String.length final_chunk
+      else body_len
+    in
+    let head_len = head_length resp hlen inject_cl body_len in
+    #{ headers
+     ; inject_cl
+     ; body_len
+     ; chunked
+     ; head_len
+     ; total = head_len + wire_len })
+;;
+
+let rec emit_kv buf pos = function
+  | [] -> pos
+  | f :: rest ->
+    let pos = blit_str buf pos (Ax_types.Headers.field_name f) in
+    let pos = set2 buf pos ':' ' ' in
+    let pos = blit_str buf pos (Ax_types.Headers.field_value f) in
+    emit_kv buf (set2 buf pos '\r' '\n') rest
+;;
 
 let emit_head buf pos resp p =
   let status = Ax_types.Response.status resp in
@@ -261,56 +195,73 @@ let emit_head buf pos resp p =
       blit_str buf (pos + 1) reason)
   in
   let pos = set2 buf pos '\r' '\n' in
+  let pos = emit_kv buf pos (Ax_types.Headers.fields p.#headers) in
   let pos =
-    Ax_types.Headers.fold
-      (fun p name value ->
-         let p = blit_str buf p name in
-         let p = set2 buf p ':' ' ' in
-         let p = blit_str buf p value in
-         set2 buf p '\r' '\n')
-      pos
-      p.headers
-  in
-  let pos =
-    if p.inject_cl
+    if p.#inject_cl
     then
       let q = blit_str buf pos "content-length: " in
-      let q = write_uint buf q p.body_len in
+      let q = write_uint buf q p.#body_len in
       set2 buf q '\r' '\n'
     else pos
   in
   set2 buf pos '\r' '\n'
-
-let serialize resp =
-  match prepare resp with
-  | Error e -> Error e
-  | Ok p ->
-    let out = Bytes.create p.total in
-    let pos = emit_head out 0 resp p in
-    assert (pos = p.head_len);
-    Bytes.blit_string p.wire 0 out pos (String.length p.wire);
-    Ok out
 ;;
 
-let serialize_into resp ~buf ~off ~len =
-  assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
-  if Ax_types.Body.is_stream (Ax_types.Response.body resp) then
+(* Consuming half of [plan]: takes the single-use body, builds the wire
+   bytes, emits the head, and returns the byte count written. The caller
+   must have already verified [p.total <= len] so an undersized buffer
+   never consumes the body. *)
+let emit_planned resp p ~buf ~off =
+  match Ax_types.Body.take (Ax_types.Response.body resp) with
+  | None ->
+    Error (Ax_types.Error.Internal { message = "response body already consumed" })
+  | Some body ->
+    let wire = if p.#chunked then encode_chunk body ^ final_chunk else body in
+    (* [total - head_len] is the precomputed wire length. *)
+    assert (String.length wire = p.#total - p.#head_len);
+    let pos = emit_head buf off resp p in
+    assert (pos = off + p.#head_len);
+    Bytes.blit_string wire 0 buf pos (String.length wire);
+    Ok p.#total
+;;
+
+let serialize resp =
+  let p = plan resp in
+  if p.#total < 0
+  then
     Error
       (Ax_types.Error.Internal
          { message = "streaming body requires incremental serialization" })
   else
-    (* [Body.contents] is a pure read: the body is taken only after a
-       successful emit, so a too-small buffer leaves it unconsumed and the
-       caller can retry with [serialize] or a larger slice. *)
-    let body = Ax_types.Body.contents (Ax_types.Response.body resp) in
-    let wire = fixed_wire resp body in
-    let w = { buf; pos = off; limit = off + len } in
-    if emit resp wire w then
-      (match Ax_types.Body.take (Ax_types.Response.body resp) with
-       | Some _ -> Ok (w.pos - off)
-       | None ->
-         Error (Ax_types.Error.Internal { message = "response body already consumed" }))
-    else Error (Ax_types.Error.Internal { message = "serialize_into buffer too small" })
+    let out = Bytes.create p.#total in
+    (match emit_planned resp p ~buf:out ~off:0 with
+     | Error e -> Error e
+     | Ok _ -> Ok out)
+;;
+
+let serialize_into resp ~buf ~off ~len =
+  assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
+  let p = plan resp in
+  if p.#total < 0
+  then
+    Error
+      (Ax_types.Error.Internal
+         { message = "streaming body requires incremental serialization" })
+  else if p.#total > len
+  then Error (Ax_types.Error.Internal { message = "serialize_into buffer too small" })
+  else emit_planned resp p ~buf ~off
+;;
+
+(* Exact byte count [serialize] would emit, WITHOUT consuming the body —
+   literally [plan]'s total. Returns [-1] for streaming bodies; the
+   caller falls back to [serialize], which surfaces the real [Error].
+   Single-use consumption is not observable without taking the body, so
+   an already-consumed body still reports its would-be size;
+   [serialize]/[serialize_into] remain authoritative. *)
+let serialized_size resp =
+  match plan resp with
+  | #{ total; _ } -> total
+;;
 
 let serialize_stream_headers resp =
   let headers = Ax_types.Response.headers resp in
@@ -342,3 +293,4 @@ let serialize_stream_headers resp =
     | Ax_types.Version.Http10 ->
       let h = Ax_types.Headers.of_list_exn (("connection", "close") :: kept) in
       (head_string resp h, `Close_delimited)
+;;

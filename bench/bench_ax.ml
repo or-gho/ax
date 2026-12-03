@@ -172,6 +172,29 @@ let bench_pipeline () =
     ignore (App.handle app req))
 ;;
 
+(* ---------- 4b. Connection feed+drain on the worker write slab ----------
+   Mirrors [Io.Server]'s steady-state keep-alive loop: one reusable
+   [Bytes.t] slab per "worker", [feed] + [read_out] drain per request. *)
+
+let bench_connection_feed () =
+  let app = App.create () |> App.get "/ping" (fun _ -> Response.text "pong") in
+  let slab = Bytes.create 32768 in
+  let conn = Ax_io.Connection.create ~write_slab:slab app in
+  let req = Bytes.of_string "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let rlen = Bytes.length req in
+  let out = Bytes.create 65536 in
+  let drain () =
+    while Ax_io.Connection.readable conn > 0 do
+      ignore (Ax_io.Connection.read_out conn out ~off:0 ~len:(Bytes.length out))
+    done
+  in
+  Ax_io.Connection.feed conn req ~off:0 ~len:rlen;
+  drain ();
+  Bench_harness.measure "io.connection_feed" ~warmup:10_000 ~iters:micro_iters (fun () ->
+    Ax_io.Connection.feed conn req ~off:0 ~len:rlen;
+    drain ())
+;;
+
 (* ---------- 5. Loopback TCP end-to-end ---------- *)
 
 let rec find_sub s pat from =
@@ -459,6 +482,7 @@ let bench_groups () =
     )
   ; "http1.serialize", bench_serialize
   ; ("pipeline", fun () -> [ bench_pipeline () ])
+  ; ("io.feed", fun () -> [ bench_connection_feed () ])
   ; "tcp.loopback", bench_tcp
   ; "tcp.concurrent", bench_tcp_concurrent
   ; "poller", bench_poller
