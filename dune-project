@@ -45,3 +45,11 @@
 (package
  (name ax-tls)
  (depends ocaml tls x509 mirage-crypto-rng unix (ppx_expect :with-test)))
+
+(package
+ (name ax-rpc)
+ (synopsis "Typed codec-agnostic RPC procedures for ax")
+ (description "tRPC-style typed query/mutation procedures with pluggable codecs, mountable onto any Ax.App.t. Zero dependencies beyond ax.")
+ (depends ocaml ax (ppx_expect :with-test) (qcheck-core :with-test))
+ (tags
+  ("web" "framework" "rpc")))

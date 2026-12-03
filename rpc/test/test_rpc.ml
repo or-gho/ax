@@ -1,0 +1,366 @@
+open Ax_types
+module RPC = Ax_rpc
+
+(* ---------- helpers ---------- *)
+
+let headers l =
+  match Headers.of_list l with
+  | Ok h -> h
+  | Error e -> failwith e
+;;
+
+let empty_params = Ax_router.Params.empty
+
+let mk_ctx m path query req_headers body rp =
+  let req =
+    Request.make m (Request.Target.make path ~query) Version.Http11 req_headers body
+  in
+  Ax_core.Context.create req rp
+;;
+
+let status_code resp = Status.code (Response.status resp)
+
+let resp_body resp =
+  match Body.take (Response.body resp) with
+  | Some s -> s
+  | None -> "<taken>"
+;;
+
+let rh resp name = Headers.get (Response.headers resp) name
+
+let opt = function
+  | Some s -> s
+  | None -> "<none>"
+;;
+
+(* ---------- fixtures ---------- *)
+
+let ping = RPC.query "ping" ~input:RPC.unit ~output:RPC.string (fun _ () -> Ok "pong")
+let double = RPC.query "double" ~input:RPC.int ~output:RPC.int (fun _ n -> Ok (n + n))
+
+let greet =
+  RPC.query "greet" ~input:RPC.string ~output:RPC.string (fun _ name -> Ok ("hi " ^ name))
+;;
+
+let add1 = RPC.mutation "add1" ~input:RPC.int ~output:RPC.int (fun _ n -> Ok (n + 1))
+let echo = RPC.mutation "echo" ~input:RPC.string ~output:RPC.string (fun _ s -> Ok s)
+
+let failp name code msg =
+  RPC.query name ~input:RPC.unit ~output:RPC.string (fun _ () ->
+    Error { RPC.code; message = msg })
+;;
+
+let whoami =
+  RPC.query "whoami" ~input:RPC.unit ~output:RPC.string (fun ctx () ->
+    Ok
+      (match Ax_core.Context.header ctx "x-user" with
+       | Some u -> "user:" ^ u
+       | None -> "anon"))
+;;
+
+let router =
+  RPC.empty
+  |> RPC.add ping
+  |> RPC.add double
+  |> RPC.add greet
+  |> RPC.add add1
+  |> RPC.add echo
+  |> RPC.add whoami
+  |> RPC.add (failp "fail400" `Bad_request "bad input")
+  |> RPC.add (failp "fail401" `Unauthorized "no auth")
+  |> RPC.add (failp "fail403" `Forbidden "denied")
+  |> RPC.add (failp "fail404" `Not_found "missing")
+  |> RPC.add (failp "fail500" `Internal "boom")
+;;
+
+let app = RPC.mount router (Ax.App.create ())
+let get path = Ax.Test.request app Method.Get path
+let post path body = Ax.Test.request ~body:(Body.of_string body) app Method.Post path
+
+let show tag resp =
+  Printf.printf
+    "%s status=%d ct=%s body=%S allow=%s\n"
+    tag
+    (status_code resp)
+    (opt (rh resp "content-type"))
+    (resp_body resp)
+    (opt (rh resp "allow"))
+;;
+
+(* ---------- snapshot tests ---------- *)
+
+let%expect_test "query unit input needs no query string" =
+  show "ping" (get "/rpc/ping");
+  show "ping-null" (get "/rpc/ping?input=null");
+  [%expect
+    {|
+    ping status=200 ct=application/json; charset=utf-8 body="pong" allow=<none>
+    ping-null status=200 ct=application/json; charset=utf-8 body="pong" allow=<none>
+    |}]
+;;
+
+let%expect_test "query int and string inputs via ?input=" =
+  show "double" (get "/rpc/double?input=21");
+  show "greet" (get "/rpc/greet?input=world");
+  show "greet-encoded" (get "/rpc/greet?input=hello%20there");
+  show "double-missing" (get "/rpc/double");
+  show "double-bad" (get "/rpc/double?input=abc");
+  [%expect
+    {|
+    double status=200 ct=application/json; charset=utf-8 body="42" allow=<none>
+    greet status=200 ct=application/json; charset=utf-8 body="hi world" allow=<none>
+    greet-encoded status=200 ct=application/json; charset=utf-8 body="hi hello there" allow=<none>
+    double-missing status=400 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"bad_request\",\"message\":\"invalid integer \"}}" allow=<none>
+    double-bad status=400 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"bad_request\",\"message\":\"invalid integer abc\"}}" allow=<none>
+    |}]
+;;
+
+let%expect_test "mutation reads POST body" =
+  show "add1" (post "/rpc/add1" "41");
+  show "echo" (post "/rpc/echo" "hello rpc");
+  show "add1-bad" (post "/rpc/add1" "abc");
+  [%expect
+    {|
+    add1 status=200 ct=application/json; charset=utf-8 body="42" allow=<none>
+    echo status=200 ct=application/json; charset=utf-8 body="hello rpc" allow=<none>
+    add1-bad status=400 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"bad_request\",\"message\":\"invalid integer abc\"}}" allow=<none>
+    |}]
+;;
+
+let%expect_test "unknown procedure, nested path, and pass-through" =
+  show "unknown" (get "/rpc/nope");
+  show "nested" (get "/rpc/a/b");
+  show "prefix-root" (get "/rpc");
+  show "outside" (get "/other");
+  [%expect
+    {|
+    unknown status=404 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"not_found\",\"message\":\"unknown procedure: nope\"}}" allow=<none>
+    nested status=404 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"not_found\",\"message\":\"unknown procedure: a/b\"}}" allow=<none>
+    prefix-root status=404 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"not_found\",\"message\":\"unknown procedure: \"}}" allow=<none>
+    outside status=404 ct=<none> body="404 Not Found" allow=<none>
+    |}]
+;;
+
+let%expect_test "wrong method returns 405 with Allow" =
+  show "get-on-mutation" (get "/rpc/add1");
+  show "post-on-query" (post "/rpc/ping" "");
+  [%expect
+    {|
+    get-on-mutation status=405 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"bad_request\",\"message\":\"method not allowed for this procedure\"}}" allow=POST
+    post-on-query status=405 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"bad_request\",\"message\":\"method not allowed for this procedure\"}}" allow=GET
+    |}]
+;;
+
+let%expect_test "oversized mutation body returns 413" =
+  let app = RPC.mount ~max_body_bytes:8 router (Ax.App.create ()) in
+  let resp =
+    Ax.Test.request ~body:(Body.of_string "123456789") app Method.Post "/rpc/add1"
+  in
+  show "too-large" resp;
+  [%expect
+    {|
+    too-large status=413 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"bad_request\",\"message\":\"request body too large: 9 bytes exceeds limit of 8 bytes\"}}" allow=<none>
+    |}]
+;;
+
+let%expect_test "error codes map to statuses; messages are JSON-escaped" =
+  List.iter
+    (fun p -> show p (get ("/rpc/" ^ p)))
+    [ "fail400"; "fail401"; "fail403"; "fail404"; "fail500" ];
+  let esc =
+    RPC.query "esc" ~input:RPC.unit ~output:RPC.unit (fun _ () ->
+      Error { RPC.code = `Bad_request; message = "say \"hi\"\n\t\\ end" })
+  in
+  let app2 = RPC.mount (RPC.add esc RPC.empty) (Ax.App.create ()) in
+  let resp = Ax.Test.request app2 Method.Get "/rpc/esc" in
+  Printf.printf "escaped body=%S\n" (resp_body resp);
+  [%expect
+    {|
+    fail400 status=400 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"bad_request\",\"message\":\"bad input\"}}" allow=<none>
+    fail401 status=401 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"unauthorized\",\"message\":\"no auth\"}}" allow=<none>
+    fail403 status=403 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}" allow=<none>
+    fail404 status=404 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"not_found\",\"message\":\"missing\"}}" allow=<none>
+    fail500 status=500 ct=application/json; charset=utf-8 body="{\"error\":{\"code\":\"internal\",\"message\":\"boom\"}}" allow=<none>
+    escaped body="{\"error\":{\"code\":\"bad_request\",\"message\":\"say \\\"hi\\\"\\n\\t\\\\ end\"}}"
+    |}]
+;;
+
+let%expect_test "custom content_type and encode_error" =
+  let app =
+    RPC.mount
+      ~content_type:"text/plain"
+      ~encode_error:(fun e -> "ERR[" ^ e.RPC.message ^ "]")
+      router
+      (Ax.App.create ())
+  in
+  let resp = Ax.Test.request app Method.Get "/rpc/fail401" in
+  Printf.printf
+    "custom status=%d ct=%s body=%S\n"
+    (status_code resp)
+    (opt (rh resp "content-type"))
+    (resp_body resp);
+  [%expect {| custom status=401 ct=text/plain body="ERR[no auth]" |}]
+;;
+
+let%expect_test "prefix normalization and coexistence with app routes" =
+  let sub = RPC.query "hi" ~input:RPC.unit ~output:RPC.string (fun _ () -> Ok "yo") in
+  let app =
+    Ax.App.create ()
+    |> Ax.App.get "/hello" (fun _ -> Response.text "app-route")
+    |> fun a -> RPC.mount ~prefix:"/api/" (RPC.add sub RPC.empty) a
+  in
+  show "api" (Ax.Test.request app Method.Get "/api/hi");
+  show "app-route" (Ax.Test.request app Method.Get "/hello");
+  [%expect
+    {|
+    api status=200 ct=application/json; charset=utf-8 body="yo" allow=<none>
+    app-route status=200 ct=text/plain; charset=utf-8 body="app-route" allow=<none>
+    |}]
+;;
+
+let%expect_test "Ax_rpc.call typed invocation and registration check" =
+  let ctx =
+    mk_ctx Method.Get "/" "" (headers [ "x-user", "alice" ]) Body.empty empty_params
+  in
+  (match RPC.call router ~ctx whoami () with
+   | Ok s -> Printf.printf "whoami=%S\n" s
+   | Error e -> Printf.printf "whoami-err=%s\n" e.RPC.message);
+  (match RPC.call router ~ctx double 21 with
+   | Ok n -> Printf.printf "double=%d\n" n
+   | Error e -> Printf.printf "double-err=%s\n" e.RPC.message);
+  (match RPC.call router whoami () with
+   | Ok s -> Printf.printf "anon=%S\n" s
+   | Error e -> Printf.printf "anon-err=%s\n" e.RPC.message);
+  let unregistered =
+    RPC.query "ghost" ~input:RPC.unit ~output:RPC.string (fun _ () -> Ok "x")
+  in
+  (try
+     ignore (RPC.call router unregistered ());
+     print_endline "ghost: no error"
+   with
+   | Invalid_argument msg -> Printf.printf "ghost: %s\n" msg);
+  [%expect
+    {|
+    whoami="user:alice"
+    double=42
+    anon="anon"
+    ghost: Ax_rpc.call: procedure not registered: ghost
+    |}]
+;;
+
+let%expect_test "name validation and duplicate registration airlocks" =
+  let check name =
+    try
+      ignore (RPC.query name ~input:RPC.unit ~output:RPC.unit (fun _ () -> Ok ()));
+      name ^ ": ok"
+    with
+    | Invalid_argument _ -> name ^ ": invalid"
+  in
+  Printf.printf "%s\n" (check "");
+  Printf.printf "%s\n" (check "a/b");
+  Printf.printf "%s\n" (check "a?b");
+  Printf.printf "%s\n" (check "has space");
+  Printf.printf "%s\n" (check "ok-name_1.2");
+  (try
+     ignore (RPC.add ping router |> RPC.add ping);
+     print_endline "dup: no error"
+   with
+   | Invalid_argument msg -> Printf.printf "dup: %s\n" msg);
+  [%expect
+    {|
+    : invalid
+    a/b: invalid
+    a?b: invalid
+    has space: invalid
+    ok-name_1.2: ok
+    dup: Ax_rpc.add: duplicate procedure ping
+    |}]
+;;
+
+(* ---------- QCheck properties ---------- *)
+
+let gen_char = QCheck.map (fun i -> Char.chr (i land 0xFF)) QCheck.int
+
+let gen_bytes =
+  QCheck.map
+    (fun cs -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
+    (QCheck.list_size (QCheck.Gen.int_range 0 200) gen_char)
+;;
+
+let%expect_test "echo mutation round-trips arbitrary byte strings" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"rpc echo round-trip" ~count:300 gen_bytes (fun s ->
+       let resp = post "/rpc/echo" s in
+       assert (status_code resp = 200);
+       assert (resp_body resp = s);
+       true));
+  [%expect {| |}]
+;;
+
+let%expect_test "int and bool codecs round-trip through HTTP" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"rpc scalar round-trip"
+       ~count:300
+       (QCheck.pair QCheck.int QCheck.bool)
+       (fun (n, b) ->
+          let resp = get ("/rpc/double?input=" ^ string_of_int n) in
+          assert (status_code resp = 200);
+          assert (resp_body resp = string_of_int (n + n));
+          let enc = RPC.bool.encode b in
+          let app2 =
+            RPC.mount
+              (RPC.add
+                 (RPC.mutation "b" ~input:RPC.bool ~output:RPC.bool (fun _ x -> Ok x))
+                 RPC.empty)
+              (Ax.App.create ())
+          in
+          let resp2 =
+            Ax.Test.request ~body:(Body.of_string enc) app2 Method.Post "/rpc/b"
+          in
+          assert (status_code resp2 = 200);
+          assert (RPC.bool.decode (resp_body resp2) = Ok b);
+          true));
+  [%expect {| |}]
+;;
+
+(* Every char in an escaped JSON string payload must be printable and every
+   '"' must be backslash-escaped. *)
+let json_string_well_formed mid =
+  let n = String.length mid in
+  let rec scan i =
+    i >= n
+    ||
+    let c = mid.[i] in
+    Char.code c >= 0x20 && (c <> '"' || (i > 0 && mid.[i - 1] = '\\')) && scan (i + 1)
+  in
+  scan 0
+;;
+
+let%expect_test "encode_error output is always well-formed JSON-ish" =
+  let prefix = "{\"error\":{\"code\":\"bad_request\",\"message\":\"" in
+  let suffix = "\"}}" in
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"encode_error escaping" ~count:300 gen_bytes (fun msg ->
+       let p =
+         RPC.query "m" ~input:RPC.unit ~output:RPC.unit (fun _ () ->
+           Error { RPC.code = `Bad_request; message = msg })
+       in
+       let app = RPC.mount (RPC.add p RPC.empty) (Ax.App.create ()) in
+       let out = resp_body (Ax.Test.request app Method.Get "/rpc/m") in
+       assert (status_code (Ax.Test.request app Method.Get "/rpc/m") = 400);
+       let n = String.length out in
+       assert (n >= String.length prefix + String.length suffix);
+       assert (String.sub out 0 (String.length prefix) = prefix);
+       assert (String.sub out (n - String.length suffix) (String.length suffix) = suffix);
+       let mid =
+         String.sub
+           out
+           (String.length prefix)
+           (n - String.length prefix - String.length suffix)
+       in
+       (* no raw control chars; every '"' inside must be backslash-escaped *)
+       assert (json_string_well_formed mid);
+       true));
+  [%expect {| |}]
+;;
