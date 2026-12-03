@@ -1,7 +1,7 @@
 (library
  (name ax_io)
  (public_name ax.io)
- (libraries ax_types ax_http1 ax_core unix)
+ (libraries ax_types ax_http1 ax_core unix threads.posix)
  (foreign_stubs
   (language c)
   (names poller_stubs writev_stubs))

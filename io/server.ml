@@ -486,7 +486,10 @@ let service_events pool shutdown poller conns nready =
    accepts (or discards while draining), and services ready connections. *)
 let step_once cfg listen_fd conns draining app poller pool shutdown =
   let now = Unix.gettimeofday () in
-  let pollto = ref 250 in
+  (* While draining, re-check [shutdown]/connection state at least every
+     50 ms so a worker that missed the monitor's one-shot wakeup still
+     exits promptly instead of sitting out a long idle timeout. *)
+  let pollto = ref (if !draining then 50 else 250) in
   Hashtbl.iter
     (fun _ kfd ->
        let last, to_ms = conn_timeouts cfg kfd in
@@ -549,17 +552,27 @@ let spawn_workers n f =
 ;;
 
 (* Shutdown monitor: once [shutdown] flips, wakes every registered
-   worker poller so blocked [Poller.wait] calls return immediately. *)
+   worker poller so blocked [Poller.wait] calls return immediately.
+   Runs on a Thread, not a Domain: it only sleeps and pokes eventfds,
+   and an extra OCaml Domain would add STW GC pressure under load.
+   Workers that register late or miss this single wake are still
+   bounded — [step_once] caps [Poller.wait] at 250 ms (50 ms while
+   draining) and re-checks [shutdown] every iteration. *)
 let spawn_monitor shutdown poller_lock pollers =
-  (Domain.spawn[@alert "-unsafe_multidomain-do_not_spawn_domains"]) (fun () ->
-    let rec loop () =
-      if shutdown ()
-      then Mutex.protect poller_lock (fun () -> List.iter Poller.wakeup !pollers)
-      else (
-        Unix.sleepf 0.01;
-        loop ())
-    in
-    loop ())
+  Thread.create
+    (fun () ->
+       try
+         let rec loop () =
+           if shutdown ()
+           then Mutex.protect poller_lock (fun () -> List.iter Poller.wakeup !pollers)
+           else (
+             Unix.sleepf 0.01;
+             loop ())
+         in
+         loop ()
+       with
+       | _ -> ())
+    ()
 ;;
 
 let serve ?(shutdown = fun () -> false) config app =
@@ -597,7 +610,7 @@ let serve ?(shutdown = fun () -> false) config app =
           in
           let monitor = spawn_monitor shutdown poller_lock pollers in
           List.iter Domain.join domains;
-          Domain.join monitor;
+          Thread.join monitor;
           (* Upgraded handlers observe [shutdown] through their transport
              read tick and exit; join them so sockets close cleanly. *)
           let upgrades = Mutex.protect pool.lock (fun () -> pool.domains) in
