@@ -10,6 +10,7 @@ type t =
   ; tls : Ax_io.Tls.config option
   ; workers : int
   ; max_upgraded_connections : int
+  ; stream_bodies : bool
   }
 
 let default =
@@ -24,6 +25,7 @@ let default =
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
   ; max_upgraded_connections = 256
+  ; stream_bodies = false
   }
 ;;
 
@@ -48,3 +50,6 @@ let validate config =
   then Error "max_upgraded_connections must be >= 0"
   else Ok config
 ;;
+
+let stream_bodies config = config.stream_bodies
+let with_stream_bodies b config = { config with stream_bodies = b }

@@ -10,6 +10,7 @@ type t =
   ; tls : Ax_io.Tls.config option
   ; workers : int
   ; max_upgraded_connections : int
+  ; stream_bodies : bool
   }
 
 val default : t
@@ -20,3 +21,10 @@ val default : t
     [shutdown_grace_ms >= 0], [workers >= 1], and
     [max_upgraded_connections >= 0] before server startup. *)
 val validate : t -> (t, string) result
+
+(** [true] when pull-based request body streaming is enabled
+    ([Ax_io.Server.stream_bodies]); default [false]. *)
+val stream_bodies : t -> bool
+
+(** Returns [t] with pull-based request body streaming set to [b]. *)
+val with_stream_bodies : bool -> t -> t

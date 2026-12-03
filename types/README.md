@@ -95,7 +95,8 @@ let () =
   in
   assert (Body.is_stream (Response.body resp));
   (match Body.take_stream (Response.body resp) with
-   | Ok pull -> assert (pull () = Some "a" && pull () = Some "b")
+   | Ok pull ->
+     assert (pull () = Ok (Some "a") && pull () = Ok (Some "b"))
    | Error _ -> failwith "stream not takeable");
   (* SSE: typed events formatted into a text/event-stream response. *)
   let sse =
@@ -112,6 +113,36 @@ let () =
   assert (Body.is_stream (Response.body sse));
   assert
     (Sse.format (Sse.event "a\nb") = "data: a\ndata: b\n\n")
+```
+
+Pull-based request bodies let a handler consume a large upload
+chunk-by-chunk instead of buffering it whole. `Body.of_stream` wraps a
+`unit -> (string option, string) result` puller; `read_chunk`,
+`iter_chunks`, and `drain_to_string` consume it, while `Body.take`,
+`Body.contents`, and `Body.length` keep working on fixed bodies (streams
+drain through `Body.to_string` for legacy callers):
+
+```ocaml
+open Ax_types
+
+let () =
+  let chunks = Queue.create () in
+  List.iter (fun s -> Queue.add s chunks) [ "he"; "llo" ];
+  let body =
+    Body.of_stream
+      ~content_length:5
+      (fun () ->
+         if Queue.is_empty chunks
+         then Ok None
+         else Ok (Some (Queue.pop chunks)))
+  in
+  assert (Body.is_stream body);
+  assert (Body.length body = 5);
+  (match Body.drain_to_string ~max_bytes:16 body with
+   | Ok s -> assert (s = "hello")
+   | Error _ -> failwith "drain failed");
+  (* Repeated EOF is stable: further pulls keep returning [Ok None]. *)
+  assert (Body.read_chunk body = Ok None)
 ```
 
 **Open questions:**

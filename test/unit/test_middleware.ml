@@ -706,7 +706,7 @@ let%expect_test "etag bypasses POST, streams, and non-2xx" =
       Ax_types.Request.Target.path (Ax_types.Request.target (Context.request ctx))
     in
     if path = "/stream"
-    then Response.make Status.ok Headers.empty (Body.of_stream (fun () -> Some "x"))
+    then Response.make Status.ok Headers.empty (Body.of_stream (fun () -> Ok (Some "x")))
     else if path = "/err"
     then Response.make Status.not_found Headers.empty (Body.of_string "no")
     else Response.text "ok"

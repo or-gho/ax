@@ -96,6 +96,45 @@ let () =
   Ax_io.Connection.close conn
 ```
 
+Request bodies can also be pulled incrementally. With
+`stream_bodies` enabled (`Ax_io.Server.with_stream_bodies true`, or
+`Ax_io.Connection.create ~stream_bodies:true`), `io/` parses headers
+only, then feeds socket bytes into `http1/`'s incremental body decoder
+(`Content-Length` and `Transfer-Encoding: chunked`) on demand as the
+handler calls `Body.read_chunk` / `iter_chunks` / `drain_to_string`.
+`Config.max_body_bytes` is enforced per pulled chunk, `EAGAIN` waits on
+the `Poller` with the read timeout, and a handler that returns before
+draining EOF forces `Connection: close` so unread upload bytes cannot
+corrupt the next keep-alive request. The default `stream_bodies = false`
+keeps the fully-buffered fast path:
+
+```ocaml
+open Ax_types
+open Ax_core
+
+let () =
+  let config =
+    Ax_io.Server.default |> Ax_io.Server.with_stream_bodies true
+  in
+  assert (Ax_io.Server.stream_bodies config);
+  let app =
+    App.create ()
+    |> App.post "/upload"
+         (fun ctx ->
+            let body = Request.body (Context.request ctx) in
+            match Body.drain_to_string ~max_bytes:65_536 body with
+            | Ok s ->
+              Response.text
+                ~status:Status.ok
+                (Printf.sprintf "bytes=%d" (String.length s))
+            | Error `Too_large ->
+              Response.make Status.payload_too_large Headers.empty Body.empty
+            | Error (`Stream_error _) ->
+              Response.make Status.bad_request Headers.empty Body.empty)
+  in
+  ignore app
+```
+
 ## Decisions
 - `core/` exposes exactly one direct-style entry point, `Request -> Response`; `io/` owns the event loop and installs the effect handler that suspends and resumes handlers.
 - `io/` drives one incremental parse entry and one serialize entry from `http1/`; it passes bytes and parser results through without making HTTP-semantic decisions.
