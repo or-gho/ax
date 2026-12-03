@@ -7,6 +7,7 @@ type config =
   ; write_timeout_ms : int
   ; idle_timeout_ms : int
   ; shutdown_grace_ms : int
+  ; shutdown_timeout_ms : int
   ; tls : Tls.config option
   ; workers : int
   ; ws_ping_interval_ms : int
@@ -25,6 +26,7 @@ let default =
   ; write_timeout_ms = 5000
   ; idle_timeout_ms = 60000
   ; shutdown_grace_ms = 10000
+  ; shutdown_timeout_ms = 5000
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
   ; ws_ping_interval_ms = 30000
@@ -38,6 +40,8 @@ let default =
 let default_config = default
 let stream_bodies config = config.stream_bodies
 let with_stream_bodies b config = { config with stream_bodies = b }
+let shutdown_timeout_ms config = config.shutdown_timeout_ms
+let with_shutdown_timeout_ms ms config = { config with shutdown_timeout_ms = ms }
 let ws_ping_interval_ms config = config.ws_ping_interval_ms
 let ws_pong_timeout_ms config = config.ws_pong_timeout_ms
 let max_ws_connections config = config.max_ws_connections
@@ -62,6 +66,8 @@ let validate config =
   then Error "idle_timeout_ms must be >= 0 (0 disables)"
   else if config.shutdown_grace_ms < 0
   then Error "shutdown_grace_ms must be >= 0"
+  else if config.shutdown_timeout_ms < 0
+  then Error "shutdown_timeout_ms must be >= 0"
   else if config.workers < 1
   then Error "workers must be >= 1"
   else if config.ws_ping_interval_ms < 0
@@ -363,12 +369,16 @@ let sweep_expired poller cfg conns =
 ;;
 
 (* Starts graceful drain: stop accepting on this worker's listener, close idle
-   connections, and arm the grace deadline for in-flight requests. *)
-let begin_drain cfg listen_fd drain_deadline poller conns =
-  drain_deadline := Unix.gettimeofday () +. (float_of_int cfg.shutdown_grace_ms /. 1000.);
+   connections, signal the upgrade reactor to send close frames, and arm the
+   drain deadline ([min shutdown_grace_ms shutdown_timeout_ms]) for in-flight
+   requests and upgraded sockets. *)
+let begin_drain ws cfg listen_fd drain_deadline poller conns =
+  let budget_ms = min cfg.shutdown_grace_ms cfg.shutdown_timeout_ms in
+  drain_deadline := Unix.gettimeofday () +. (float_of_int budget_ms /. 1000.);
   (try Unix.shutdown listen_fd Unix.SHUTDOWN_RECEIVE with
    | _ -> ());
-  close_idle poller conns
+  close_idle poller conns;
+  Ws_reactor.begin_close ws
 ;;
 
 (* One drain iteration: closes connections that went idle; returns [true] when
@@ -499,7 +509,7 @@ let worker_loop listen_fd cfg app shutdown register_poller pool =
     if (not !draining) && shutdown ()
     then (
       draining := true;
-      begin_drain cfg listen_fd drain_deadline poller conns);
+      begin_drain ws cfg listen_fd drain_deadline poller conns);
     if !draining && Hashtbl.length conns = 0 && Ws_reactor.length ws = 0
     then stop := true
     else (
@@ -592,3 +602,5 @@ let serve ?(shutdown = fun () -> false) config app =
           Thread.join monitor;
           Ok ()))
 ;;
+
+let run_until ~stop config app = serve ~shutdown:(fun () -> Atomic.get stop) config app

@@ -7,6 +7,7 @@ let to_io_config (valid : Config.t) =
   ; write_timeout_ms = valid.write_timeout_ms
   ; idle_timeout_ms = valid.idle_timeout_ms
   ; shutdown_grace_ms = valid.shutdown_grace_ms
+  ; shutdown_timeout_ms = valid.shutdown_timeout_ms
   ; tls = valid.tls
   ; workers = valid.workers
   ; ws_ping_interval_ms = valid.ws_ping_interval_ms
@@ -33,3 +34,19 @@ let run_with_config ?(shutdown = fun () -> false) ?config app =
 ;;
 
 let run ?config app = run_with_config ?config app
+
+let run_until ~stop ?config app =
+  let cfg =
+    match config with
+    | Some c -> c
+    | None -> Config.default
+  in
+  match Config.validate cfg with
+  | Error msg -> Error msg
+  | Ok valid ->
+    Ax_io.Server.run_until ~stop (to_io_config valid) app
+    |> (function
+     | Ok () -> Ok ()
+     | Error e ->
+       Error (Printf.sprintf "%s: %s" (Ax_types.Error.kind e) (Ax_types.Error.message e)))
+;;

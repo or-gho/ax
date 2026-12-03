@@ -11,6 +11,16 @@ val run_with_config
   -> Ax_core.App.t
   -> (unit, string) result
 
+(** Cooperative shutdown variant of [run_with_config]: runs until [stop]
+    is set, then drains in-flight requests and upgraded WebSocket
+    connections (1001 close frames) up to the configured
+    [shutdown_timeout_ms] before force-closing and returning. *)
+val run_until
+  :  stop:bool Atomic.t
+  -> ?config:Config.t
+  -> Ax_core.App.t
+  -> (unit, string) result
+
 (** Equivalent to [run_with_config] without a shutdown hook (runs until the
     process is signalled). *)
 val run : ?config:Config.t -> Ax_core.App.t -> (unit, string) result

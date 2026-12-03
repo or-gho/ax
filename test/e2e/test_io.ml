@@ -2561,3 +2561,92 @@ let%expect_test "ws reactor max_ws_connections rejects excess with 503" =
   Thread.join server;
   [%expect {| c-status="HTTP/1.1 503" a="echo:one" b="echo:two" |}]
 ;;
+
+let%expect_test "graceful shutdown drains ws 1001 and idle http via run_until" =
+  let stop = Atomic.make false in
+  let port = probe_port () in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; shutdown_timeout_ms = 3000
+    }
+  in
+  let app =
+    App.create ()
+    |> App.get "/ping" (fun _ -> Response.text "pong")
+    |> App.get "/ws" (fun ctx ->
+      Ax.Ws.upgrade
+        (fun ws ->
+           let rec loop () =
+             match Ax.Ws.recv ws with
+             | Some _ -> loop ()
+             | None -> ()
+           in
+           loop ())
+        (Context.request ctx))
+  in
+  let serve_result = ref "pending" in
+  let server =
+    Thread.create
+      (fun () ->
+         serve_result
+         := match Ax_io.Server.run_until ~stop cfg app with
+            | Ok () -> "Ok"
+            | Error _ -> "Err")
+      ()
+  in
+  Unix.sleepf 0.05;
+  (* Idle keep-alive HTTP client + live WebSocket client. *)
+  let http = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt_float http Unix.SO_RCVTIMEO 3.0;
+  Unix.connect http (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+  let req = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  ignore (Unix.write http (Bytes.of_string req) 0 (String.length req));
+  let http_head = ws_read_head http in
+  let http_body4 = ws_read_exact http 4 in
+  let resp1 = http_head ^ http_body4 in
+  let pong = String.length resp1 >= 12 && String.sub resp1 0 12 = "HTTP/1.1 200" in
+  let ws, ws_head = ws_connect port in
+  Unix.setsockopt_float ws Unix.SO_RCVTIMEO 3.0;
+  (* Flip the cooperative stop: drain must send the WS close frame and
+     close the idle HTTP connection, then run_until returns. *)
+  Atomic.set stop true;
+  let rec ws_close_code acc =
+    match
+      try Ok (ws_read_frame ws) with
+      | _ -> Error ()
+    with
+    | Ok (0x8, pay) ->
+      let code =
+        if String.length pay >= 2
+        then (Char.code pay.[0] lsl 8) lor Char.code pay.[1]
+        else -1
+      in
+      `Close code
+    | Ok (_, _) -> ws_close_code (acc + 1)
+    | Error () -> `Eof acc
+  in
+  let ws_result = ws_close_code 0 in
+  let http_eof =
+    try
+      let s = ws_read_exact http 1 in
+      if String.length s = 0 then "eof" else "data"
+    with
+    | _ -> "eof"
+  in
+  Thread.join server;
+  Printf.printf
+    "pong=%b ws-head=%S ws=%s http=%s serve=%s\n"
+    pong
+    ws_head
+    (match ws_result with
+     | `Close c -> Printf.sprintf "close:%d" c
+     | `Eof n -> Printf.sprintf "eof-after-%d-frames" n)
+    http_eof
+    !serve_result;
+  Unix.close http;
+  Unix.close ws;
+  [%expect {| pong=true ws-head="HTTP/1.1 101" ws=close:1001 http=eof serve=Ok |}]
+;;

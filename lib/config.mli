@@ -7,6 +7,7 @@ type t =
   ; write_timeout_ms : int
   ; idle_timeout_ms : int
   ; shutdown_grace_ms : int
+  ; shutdown_timeout_ms : int
   ; tls : Ax_io.Tls.config option
   ; workers : int
   ; ws_ping_interval_ms : int
@@ -21,12 +22,21 @@ val default : t
 (** Contract: asserts [0 <= port <= 65535] ([0] requests an ephemeral
     OS-assigned port), positive byte limits, positive timeouts,
     [idle_timeout_ms >= 0] (0 disables the keep-alive idle timeout),
-    [shutdown_grace_ms >= 0], [workers >= 1],
+    [shutdown_grace_ms >= 0], [shutdown_timeout_ms >= 0], [workers >= 1],
     [ws_ping_interval_ms >= 0] (0 disables pings),
     [ws_pong_timeout_ms > 0], [max_ws_connections >= 0], and
     [max_upgraded_connections >= 0] (both 0 disables upgrades) before
     server startup. *)
 val validate : t -> (t, string) result
+
+(** Maximum drain budget in milliseconds after shutdown begins
+    (default 5_000; 0 force-closes immediately). The effective budget is
+    the minimum of this and the deprecated [shutdown_grace_ms] alias.
+    See [Ax_io.Server]. *)
+val shutdown_timeout_ms : t -> int
+
+(** Returns [t] with the shutdown drain budget set to [ms]. *)
+val with_shutdown_timeout_ms : int -> t -> t
 
 (** [true] when pull-based request body streaming is enabled
     ([Ax_io.Server.stream_bodies]); default [false]. *)

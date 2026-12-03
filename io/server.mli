@@ -7,6 +7,7 @@ type config =
   ; write_timeout_ms : int
   ; idle_timeout_ms : int
   ; shutdown_grace_ms : int
+  ; shutdown_timeout_ms : int
   ; tls : Tls.config option
   ; workers : int
   ; ws_ping_interval_ms : int
@@ -26,6 +27,17 @@ val stream_bodies : config -> bool
 
 (** Returns [config] with pull-based request body streaming set to [b]. *)
 val with_stream_bodies : bool -> config -> config
+
+(** Maximum time in milliseconds the server drains in-flight requests and
+    upgraded (WebSocket) connections after [shutdown] flips before
+    force-closing stragglers (default 5_000; [0] force-closes immediately).
+    The effective drain budget is
+    [min shutdown_grace_ms shutdown_timeout_ms]; [shutdown_grace_ms]
+    remains as a deprecated alias. *)
+val shutdown_timeout_ms : config -> int
+
+(** Returns [config] with the shutdown drain budget set to [ms]. *)
+val with_shutdown_timeout_ms : int -> config -> config
 
 (** Cooperative WebSocket heartbeat: idle upgraded connections receive a
     Ping frame every [ws_ping_interval_ms] (default 30_000; [0] disables
@@ -71,7 +83,7 @@ val default_config : config
     Postcondition: [0 <= port <= 65535] ([0] requests an ephemeral
     OS-assigned port), positive byte limits, positive timeouts,
     [idle_timeout_ms >= 0] (0 disables the keep-alive idle timeout),
-    [shutdown_grace_ms >= 0], [workers >= 1],
+    [shutdown_grace_ms >= 0], [shutdown_timeout_ms >= 0], [workers >= 1],
     [ws_ping_interval_ms >= 0] (0 disables pings),
     [ws_pong_timeout_ms > 0], [max_ws_connections >= 0], and
     [max_upgraded_connections >= 0] (both 0 disables protocol upgrades —
@@ -102,9 +114,12 @@ val configure_client_socket : Unix.file_descr -> unit
     per-connection read/write deadlines.
     [shutdown] is polled each iteration; once it returns [true] the worker
     stops accepting (listener receive-shutdown + pending accepts discarded),
-    immediately closes idle connections, keeps servicing in-flight requests
-    until they finish or [shutdown_grace_ms] elapses, then closes the rest
-    and returns — no fd leaks, no unhandled exceptions.
+    immediately closes idle connections, signals the upgrade reactor to send
+    WebSocket [1001 Going Away] close frames, keeps servicing in-flight
+    requests and draining upgraded sockets until they finish or the drain
+    budget ([min shutdown_grace_ms shutdown_timeout_ms]) elapses, then
+    force-closes the rest and returns — no fd leaks, no unhandled
+    exceptions.
     [idle_timeout_ms] bounds how long a keep-alive connection may sit
     between requests (0 disables); [read_timeout_ms] still guards
     partial-request stalls (Slowloris).
@@ -116,6 +131,16 @@ val configure_client_socket : Unix.file_descr -> unit
     before calling [serve]. *)
 val serve
   :  ?shutdown:(unit -> bool)
+  -> config
+  -> Ax_core.App.t
+  -> (unit, Ax_types.Error.t) result
+
+(** Cooperative shutdown variant of [serve]: runs until [stop] is set,
+    then performs the same graceful drain (no new accepts, idle HTTP
+    connections closed, WebSocket [1001] close frames flushed, in-flight
+    work drained up to the configured budget). *)
+val run_until
+  :  stop:bool Atomic.t
   -> config
   -> Ax_core.App.t
   -> (unit, Ax_types.Error.t) result
