@@ -7,6 +7,7 @@ type t =
   ; write_timeout_ms : int
   ; idle_timeout_ms : int
   ; shutdown_grace_ms : int
+  ; shutdown_timeout_ms : int
   ; tls : Ax_io.Tls.config option
   ; workers : int
   ; ws_ping_interval_ms : int
@@ -64,3 +65,10 @@ val max_upgraded_connections : t -> int
 
 (** Returns [t] with the deprecated upgrade cap alias set to [n]. *)
 val with_max_upgraded_connections : int -> t -> t
+
+(** Maximum drain time during shutdown in milliseconds (default [5_000],
+    [>= 0]); see [Ax_io.Server.shutdown_timeout_ms]. *)
+val shutdown_timeout_ms : t -> int
+
+(** Returns [t] with the shutdown drain timeout set to [n] ms. *)
+val with_shutdown_timeout_ms : int -> t -> t

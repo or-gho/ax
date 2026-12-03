@@ -1,6 +1,83 @@
 # ax
 
-A modular OCaml web framework built as a stack of strictly isolated boxes: bytes in → `io` → `http1` → `core` → `http1` → `io` → bytes out.
+**`v0.1.0~alpha`** — a modular OCaml web framework built as a stack of strictly isolated boxes: bytes in → `io` → `http1` → `core` → `http1` → `io` → bytes out.
+
+`ax` builds and runs on **both runtimes**:
+
+- **OCaml 5.5** — multicore domains, the default toolchain.
+- **OxCaml `5.4.0-ox9`** (`oxcaml` branch) — unboxed `int16#` span-backed request/header fields, `while`-loop byte scanners, `[@zero_alloc]` hot paths verified by `-zero-alloc-check`, and `@@ portable` leaf contracts in `types/` and `router/`. See `bench/README.md` for the recorded words/op wins.
+
+## Features
+
+- **`Poller` multicore runtime** — a fixed N-domain worker pool; each worker owns a `SO_REUSEPORT` listener and multiplexes every connection through an `epoll`/`kqueue`/`poll` readiness multiplexer with per-connection deadlines. No per-connection domains, no `select` FD ceiling.
+- **`Extract`** — typed, applicative request extraction (`Params`, `Query`, `Headers`, `Cookies`, `Form`, bounded `Body`, injected-decoder `Json`) with `let*`/`let+`/`and+` composition and automatic 400/413 error responses.
+- **`Body.stream`** — pull-based request-body streaming (`Body.of_stream`, `Body.read_chunk`, `Body.iter_chunks`, `Body.drain_to_string`) behind `Config.stream_bodies`, alongside the zero-copy buffered fast path.
+- **`Io.Poller` WebSocket reactor** — upgraded sockets are multiplexed on the worker `Poller` via effect-suspended continuations (no per-socket domain), with cooperative Ping/Pong heartbeats and 1001 Going Away eviction.
+- **`Ax.Static`** — safe static file serving: percent-decoding, traversal airlock (`..`, NUL, backslash, symlink-escape containment via `Unix.realpath`), MIME types, strong `ETag`/`304`, single-range `206`/`416`, `HEAD`, and a `max_file_bytes` guard.
+- **`Ax_rpc`** (optional `ax-rpc` package) — typed remote-procedure calls with an isomorphic wire protocol: the same `('req, 'res) proc` values serve HTTP dispatch and in-process `Ax_rpc.call`.
+- **Graceful shutdown** — `Ax.Server.run_until ~stop` flips an `Atomic.t` to wake every worker `Poller`, stop accepts, close idle keep-alives, drain in-flight requests, send `1001 Going Away` to upgraded sockets, and force-close stragglers after `Config.shutdown_timeout_ms`.
+- **Verification story** — paired `assert` airlocks across every `.mli` seam, `mdx`-executable README docs, `ppx_expect` snapshots, `QCheck` property tests, and a TLC-verified `TLA+` connection/timeout spec.
+
+## Packages
+
+| Opam package | Provides | Notes |
+|---|---|---|
+| `ax` | `Ax` facade + `ax.types`, `ax.router`, `ax.http1`, `ax.core`, `ax.extract`, `ax.middleware`, `ax.io`, `ax.ws` | Zero third-party runtime deps; `(libraries ax)` is sufficient |
+| `ax-rpc` | `Ax_rpc` — typed RPC procs, HTTP mount, `Client`, introspection | Depends on `ax` only |
+| `ax-yojson` | `Yojson` body extractor + `Response.json` | `Yojson.Safe.t` never leaks into core `ax` |
+| `ax-compress` | Deflate response compression | Isolated via `camlzip` |
+| `ax-crypto` | HMAC-SHA256 cookies, `Ax_crypto.Session`, CSRF middleware | — |
+| `ax-tls` | TLS termination (`tls`/`x509`) | Outside the core dependency cone |
+
+## Quickstart
+
+Consumers depend on the single `ax` opam package — `(libraries ax)` in `dune` is sufficient. The `Ax` module re-exports the full public surface; the namespaced sub-libraries (`ax.types`, `ax.router`, `ax.http1`, `ax.core`, `ax.extract`, `ax.middleware`, `ax.io`, exposed as modules `Ax_types`, `Ax_router`, `Ax_http1`, `Ax_core`, `Ax_extract`, `Ax_middleware`, `Ax_io`) are also public for surgical dependency lists.
+
+```ocaml
+open Ax
+
+let app =
+  App.create ()
+  |> App.use (Logger.make ~sink:print_endline ())
+  |> App.use (Cors.make ())
+  |> App.get "/users/:id" (fun ctx ->
+      let extract ctx =
+        Ax_extract.run
+          (Ax_extract.Combinators.( let* ) (Ax_extract.Params.string "id")
+             (fun id ->
+               Ax_extract.Combinators.( let+ ) (Ax_extract.Query.int "page")
+                 (fun page -> (id, page))))
+          ctx
+      in
+      match extract ctx with
+      | Ok (id, page) ->
+        Response.text (Printf.sprintf "user %s page %d" id page)
+      | Error _ -> Response.text ~status:Status.bad_request "bad request")
+  |> App.get "/*" (Static.dir ~prefix:"/" ".")
+
+let () =
+  (* In-memory test — no sockets required. *)
+  let req = Request.get "/users/42" ~query:"page=2" in
+  let resp = App.handle app req in
+  assert (Status.code (Response.status resp) = 200)
+
+(* Cooperative shutdown: flip [stop] from a signal handler or another
+   thread; workers drain in-flight requests and upgraded sockets, then
+   [Server.run_until] returns [Ok ()]. Defined, not run — serving blocks. *)
+let run_server () =
+  let stop = Atomic.make false in
+  let config = { Config.default with port = 8080 } in
+  ignore (Server.run_until ~stop ~config app)
+```
+
+## Development
+
+```
+dune build @check          # typecheck everything
+dune build @all @runtest   # unit + ppx_expect + QCheck + mdx + examples
+dune build @bench          # ops/sec, ns/op, words/op benchmarks
+just gate                  # the full verification suite
+```
 
 ## Architecture & Current Milestones
 
@@ -80,14 +157,15 @@ A box has "descended" once its Children section is filled in. Each child then ge
 | `http1/` | ✅ Complete | Incremental request parser, header parser, `Content-Length` + chunked body reader, response serializer, parsing limits |
 | `core/` | ✅ Complete | `Handler.t`/`Context.t`, `handler -> handler` middleware chain, route registration, dispatch, error-to-response mapping |
 | `extract/` | ✅ Complete | `Params`, `Query`, `Headers`, `Cookies` (incl. `int`/`int_opt`), `Form` (`application/x-www-form-urlencoded`), bounded `Body`, injected-decoder `Json`; `let*` / `let+` / `and+` combinators |
-| `middleware/` | ✅ Complete | `Cors` (preflight 204), `Logger`, `Auth.bearer`, `Recover`, `Request_id`, `Security_headers`, hardened `Static` |
-| `io/` | ✅ Complete | Listener, per-connection state machine, buffers, timeouts, keep-alive; fixed N-domain worker pool — `SO_REUSEPORT` listeners + `poll(2)` multiplexer per worker (`poll_stub.c`), `?shutdown` drains and joins all domains |
+| `middleware/` | ✅ Complete | `Cors` (preflight 204), `Logger`, `Auth.bearer`, `Recover`, `Request_id`, `Security_headers`, `Rate_limit`, `Etag`, `Body_limit`, `Timeout`, hardened `Static` (`serve`/`layer` middleware + `dir` handler with ETag, ranges, traversal airlock) |
+| `io/` | ✅ Complete | Listener, per-connection state machine, buffers, timeouts, keep-alive; fixed N-domain worker pool — `SO_REUSEPORT` listeners + `Poller` readiness multiplexer (`epoll`/`kqueue`/`poll`) per worker, `?shutdown`/`run_until ~stop` cooperative drain that wakes pollers, closes idle keep-alives, sends WS `1001 Going Away`, and joins all domains |
 | `lib/` (`ax`) | ✅ Complete | Typed `Config.t` validated before bind, `Server.run` wiring `io` → `core`, public API surface |
 | `lib/ax` | ✅ Complete | `Ax` facade re-exporting the whole public API; sub-libraries namespaced as `ax.types`, `ax.router`, `ax.http1`, `ax.core`, `ax.extract`, `ax.middleware`, `ax.io` (modules `Ax_types`, `Ax_router`, …) and re-exported from `ax` via `(re_export …)` |
 | `ax-compress` (optional) | ✅ Complete | Deflate response compression (`camlzip`); isolated so core `ax` stays dependency-free |
 | `ax-yojson` (optional) | ✅ Complete | `Yojson` body extractor + `Response.json`; `Yojson.Safe.t` never appears in core `ax` |
 | `ax-crypto` (optional) | ✅ Complete | HMAC-SHA256 signed cookies, `Ax_crypto.Session` stateless signed-cookie sessions, double-submit CSRF middleware |
-| `ws/` | ✅ Complete | RFC 6455 WebSocket: pure-OCaml SHA-1/Base64 handshake, incremental masked-frame decoder with fragmentation + UTF-8 validation, `Ax.Ws.upgrade` route helper, `101` upgrade handoff through `Io.Server` (Poller→dedicated domain, capped by `max_upgraded_connections`) |
+| `ws/` | ✅ Complete | RFC 6455 WebSocket: pure-OCaml SHA-1/Base64 handshake, incremental masked-frame decoder with fragmentation + UTF-8 validation, `Ax.Ws.upgrade` route helper, `101` upgrade handoff multiplexed on the worker `Poller` by `Io.Ws_reactor` (effect-suspended continuations, cooperative Ping/Pong heartbeat, capped by `max_ws_connections`) |
+| `ax-rpc` (optional) | ✅ Complete | `Ax_rpc` typed RPC: `codec`/`query`/`mutation` procs, immutable router, HTTP mount under `/rpc`, isomorphic `Ax_rpc.Client` wire helpers, `Ax_rpc.call` in-process invocation |
 | `ax-tls` (optional) | ✅ Complete | TLS termination (`tls`/`x509`/`tls.unix`) outside the core dependency cone |
 | `bench/` | ✅ Complete | Dependency-free harness (`Unix.gettimeofday` + `Gc.quick_stat`): router/http1/pipeline/TCP benchmarks with ops/sec, ns/op, and words/op for OxCaml comparison — `dune build @bench` |
 | `TLA+` spec | ✅ Complete | `spec/connection.tla` models `Ax_io.Connection` states, keep-alive pipelining, buffer bounds, timeouts, and shutdown; TLC-verified invariants + `EventuallyCloses` liveness — 203 distinct states, 0 errors (`spec/connection.cfg`) |
@@ -97,7 +175,7 @@ A box has "descended" once its Children section is filled in. Each child then ge
 
 | Dimension | `ax` (OCaml) | Axum (Rust) | Hono (JS/TS) | Dream (OCaml) | FastAPI (Python) |
 |---|---|---|---|---|---|
-| **Execution & concurrency** | OCaml 5: fixed N-domain worker pool (`config.workers`, default `Domain.recommended_domain_count`) — each worker owns a `SO_REUSEPORT` listener + `poll(2)`-multiplexed connections over non-blocking `Unix` sockets with per-connection deadlines; direct-style `Request -> Response` handlers, no `async`/`await` | Tokio async runtime: tasks per connection, `async` handlers, work-stealing scheduler | Single-threaded JS event loop; `async` handlers on Node/Bun/Deno | Lwt cooperative threads over async sockets; `Lwt` syntax in handlers | ASGI/`asyncio` event loop (or threadpool for `def` endpoints) |
+| **Execution & concurrency** | OCaml 5: fixed N-domain worker pool (`config.workers`, default `Domain.recommended_domain_count`) — each worker owns a `SO_REUSEPORT` listener + `Poller`-multiplexed connections over non-blocking `Unix` sockets with per-connection deadlines; direct-style `Request -> Response` handlers, no `async`/`await` | Tokio async runtime: tasks per connection, `async` handlers, work-stealing scheduler | Single-threaded JS event loop; `async` handlers on Node/Bun/Deno | Lwt cooperative threads over async sockets; `Lwt` syntax in handlers | ASGI/`asyncio` event loop (or threadpool for `def` endpoints) |
 | **Routing** | Static segments, `:param`, `*` wildcard, automatic 405 with `Allow`, automatic `HEAD`→`GET` fallback, `App.scope`/`App.merge` grouping, and custom `App.not_found`; persistent `Ax_router.Radix` trie behind the `Ax_router.S` contract (`Ax_router.Simple` as reference oracle) | `/:param` and `/*rest` path syntax, method routing, 405; nested `Router` composition | `:param`, `*`, and rich pattern matching; per-route and grouped middleware | Method + path routes with `Dream.param` extraction; path params via pattern matching | Decorator routes (`@app.get("/items/{id}")`) with path-param type conversion |
 | **Typed extraction & validation** | `Extractor.t = Context.t -> ('a, error) result` over params, query, headers, cookies, form bodies, bounded body, injected-decoder JSON; `let*`/`let+`/`and+` composition; optional `ax-yojson` | `FromRequest`/`FromRequestParts` extractors integrated into handler signatures; serde-based deserialization | `c.req.param/query/header`, plus user-land validators (e.g. zod middleware) | `Dream.param`, `Dream.query`, body coercion helpers | Function-signature injection + Pydantic models — strongest built-in validation |
 | **Middleware composition** | `handler -> handler` onion chain (`Ax_core.Middleware.chain`); shipped `Cors`, `Logger`, `Auth.bearer`, `Recover`, `Request_id`, `Security_headers`, `Static`; optional `ax-compress` deflate and `ax-crypto` CSRF/`Session` | `tower` layers and `middleware::from_fn`; rich ecosystem | `app.use()` ordered middleware chain per path/group | `Dream.middleware` list of `request -> response Lwt.t` functions | `@app.middleware("http")` decorators plus dependency injection |
@@ -118,47 +196,9 @@ A box has "descended" once its Children section is filled in. Each child then ge
 
 **What remains:**
 
-- Chunked HTTP/1.1 streaming response bodies (`Body.of_stream`, `Body.of_seq`, `Response.stream`) and Server-Sent Events (`Sse.event`, `Response.sse`) with incremental pull-pumping — shipped in Batch E4.
-- `Ax.Test`: a stateful in-memory cookie-jar client that runs requests directly through `App.handle` — no sockets required for handler tests.
-- `Ax_crypto.Session`: HMAC-signed stateless session cookies with a dirty-checked `Atomic.t` middleware (`Set-Cookie` only when the session changed).
 - HTTP/2 and full request pipelining (HTTP/1.1 keep-alive, sequential requests, chunked streaming, and SSE are shipped).
 
-## Quick Start
-
-Consumers depend on the single `ax` opam package — `(libraries ax)` in `dune` is sufficient. The `Ax` module re-exports the full public surface; the namespaced sub-libraries (`ax.types`, `ax.router`, `ax.http1`, `ax.core`, `ax.extract`, `ax.middleware`, `ax.io`, exposed as modules `Ax_types`, `Ax_router`, `Ax_http1`, `Ax_core`, `Ax_extract`, `Ax_middleware`, `Ax_io`) are also public for surgical dependency lists.
-
-```ocaml
-open Ax
-
-let () =
-  let app =
-    App.create ()
-    |> App.use (Logger.make ~sink:print_endline ())
-    |> App.use (Cors.make ())
-    |> App.get "/users/:id" (fun ctx ->
-        (* Combine path params and query with extractor combinators. *)
-        let extract ctx =
-          Ax_extract.run
-            (Ax_extract.Combinators.( let* ) (Ax_extract.Params.string "id")
-               (fun id ->
-                 Ax_extract.Combinators.( let+ ) (Ax_extract.Query.int "page")
-                   (fun page -> (id, page))))
-            ctx
-        in
-        match extract ctx with
-        | Ok (id, page) ->
-          Response.text
-            (Printf.sprintf "user %s page %d" id page)
-        | Error _ -> Response.text ~status:Status.bad_request "bad request")
-  in
-  let req = Request.get "/users/42" ~query:"page=2" in
-  let resp = App.handle app req in
-  assert (Status.code (Response.status resp) = 200);
-  let config = { Config.default with port = 0 } in
-  assert (Config.validate config |> Result.is_ok)
-```
-
-### In-Memory Testing with `Ax.Test`
+## In-Memory Testing with `Ax.Test`
 
 ```ocaml
 open Ax

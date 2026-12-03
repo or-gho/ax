@@ -7,6 +7,7 @@ type config =
   ; write_timeout_ms : int
   ; idle_timeout_ms : int
   ; shutdown_grace_ms : int
+  ; shutdown_timeout_ms : int
   ; tls : Tls.config option
   ; workers : int
   ; ws_ping_interval_ms : int
@@ -62,6 +63,18 @@ val max_upgraded_connections : config -> int
 (** Returns [config] with the deprecated upgrade cap alias set to [n]. *)
 val with_max_upgraded_connections : int -> config -> config
 
+(** Maximum time workers spend draining in-flight requests and upgraded
+    sockets during shutdown, in milliseconds (default [5_000], [>= 0]).
+    The effective drain bound is [min shutdown_grace_ms
+    shutdown_timeout_ms]; [shutdown_grace_ms] is deprecated — prefer
+    [with_shutdown_timeout_ms], which keeps both fields consistent. *)
+val shutdown_timeout_ms : config -> int
+
+(** Returns [config] with the shutdown drain timeout set to [n]
+    milliseconds; also raises [shutdown_grace_ms] to at least [n] so the
+    effective bound is exactly [n]. *)
+val with_shutdown_timeout_ms : int -> config -> config
+
 (** Alias for [default]; the production-safe preset (16 KiB headers,
     10 MiB bodies, 5 s read/write, 60 s keep-alive idle, 10 s shutdown
     grace, ephemeral-aware port 8080). *)
@@ -116,6 +129,20 @@ val configure_client_socket : Unix.file_descr -> unit
     before calling [serve]. *)
 val serve
   :  ?shutdown:(unit -> bool)
+  -> config
+  -> Ax_core.App.t
+  -> (unit, Ax_types.Error.t) result
+
+(** Cooperative shutdown driven by an [Atomic.t] stop flag: once [stop]
+    becomes [true], the shutdown monitor wakes every worker [Poller] so
+    blocked [Poller.wait] calls return immediately, listeners stop
+    accepting, idle keep-alive connections close, in-flight requests drain,
+    upgraded sockets receive a 1001 Going Away close, and remaining
+    stragglers are force-closed after [shutdown_timeout_ms]. Returns [Ok ()]
+    on orderly shutdown. *)
+val run_until
+  :  ?shutdown:(unit -> bool)
+  -> stop:bool Atomic.t
   -> config
   -> Ax_core.App.t
   -> (unit, Ax_types.Error.t) result

@@ -14,3 +14,14 @@ val run_with_config
 (** Equivalent to [run_with_config] without a shutdown hook (runs until the
     process is signalled). *)
 val run : ?config:Config.t -> Ax_core.App.t -> (unit, string) result
+
+(** Like [run], but shutdown is driven cooperatively by [stop]: flipping the
+    [Atomic.t] to [true] wakes all worker pollers, stops new accepts, closes
+    idle keep-alives, drains in-flight requests and sends 1001 Going Away to
+    upgraded sockets, bounded by [Config.shutdown_timeout_ms]. *)
+val run_until
+  :  ?shutdown:(unit -> bool)
+  -> ?config:Config.t
+  -> stop:bool Atomic.t
+  -> Ax_core.App.t
+  -> (unit, string) result

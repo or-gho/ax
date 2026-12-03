@@ -7,6 +7,7 @@ type t =
   ; write_timeout_ms : int
   ; idle_timeout_ms : int
   ; shutdown_grace_ms : int
+  ; shutdown_timeout_ms : int
   ; tls : Ax_io.Tls.config option
   ; workers : int
   ; ws_ping_interval_ms : int
@@ -25,6 +26,7 @@ let default =
   ; write_timeout_ms = 5000
   ; idle_timeout_ms = 60000
   ; shutdown_grace_ms = 10000
+  ; shutdown_timeout_ms = 5000
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
   ; ws_ping_interval_ms = 30000
@@ -50,6 +52,8 @@ let validate config =
   then Error "idle_timeout_ms must be >= 0 (0 disables)"
   else if config.shutdown_grace_ms < 0
   then Error "shutdown_grace_ms must be >= 0"
+  else if config.shutdown_timeout_ms < 0
+  then Error "shutdown_timeout_ms must be >= 0"
   else if config.workers < 1
   then Error "workers must be >= 1"
   else if config.ws_ping_interval_ms < 0
@@ -73,3 +77,6 @@ let with_ws_ping_interval_ms ms config = { config with ws_ping_interval_ms = ms 
 let with_ws_pong_timeout_ms ms config = { config with ws_pong_timeout_ms = ms }
 let with_max_ws_connections n config = { config with max_ws_connections = n }
 let with_max_upgraded_connections n config = { config with max_upgraded_connections = n }
+let shutdown_timeout_ms config = config.shutdown_timeout_ms
+let with_shutdown_timeout_ms n config =
+  { config with shutdown_timeout_ms = n; shutdown_grace_ms = max config.shutdown_grace_ms n }

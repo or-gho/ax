@@ -1037,3 +1037,111 @@ let%expect_test "minor_words hot path — Cors + Logger + App.handle" =
   let w1 = (Gc.quick_stat ()).Gc.minor_words in
   Printf.printf "minor_words_delta=%d\n" (int_of_float (w1 -. w0));
   [%expect {| minor_words_delta=8824 |}]
+
+(* ---------- Static.dir handler ---------- *)
+
+let dir_ctx m path hdrs =
+  mk_ctx m path "" (headers hdrs) Body.empty empty_params
+
+let%expect_test "static.dir serves index, mime, head, 404, 405" =
+  with_static_dir (fun dir ->
+      let h = MW.Static.dir dir in
+      let show m path hdrs =
+        let resp = h (dir_ctx m path hdrs) in
+        Printf.printf "%s %s -> %d ct=%s len=%s etag=%b ranges=%s body=%S\n"
+          (Method.to_string m) path (status_code resp)
+          (opt (rh resp "content-type"))
+          (opt (rh resp "content-length"))
+          (rh resp "etag" <> None)
+          (opt (rh resp "accept-ranges"))
+          (resp_body resp)
+      in
+      show Method.Get "/" [];
+      show Method.Get "/app.js" [];
+      show Method.Get "/style.css" [];
+      show Method.Get "/data.json" [];
+      show Method.Head "/app.js" [];
+      show Method.Get "/missing.txt" [];
+      show Method.Post "/app.js" []);
+  [%expect {|
+    GET / -> 200 ct=text/html; charset=utf-8 len=11 etag=true ranges=bytes body="<h1>hi</h1>"
+    GET /app.js -> 200 ct=text/javascript; charset=utf-8 len=8 etag=true ranges=bytes body="let x=1;"
+    GET /style.css -> 200 ct=text/css; charset=utf-8 len=6 etag=true ranges=bytes body="body{}"
+    GET /data.json -> 200 ct=application/json len=7 etag=true ranges=bytes body="{\"a\":1}"
+    HEAD /app.js -> 200 ct=text/javascript; charset=utf-8 len=8 etag=true ranges=bytes body=""
+    GET /missing.txt -> 404 ct=text/plain len=<none> etag=false ranges=<none> body="404 Not Found"
+    POST /app.js -> 405 ct=text/plain len=<none> etag=false ranges=<none> body="405 Method Not Allowed"
+    |}]
+
+let%expect_test "static.dir traversal airlock: dotdot, percent, nul, symlink" =
+  with_static_dir (fun dir ->
+      let h = MW.Static.dir dir in
+      let show path =
+        let resp = h (dir_ctx Method.Get path []) in
+        Printf.printf "GET %s -> %d\n" path (status_code resp)
+      in
+      show "/../etc/passwd";
+      show "/%2e%2e/secret";
+      show "/%2E%2E%2fsecret";
+      show "/%ZZ";
+      show "/%2";
+      show "/a\x00b";
+      show "/escape";
+      show "/sub/../../escape");
+  [%expect {|
+    GET /../etc/passwd -> 403
+    GET /%2e%2e/secret -> 403
+    GET /%2E%2E%2fsecret -> 403
+    GET /%ZZ -> 400
+    GET /%2 -> 400
+    GET /a b -> 403
+    GET /escape -> 403
+    GET /sub/../../escape -> 403
+    |}]
+
+let%expect_test "static.dir etag 304, range 206/416, max_file_bytes 413" =
+  with_static_dir (fun dir ->
+      let h = MW.Static.dir dir in
+      let resp = h (dir_ctx Method.Get "/app.js" []) in
+      let etag = opt (rh resp "etag") in
+      let etag_strong =
+        String.length etag > 2 && etag.[0] = '"' && etag.[1] <> 'W'
+      in
+      let resp2 = h (dir_ctx Method.Get "/app.js" [ ("if-none-match", etag) ]) in
+      Printf.printf "strong=%b first=%d second=%d\n" etag_strong
+        (status_code resp) (status_code resp2);
+      let r206 = h (dir_ctx Method.Get "/app.js" [ ("range", "bytes=0-4") ]) in
+      Printf.printf "range206=%d cr=%s body=%S\n" (status_code r206)
+        (opt (rh r206 "content-range")) (resp_body r206);
+      let r416 = h (dir_ctx Method.Get "/app.js" [ ("range", "bytes=100-200") ]) in
+      Printf.printf "range416=%d cr=%s\n" (status_code r416)
+        (opt (rh r416 "content-range"));
+      let small = MW.Static.dir dir ~max_file_bytes:4 in
+      let r413 = small (dir_ctx Method.Get "/app.js" []) in
+      Printf.printf "toolarge=%d\n" (status_code r413));
+  [%expect {|
+    strong=true first=200 second=304
+    range206=206 cr=bytes 0-4/8 body="let x"
+    range416=416 cr=bytes */8
+    toolarge=413
+    |}]
+
+let gen_dir_bad_path =
+  let toks = [ ".."; "\\"; "\x00"; "a/../b"; "..\\"; "../"; "%2e%2e"; "%zz" ] in
+  QCheck.map
+    (fun (i, s) -> "/" ^ List.nth toks (i mod List.length toks) ^ s)
+    (QCheck.pair gen_natural gen_bytes)
+
+let%expect_test "static.dir traversal never returns 200 (QCheck)" =
+  with_static_dir (fun dir ->
+      let h = MW.Static.dir dir in
+      QCheck.Test.check_exn
+        (QCheck.Test.make ~name:"static.dir traversal negative" ~count:200
+           gen_dir_bad_path
+           (fun path ->
+             let resp = h (dir_ctx Method.Get path []) in
+             assert (status_code resp <> 200);
+             assert (status_code resp <> 206);
+             assert (status_code resp <> 304);
+             true)));
+  [%expect {| |}]

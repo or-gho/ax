@@ -2562,3 +2562,53 @@ let%expect_test "ws reactor max_ws_connections rejects excess with 503" =
   Thread.join server;
   [%expect {| c-status="HTTP/1.1 503" a="echo:one" b="echo:two" |}]
 ;;
+
+let%expect_test "run_until stop flag drains keep-alive and sends WS 1001" =
+  let stop = Atomic.make false in
+  let port = probe_port () in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; shutdown_timeout_ms = 2000
+    }
+  in
+  let result = ref "pending" in
+  let server =
+    Thread.create
+      (fun () ->
+         result :=
+           (match Ax_io.Server.run_until ~stop cfg (ws_app ()) with
+           | Ok () -> "ok"
+           | Error _ -> "err"))
+      ()
+  in
+  Unix.sleepf 0.05;
+  (* Idle HTTP keep-alive connection plus a live upgraded WebSocket. *)
+  let http = tcp_connect port in
+  let hreq = "GET / HTTP/1.1\r\nHost: x\r\n\r\n" in
+  ignore (Unix.write http (Bytes.of_string hreq) 0 (String.length hreq));
+  let ws, ws_head = ws_connect port in
+  Atomic.set stop true;
+  Thread.join server;
+  let result = !result in
+  (* The drained keep-alive socket is closed: the pending 404 response is
+     followed by EOF. *)
+  let http_resp = read_all_fd http in
+  let http_404 = find_sub http_resp "404" >= 0 in
+  (* The reactor flushes a 1001 Going Away close frame before teardown. *)
+  let ws_op, ws_payload = ws_read_frame ws in
+  let ws_code =
+    if String.length ws_payload >= 2
+    then (Char.code ws_payload.[0] lsl 8) lor Char.code ws_payload.[1]
+    else -1
+  in
+  Printf.printf
+    "result=%s http404=%b ws_head=%S ws_op=%d ws_code=%d\n"
+    result http_404 (String.sub ws_head 0 12) ws_op ws_code;
+  Unix.close http;
+  Unix.close ws;
+  [%expect
+    {| result=ok http404=true ws_head="HTTP/1.1 101" ws_op=8 ws_code=1001 |}]
+;;
