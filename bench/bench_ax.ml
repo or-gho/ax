@@ -210,6 +210,14 @@ let rec read_response fd buf =
     else total)
 ;;
 
+(* Bound every bench client socket so a stalled server or dropped
+   packet fails fast with [Unix_error] instead of hanging [Thread.join]
+   forever inside a blocking [Unix.read]/[Unix.write]. *)
+let set_io_timeouts fd =
+  Unix.setsockopt_float fd Unix.SO_RCVTIMEO 5.0;
+  Unix.setsockopt_float fd Unix.SO_SNDTIMEO 5.0
+;;
+
 let bench_tcp () =
   match Ax_io.Listener.create ~host:"127.0.0.1" ~port:0 with
   | Error e -> failwith (Error.to_debug_string e)
@@ -259,6 +267,7 @@ let bench_tcp () =
     in
     let cfd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
     Unix.connect cfd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+    set_io_timeouts cfd;
     let req = "GET /items/7?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n" in
     let reqb = Bytes.of_string req in
     let r =
@@ -296,6 +305,7 @@ let client_run port reqs =
   match connect 500 with
   | None -> 0
   | Some fd ->
+    set_io_timeouts fd;
     let reqb = Bytes.of_string reqs in
     let ok = ref 0 in
     for _ = 1 to 1_000 do

@@ -669,6 +669,96 @@ let%expect_test "worker pool: 4 domains, 20 concurrent keep-alive clients" =
   [%expect {| clients_ok=60/60 socket_fd_delta=0 |}]
 ;;
 
+(* ---------- multi-worker shutdown race stress ---------- *)
+
+(* Bounds a stress client socket so a wedged worker fails in <3s with
+   [Unix_error] instead of hanging the suite inside [Unix.read]. *)
+let stress_client port req =
+  let rec connect retry =
+    let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    match
+      try
+        Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+        true
+      with
+      | _ -> false
+    with
+    | true -> Some fd
+    | false ->
+      Unix.close fd;
+      if retry <= 0
+      then None
+      else (
+        Unix.sleepf 0.005;
+        connect (retry - 1))
+  in
+  match connect 600 with
+  | None -> ()
+  | Some fd ->
+    (try
+       Unix.setsockopt_float fd Unix.SO_RCVTIMEO 3.0;
+       Unix.setsockopt_float fd Unix.SO_SNDTIMEO 3.0;
+       let reqb = Bytes.of_string req in
+       ignore (Unix.write fd reqb 0 (Bytes.length reqb));
+       ignore (read_response fd);
+       Unix.close fd
+     with
+     | _ ->
+       (try Unix.close fd with
+        | _ -> ()))
+;;
+
+(* 25 rapid start -> concurrent requests -> shutdown cycles against a
+   4-worker SO_REUSEPORT server. Odd cycles shut down while clients are
+   still in flight (drain path); even cycles shut down after clients
+   finish. Every cycle must return [Ok] from [serve] — a missed
+   poller wakeup or lost drain shows up as a hang or an error here. *)
+let%expect_test "multi-worker SO_REUSEPORT rapid shutdown stress (25 cycles)" =
+  let app = mk_app () in
+  let req = "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+  let failures = ref 0 in
+  for cycle = 1 to 25 do
+    let port =
+      match Ax_io.Listener.create ~host:"127.0.0.1" ~port:0 with
+      | Ok l ->
+        let p = Ax_io.Listener.port l in
+        Ax_io.Listener.close l;
+        p
+      | Error _ -> failwith "listener probe failed"
+    in
+    let stop = Atomic.make false in
+    let cfg =
+      { Ax_io.Server.default with
+        host = "127.0.0.1"
+      ; port
+      ; workers = 4
+      ; shutdown_grace_ms = 200
+      }
+    in
+    let result = ref None in
+    let server =
+      Thread.create
+        (fun () ->
+           result
+           := Some (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+        ()
+    in
+    let clients =
+      Array.init 8 (fun _ -> Thread.create (fun () -> stress_client port req) ())
+    in
+    if cycle land 1 = 1 then Atomic.set stop true;
+    Array.iter Thread.join clients;
+    Atomic.set stop true;
+    Thread.join server;
+    match !result with
+    | Some (Ok ()) -> ()
+    | _ -> incr failures
+  done;
+  Printf.printf "cycles=25 failures=%d\n" !failures;
+  assert (!failures = 0);
+  [%expect {| cycles=25 failures=0 |}]
+;;
+
 (* ---------- zero-allocation hot path (OxCaml) ---------- *)
 
 (* [Gc.allocated_bytes] is monotonic and counts minor+major allocations,

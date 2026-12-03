@@ -814,6 +814,13 @@ static int collect_poll (ax_poller *p, int *wake_seen)
 
 CAMLprim value ax_poller_wait (value v, value vtimeout)
 {
+  /* [v] must be a registered GC root: the custom block may move while
+     the domain is inside [caml_enter_blocking_section] (a stop-the-world
+     collection on any domain can promote/compact it). Every field the
+     syscall needs is copied to the C stack before blocking; afterwards
+     the payload pointer is re-fetched so [events]/[last_n] are updated
+     on the block's current location. */
+  CAMLparam1 (v);
   ax_poller *p = (ax_poller *) Data_custom_val (v);
   int timeout = Int_val (vtimeout);
   int wake_seen = 0, m;
@@ -821,7 +828,7 @@ CAMLprim value ax_poller_wait (value v, value vtimeout)
   if (timeout < -1)
     caml_invalid_argument ("ax_poller_wait: timeout_ms < -1");
   if (atomic_load (&p->closed))
-    return Val_int (0);
+    CAMLreturn (Val_int (0));
   /* Copy every field the syscall needs onto the C stack before the
      blocking section (the payload lives in the OCaml custom block). */
   int backend = p->backend;
@@ -831,6 +838,7 @@ CAMLprim value ax_poller_wait (value v, value vtimeout)
   int r =
     wait_syscall (backend, p->kq, p->native_evs, p->max_events, p->pfds,
                   p->nslots, timeout, &e);
+  p = (ax_poller *) Data_custom_val (v);
   if (r < 0)
     caml_unix_error (e, "ax_poller_wait", Nothing);
 
@@ -847,7 +855,7 @@ CAMLprim value ax_poller_wait (value v, value vtimeout)
   if (wake_seen)
     drain_wakeup (p);
   p->last_n = m;
-  return Val_int (m);
+  CAMLreturn (Val_int (m));
 }
 
 CAMLprim value ax_poller_event_id (value v, value vi)
