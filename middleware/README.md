@@ -4,7 +4,8 @@
 
 **Owns:**
 - Concrete middleware wrappers: `cors`, `logger`, `auth`, `recover`,
-  `request_id`, `security_headers`, `rate_limit`, `etag`, `static`
+  `request_id`, `security_headers`, `rate_limit`, `etag`, `body_limit`,
+  `timeout`, `static`
 - Per-middleware configuration records
 - Documentation of each wrapper's pre-handler and post-handler behavior
 
@@ -42,6 +43,8 @@
 - `security_headers/` - safe default security headers
 - `rate_limit/` - domain-safe token-bucket rate limiter (429 + Retry-After)
 - `etag/` - RFC 9110 conditional caching (ETag + 304 Not Modified)
+- `body_limit/` - early request-body size guard (413 Payload Too Large)
+- `timeout/` - cooperative deadline guard (504 Gateway Timeout)
 - `static/` - hardened directory file server
 
 ```ocaml
@@ -174,6 +177,54 @@ Expected output:
 req1 status=200 etag="a430d84680aabd0b" remaining=1
 req2-if-none-match status=304 etag="a430d84680aabd0b" remaining=0
 req3 status=429 etag=- remaining=0
+```
+
+`Body_limit` rejects oversized declared `Content-Length` or materialized
+bodies before the handler runs; `Timeout` attaches an absolute deadline to
+the context (`deadline_ms`/`remaining_ms`/`check`) and converts expiry into
+`504`:
+
+```ocaml
+open Ax_types
+
+let () =
+  let now = ref 1000L in
+  let app =
+    Ax_core.Middleware.chain
+      [
+        Ax_middleware.Timeout.make ~now_ms:(fun () -> !now) 50;
+        Ax_middleware.Body_limit.make 4;
+      ]
+      (fun ctx ->
+         Ax_middleware.Timeout.check ~now_ms:(fun () -> !now) ctx;
+         Response.text "ok")
+  in
+  let call ?body () =
+    let req =
+      Request.make Method.Post (Request.Target.make "/") Version.Http11
+        Headers.empty
+        (match body with
+         | Some b -> Body.of_string b
+         | None -> Body.empty)
+    in
+    let ctx = Ax_core.Context.create req Ax_router.Params.empty in
+    app ctx
+  in
+  let show tag resp =
+    Printf.printf "%s status=%d\n" tag (Status.code (Response.status resp))
+  in
+  show "small" (call ~body:"1234" ());
+  show "big" (call ~body:"12345" ());
+  now := 1200L;
+  show "late" (call ~body:"1" ())
+```
+
+Expected output:
+
+```text
+small status=200
+big status=413
+late status=504
 ```
 
 **Decisions:**
