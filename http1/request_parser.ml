@@ -151,14 +151,27 @@ let parse_content_length v =
     (try Some (int_of_string v) with _ -> None)
   else None
 
+(* Two top-level tail-recursive passes over [Headers.fields] collecting
+   transfer-encoding/content-length values in field order. Splitting the
+   upstream single-pass tuple return avoids a 3-word pair allocation on
+   every request; [field_name_eq] never materializes span-backed names
+   and [field_value] allocates only for matching fields. *)
+let rec collect_framing_values name acc = function
+  | [] -> List.rev acc
+  | field :: rest ->
+    if Ax_types.Headers.field_name_eq field name
+    then collect_framing_values name (Ax_types.Headers.field_value field :: acc) rest
+    else collect_framing_values name acc rest
+
 let chunked_token t = String.lowercase_ascii (String.trim t) = "chunked"
 
 let is_chunked_value v =
   List.exists chunked_token (String.split_on_char ',' v)
 
 let framing_of headers =
-  let tes = Ax_types.Headers.get_all headers "transfer-encoding" in
-  let cls = Ax_types.Headers.get_all headers "content-length" in
+  let fields = Ax_types.Headers.fields headers in
+  let tes = collect_framing_values "transfer-encoding" [] fields in
+  let cls = collect_framing_values "content-length" [] fields in
   let has_chunked = List.exists is_chunked_value tes in
   if has_chunked && cls <> [] then
     Stdlib.Error (Ax_types.Error.Malformed_request { message = "conflicting transfer-encoding and content-length" })

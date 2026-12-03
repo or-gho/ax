@@ -270,6 +270,10 @@ let iter f t = iter_fields f t.fields
 
 let fold f acc t = fold_fields f acc t.fields
 
+(* [to_list] materializes span-backed fields; hot paths should prefer
+   [fields] + the [field_*] accessors. *)
+let to_list t = List.map (fun f -> (field_name f, field_value f)) t.fields
+
 let length t = List.length t.fields
 
 let to_debug_string t =

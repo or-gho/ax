@@ -16,6 +16,19 @@ let status_allows_body resp =
   not ((code >= 100 && code < 200) || code = 204 || code = 304)
 ;;
 
+(* Top-level tail-recursive header emitter: no per-call closure
+   allocation on the serialization hot path. *)
+let rec add_header_lines buf = function
+  | [] -> ()
+  | f :: rest ->
+    Buffer.add_string buf
+      (Ax_types.Headers.field_name f
+      ^ ": "
+      ^ Ax_types.Headers.field_value f
+      ^ "\r\n");
+    add_header_lines buf rest
+;;
+
 let head_string resp headers =
   let status = Ax_types.Response.status resp in
   let code = Ax_types.Status.code status in
@@ -26,9 +39,7 @@ let head_string resp headers =
   Buffer.add_string buf (version ^ " " ^ string_of_int code);
   if reason <> "" then Buffer.add_string buf (" " ^ reason);
   Buffer.add_string buf "\r\n";
-  Ax_types.Headers.iter
-    (fun name value -> Buffer.add_string buf (name ^ ": " ^ value ^ "\r\n"))
-    headers;
+  add_header_lines buf (Ax_types.Headers.fields headers);
   Buffer.add_string buf "\r\n";
   let head_len = Buffer.length buf in
   assert (head_len >= 4);
@@ -263,21 +274,29 @@ let serialized_size resp =
   | #{ total; _ } -> total
 ;;
 
+(* Drops framing headers for stream responses; top-level recursion over
+   [Headers.fields] keeps the per-response path closure-allocation-free.
+   Kept fields are materialized to pairs for [Headers.of_list_exn]. *)
+let rec filter_framing_headers version acc = function
+  | [] -> List.rev acc
+  | f :: rest ->
+    let name = Ax_types.Headers.field_name f in
+    let ln = String.lowercase_ascii name in
+    if
+      ln = "content-length"
+      || ln = "transfer-encoding"
+      || (version = Ax_types.Version.Http10 && ln = "connection")
+    then filter_framing_headers version acc rest
+    else
+      filter_framing_headers version
+        ((name, Ax_types.Headers.field_value f) :: acc)
+        rest
+;;
+
 let serialize_stream_headers resp =
   let headers = Ax_types.Response.headers resp in
   let version = Ax_types.Response.version resp in
-  let kept =
-    Ax_types.Headers.fold
-      (fun acc name value ->
-        let ln = String.lowercase_ascii name in
-        if
-          ln = "content-length" || ln = "transfer-encoding"
-          || (version = Ax_types.Version.Http10 && ln = "connection")
-        then acc
-        else (name, value) :: acc)
-      [] headers
-    |> List.rev
-  in
+  let kept = filter_framing_headers version [] (Ax_types.Headers.fields headers) in
   if not (status_allows_body resp) then
     (* 1xx/204/304 forbid a body: emit bare headers with no framing fields.
        [`Close_delimited] is returned only to satisfy the variant; callers

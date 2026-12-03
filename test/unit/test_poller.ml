@@ -344,3 +344,47 @@ let%expect_test "wait + event_id + event_flags allocate 0 words" =
   Unix.close a;
   Unix.close b
 ;;
+
+let%expect_test "hardening: create airlocks, wakeup coalescing, close idempotency" =
+  let ex f =
+    try
+      f ();
+      "ok"
+    with
+    | e -> Printexc.to_string e
+  in
+  Printf.printf "max0=%s\n" (ex (fun () -> Poller.create () ~max_events:0 |> ignore));
+  Printf.printf "maxneg=%s\n" (ex (fun () -> Poller.create () ~max_events:(-1) |> ignore));
+  Printf.printf
+    "maxbig=%s\n"
+    (ex (fun () -> Poller.create () ~max_events:1_000_001 |> ignore));
+  let a, b = socketpair () in
+  let p = Poller.create () ~max_events:8 in
+  Poller.add p b ~id:7 ~read:true ~write:false;
+  write_byte a;
+  (* Three wakeups must coalesce into a single drained descriptor event:
+     [wait] still reports only the user fd. *)
+  Poller.wakeup p;
+  Poller.wakeup p;
+  Poller.wakeup p;
+  let n = Poller.wait p ~timeout_ms:1000 in
+  let flags = Poller.event_flags p 0 in
+  Printf.printf
+    "n=%d id=%d read=%b\n"
+    n
+    (Poller.event_id p 0)
+    (flags land Poller.flag_read <> 0);
+  (* Idempotent close; wakeup on a closed poller is a safe no-op. *)
+  Poller.close p;
+  Poller.close p;
+  Poller.wakeup p;
+  Unix.close a;
+  Unix.close b;
+  [%expect
+    {|
+    max0=Invalid_argument("ax_poller_create: max_events out of range")
+    maxneg=Invalid_argument("ax_poller_create: max_events out of range")
+    maxbig=Invalid_argument("ax_poller_create: max_events out of range")
+    n=1 id=7 read=true
+    |}]
+;;

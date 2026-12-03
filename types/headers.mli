@@ -81,6 +81,12 @@ val get_all : t -> string -> string list
 val mem : t -> string -> bool
 val iter : (string -> string -> unit) -> t -> unit
 val fold : ('acc -> string -> string -> 'acc) -> 'acc -> t -> 'acc
+
+(** Fields as an association list in insertion order. Zero-copy: returns
+    the immutable backing list, so hot paths can traverse with plain
+    tail-recursive loops instead of allocating fold closures. *)
+val to_list : t -> (string * string) list
+
 val length : t -> int
 val pp : Format.formatter -> t -> unit
 val to_debug_string : t -> string
