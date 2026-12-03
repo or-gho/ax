@@ -135,6 +135,47 @@ let () =
   ignore app
 ```
 
+## WebSocket reactor
+
+Upgraded (`101 Switching Protocols`) connections do not get their own
+domain. `io/connection.ml` hands the upgraded socket and its
+`upgrade_transport` to `Ax_io.Ws_reactor` — an internal module, one
+instance per worker domain — which registers the fd on that worker's
+existing `Poller` alongside ordinary HTTP connections.
+
+Each upgraded connection keeps an incremental inbound frame buffer, a
+non-blocking outbound queue, and liveness state. `Poller` write interest
+is toggled only while the outbound queue is non-empty, so a slow
+WebSocket receiver applies backpressure to itself rather than blocking
+the worker. `Conn.t -> unit` handlers run unmodified on the worker
+domain: `Conn.recv` performs an OCaml 5 effect that suspends the
+handler's continuation until the poller reports the fd readable (or
+`POLLRDHUP`), and the reactor resumes it — zero `Domain.spawn` per
+connection, so `10,000+` concurrent WebSockets multiplex on the same
+worker pool that serves HTTP.
+
+Admission and liveness are configurable:
+
+```ocaml
+let config =
+  Ax_io.Server.default
+  |> Ax_io.Server.with_ws_ping_interval_ms 30_000
+  |> Ax_io.Server.with_ws_pong_timeout_ms 10_000
+  |> Ax_io.Server.with_max_ws_connections 10_000
+in
+ignore config
+```
+
+- `ws_ping_interval_ms` (default `30_000`; `0` disables): idle
+  connections receive a `Ping` frame.
+- `ws_pong_timeout_ms` (default `10_000`): a peer that sends no bytes
+  within this window after its ping is evicted with `1001 Going Away`
+  after its queued frames drain.
+- `max_ws_connections` (default `10_000`): upgrades beyond the cap are
+  refused with `503 Service Unavailable`; `max_upgraded_connections`
+  remains as a deprecated alias and the effective cap is the minimum of
+  the two.
+
 ## Decisions
 - `core/` exposes exactly one direct-style entry point, `Request -> Response`; `io/` owns the event loop and installs the effect handler that suspends and resumes handlers.
 - `io/` drives one incremental parse entry and one serialize entry from `http1/`; it passes bytes and parser results through without making HTTP-semantic decisions.
