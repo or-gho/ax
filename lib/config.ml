@@ -9,6 +9,9 @@ type t =
   ; shutdown_grace_ms : int
   ; tls : Ax_io.Tls.config option
   ; workers : int
+  ; ws_ping_interval_ms : int
+  ; ws_pong_timeout_ms : int
+  ; max_ws_connections : int
   ; max_upgraded_connections : int
   ; stream_bodies : bool
   }
@@ -24,7 +27,10 @@ let default =
   ; shutdown_grace_ms = 10000
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
-  ; max_upgraded_connections = 256
+  ; ws_ping_interval_ms = 30000
+  ; ws_pong_timeout_ms = 10000
+  ; max_ws_connections = 10000
+  ; max_upgraded_connections = max_int
   ; stream_bodies = false
   }
 ;;
@@ -46,10 +52,24 @@ let validate config =
   then Error "shutdown_grace_ms must be >= 0"
   else if config.workers < 1
   then Error "workers must be >= 1"
+  else if config.ws_ping_interval_ms < 0
+  then Error "ws_ping_interval_ms must be >= 0 (0 disables pings)"
+  else if config.ws_pong_timeout_ms <= 0
+  then Error "ws_pong_timeout_ms must be positive"
+  else if config.max_ws_connections < 0
+  then Error "max_ws_connections must be >= 0 (0 disables upgrades)"
   else if config.max_upgraded_connections < 0
-  then Error "max_upgraded_connections must be >= 0"
+  then Error "max_upgraded_connections must be >= 0 (0 disables upgrades)"
   else Ok config
 ;;
 
 let stream_bodies config = config.stream_bodies
 let with_stream_bodies b config = { config with stream_bodies = b }
+let ws_ping_interval_ms config = config.ws_ping_interval_ms
+let ws_pong_timeout_ms config = config.ws_pong_timeout_ms
+let max_ws_connections config = config.max_ws_connections
+let max_upgraded_connections config = config.max_upgraded_connections
+let with_ws_ping_interval_ms ms config = { config with ws_ping_interval_ms = ms }
+let with_ws_pong_timeout_ms ms config = { config with ws_pong_timeout_ms = ms }
+let with_max_ws_connections n config = { config with max_ws_connections = n }
+let with_max_upgraded_connections n config = { config with max_upgraded_connections = n }

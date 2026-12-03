@@ -9,6 +9,9 @@ let to_io_config (valid : Config.t) =
   ; shutdown_grace_ms = valid.shutdown_grace_ms
   ; tls = valid.tls
   ; workers = valid.workers
+  ; ws_ping_interval_ms = valid.ws_ping_interval_ms
+  ; ws_pong_timeout_ms = valid.ws_pong_timeout_ms
+  ; max_ws_connections = valid.max_ws_connections
   ; max_upgraded_connections = valid.max_upgraded_connections
   ; stream_bodies = valid.stream_bodies
   }

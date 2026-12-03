@@ -107,7 +107,22 @@ let () =
 ## Server wiring
 
 `Ws.upgrade` attaches the handler to the response; `Ax.Server` flushes
-the `101`, removes the fd from the `Poller`, and runs the handler in a
-dedicated domain (bounded by `Config.max_upgraded_connections`, default
-256 — excess upgrades get `503`). On `~shutdown`, transports report a
-graceful shutdown so `recv` returns `None` after sending `Close 1001`.
+the `101`, removes the fd from the HTTP connection's request path, and
+hands the socket to the worker domain's `Ws_reactor`. The reactor
+multiplexes every upgraded connection on the worker's existing
+`Ax_io.Poller` — no extra OS domains — so thousands of WebSockets share
+one event loop. Handler `Conn.t -> unit` loops run unchanged: each
+`Conn.recv` suspends on an OCaml 5 effect until the poller reports the
+socket readable. Admission is bounded by
+`Config.max_ws_connections` (default 10,000 — excess upgrades get
+`503`); `max_upgraded_connections` remains as a deprecated alias whose
+effective cap is the minimum of the two.
+
+Each entry owns an incremental inbound buffer and a non-blocking
+outbound queue; `Poller` write interest is enabled only while the queue
+is non-empty, so a slow receiver stalls only its own connection. A
+cooperative heartbeat sends `Ping` every `ws_ping_interval_ms` (default
+30,000; `0` disables) and evicts peers silent for
+`ws_pong_timeout_ms` (default 10,000) with a `1001 Going Away` close.
+On `~shutdown`, transports report a graceful shutdown so `recv` returns
+`None` after sending `Close 1001`.
