@@ -1,0 +1,9 @@
+(library
+ (name ax_rpc)
+ (public_name ax-rpc)
+ (libraries ax))
+
+(mdx
+ (package ax-rpc)
+ (files README.md)
+ (libraries ax ax.types ax.router ax.core ax.extract ax_rpc))

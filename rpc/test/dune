@@ -1,0 +1,19 @@
+(library
+ (name test_ax_rpc)
+ (package ax-rpc)
+ (inline_tests)
+ (preprocess
+  (pps ppx_expect))
+ (libraries
+  qcheck-core
+  ax_types
+  ax_router
+  ax_http1
+  ax_core
+  ax_extract
+  ax_middleware
+  ax_io
+  ax
+  unix
+  threads.posix
+  ax_rpc))
