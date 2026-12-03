@@ -53,12 +53,15 @@ let status_of_error err =
 ;;
 
 type kind =
-  | Query
-  | Mutation
+  [ `Query
+  | `Mutation
+  ]
 
 type ('req, 'res) proc =
   { name : string
   ; kind : kind
+  ; in_codec : 'req codec
+  ; out_codec : 'res codec
   ; (* Erased wire dispatcher: raw codec string in, raw codec string out.
      Type safety is recovered at the boundary by the per-procedure codecs. *)
     dispatch : Ax.Context.t -> string -> (string, error) result
@@ -95,12 +98,16 @@ let make_proc name kind input output f =
        | Error e -> Error e
        | Ok v -> Ok (output.encode v))
   in
-  { name; kind; dispatch; invoke = f }
+  { name; kind; in_codec = input; out_codec = output; dispatch; invoke = f }
 ;;
 
-let query name ~input ~output f = make_proc name Query input output f
-let mutation name ~input ~output f = make_proc name Mutation input output f
+let query name ~input ~output f = make_proc name `Query input output f
+let mutation name ~input ~output f = make_proc name `Mutation input output f
 let proc_name p = p.name
+let proc_kind (p : ('req, 'res) proc) = p.kind
+let input_codec (p : ('req, 'res) proc) = p.in_codec
+let output_codec (p : ('req, 'res) proc) = p.out_codec
+let make_codec ~encode ~decode = { encode; decode }
 
 let add p router =
   if StringMap.mem p.name router.procs
@@ -263,10 +270,10 @@ let mount
          err_respond version { code = `Not_found; message = "unknown procedure: " ^ name }
        | Some e ->
          (match e.kind, Ax.Request.method_ req with
-          | Query, Ax.Method.Get -> run_query version ctx e
-          | Mutation, Ax.Method.Post -> run_mutation version ctx e
-          | Query, _ -> method_not_allowed version "GET"
-          | Mutation, _ -> method_not_allowed version "POST"))
+          | `Query, Ax.Method.Get -> run_query version ctx e
+          | `Mutation, Ax.Method.Post -> run_mutation version ctx e
+          | `Query, _ -> method_not_allowed version "GET"
+          | `Mutation, _ -> method_not_allowed version "POST"))
   in
   (* [App.not_found] is the only mount point that sees unmatched paths:
      [App.use] middleware is baked into matched routes only, and the
@@ -285,3 +292,261 @@ let call router ?ctx proc input =
     in
     proc.invoke ctx input)
 ;;
+
+module Client = struct
+  type wire_request =
+    { meth : [ `GET | `POST ]
+    ; path : string
+    ; query : (string * string) list
+    ; headers : (string * string) list
+    ; body : string
+    }
+
+  let is_unreserved c =
+    (c >= 'A' && c <= 'Z')
+    || (c >= 'a' && c <= 'z')
+    || (c >= '0' && c <= '9')
+    || c = '-'
+    || c = '_'
+    || c = '.'
+    || c = '~'
+  ;;
+
+  let hex_digits = "0123456789ABCDEF"
+
+  let pct_encode s =
+    let b = Buffer.create (String.length s) in
+    String.iter
+      (fun c ->
+         if is_unreserved c
+         then Buffer.add_char b c
+         else (
+           let v = Char.code c in
+           Buffer.add_char b '%';
+           Buffer.add_char b hex_digits.[v lsr 4];
+           Buffer.add_char b hex_digits.[v land 0xF]))
+      s;
+    Buffer.contents b
+  ;;
+
+  let request_uri req =
+    match req.query with
+    | [] -> req.path
+    | qs ->
+      req.path
+      ^ "?"
+      ^ String.concat "&" (List.map (fun (k, v) -> pct_encode k ^ "=" ^ pct_encode v) qs)
+  ;;
+
+  let encode_request
+        ?(prefix = "/rpc")
+        ?(content_type = "application/json; charset=utf-8")
+        (proc : ('req, 'res) proc)
+        req
+    =
+    let prefix = normalize_prefix prefix in
+    let encoded = proc.in_codec.encode req in
+    let path = prefix ^ "/" ^ proc.name in
+    match proc.kind with
+    | `Query ->
+      { meth = `GET
+      ; path
+      ; query = (if encoded = "" then [] else [ "input", encoded ])
+      ; headers = []
+      ; body = ""
+      }
+    | `Mutation ->
+      { meth = `POST
+      ; path
+      ; query = []
+      ; headers = [ "content-type", content_type ]
+      ; body = encoded
+      }
+  ;;
+
+  let hex_val c =
+    match c with
+    | '0' .. '9' -> Char.code c - Char.code '0'
+    | 'a' .. 'f' -> Char.code c - Char.code 'a' + 10
+    | 'A' .. 'F' -> Char.code c - Char.code 'A' + 10
+    | _ -> -1
+  ;;
+
+  let add_utf8 b cp =
+    if cp < 0x80
+    then Buffer.add_char b (Char.chr cp)
+    else if cp < 0x800
+    then (
+      Buffer.add_char b (Char.chr (0xC0 lor (cp lsr 6)));
+      Buffer.add_char b (Char.chr (0x80 lor (cp land 0x3F))))
+    else (
+      Buffer.add_char b (Char.chr (0xE0 lor (cp lsr 12)));
+      Buffer.add_char b (Char.chr (0x80 lor ((cp lsr 6) land 0x3F)));
+      Buffer.add_char b (Char.chr (0x80 lor (cp land 0x3F))))
+  ;;
+
+  (* Decode a JSON string starting at [i] (s.[i] = '"'); returns
+     [(decoded, next_pos)] or [None] on malformed input. *)
+  let parse_json_string s i =
+    let n = String.length s in
+    if i >= n || s.[i] <> '"'
+    then None
+    else (
+      let b = Buffer.create 16 in
+      let rec loop j =
+        if j >= n
+        then None
+        else (
+          match s.[j] with
+          | '"' -> Some (Buffer.contents b, j + 1)
+          | '\\' ->
+            if j + 1 >= n
+            then None
+            else (
+              match s.[j + 1] with
+              | '"' ->
+                Buffer.add_char b '"';
+                loop (j + 2)
+              | '\\' ->
+                Buffer.add_char b '\\';
+                loop (j + 2)
+              | '/' ->
+                Buffer.add_char b '/';
+                loop (j + 2)
+              | 'b' ->
+                Buffer.add_char b '\b';
+                loop (j + 2)
+              | 'f' ->
+                Buffer.add_char b '\x0C';
+                loop (j + 2)
+              | 'n' ->
+                Buffer.add_char b '\n';
+                loop (j + 2)
+              | 'r' ->
+                Buffer.add_char b '\r';
+                loop (j + 2)
+              | 't' ->
+                Buffer.add_char b '\t';
+                loop (j + 2)
+              | 'u' ->
+                if j + 5 < n
+                then (
+                  let h = ref 0
+                  and ok = ref true in
+                  for k = j + 2 to j + 5 do
+                    let v = hex_val s.[k] in
+                    if v < 0 then ok := false else h := (!h lsl 4) lor v
+                  done;
+                  if not !ok
+                  then None
+                  else (
+                    let cp = !h in
+                    if cp >= 0xD800 && cp <= 0xDBFF && j + 11 < n
+                    then
+                      if
+                        (* high surrogate: expect a \uDC00-\uDFFF low *)
+                        s.[j + 6] = '\\' && s.[j + 7] = 'u'
+                      then (
+                        let h2 = ref 0
+                        and ok2 = ref true in
+                        for k = j + 8 to j + 11 do
+                          let v = hex_val s.[k] in
+                          if v < 0 then ok2 := false else h2 := (!h2 lsl 4) lor v
+                        done;
+                        if (not !ok2) || !h2 < 0xDC00 || !h2 > 0xDFFF
+                        then (
+                          add_utf8 b 0xFFFD;
+                          loop (j + 6))
+                        else (
+                          let cp2 = 0x10000 + ((cp - 0xD800) lsl 10) + (!h2 - 0xDC00) in
+                          add_utf8 b cp2;
+                          loop (j + 12)))
+                      else (
+                        add_utf8 b 0xFFFD;
+                        loop (j + 6))
+                    else if cp >= 0xDC00 && cp <= 0xDFFF
+                    then (
+                      add_utf8 b 0xFFFD;
+                      loop (j + 6))
+                    else (
+                      add_utf8 b cp;
+                      loop (j + 6))))
+                else None
+              | _ -> None)
+          | c ->
+            Buffer.add_char b c;
+            loop (j + 1))
+      in
+      loop (i + 1))
+  ;;
+
+  let expect_lit s i lit =
+    let l = String.length lit in
+    if i + l <= String.length s && String.sub s i l = lit then Some (i + l) else None
+  ;;
+
+  let only_ws s i =
+    let rec go j =
+      j >= String.length s
+      || ((let c = s.[j] in
+           c = ' ' || c = '\t' || c = '\n' || c = '\r')
+          && go (j + 1))
+    in
+    go i
+  ;;
+
+  let code_of_str = function
+    | "bad_request" -> Some `Bad_request
+    | "unauthorized" -> Some `Unauthorized
+    | "forbidden" -> Some `Forbidden
+    | "not_found" -> Some `Not_found
+    | "internal" -> Some `Internal
+    | _ -> None
+  ;;
+
+  (* Parse the [{"error":{"code":"...","message":"..."}}] body emitted by
+     [default_encode_error]; [None] for any other shape. *)
+  let parse_error_body body =
+    match expect_lit body 0 "{\"error\":{\"code\":" with
+    | None -> None
+    | Some i ->
+      (match parse_json_string body i with
+       | None -> None
+       | Some (cs, j) ->
+         (match expect_lit body j ",\"message\":" with
+          | None -> None
+          | Some k ->
+            (match parse_json_string body k with
+             | None -> None
+             | Some (msg, m) ->
+               (match expect_lit body m "}}" with
+                | None -> None
+                | Some e ->
+                  if only_ws body e
+                  then (
+                    match code_of_str cs with
+                    | Some code -> Some { code; message = msg }
+                    | None -> None)
+                  else None))))
+  ;;
+
+  let status_fallback = function
+    | 400 -> `Bad_request
+    | 401 -> `Unauthorized
+    | 403 -> `Forbidden
+    | 404 -> `Not_found
+    | _ -> `Internal
+  ;;
+
+  let decode_response proc ~status ~body =
+    if status = 200
+    then (
+      match proc.out_codec.decode body with
+      | Ok v -> Ok v
+      | Error m -> Error { code = `Internal; message = "RPC output decode failed: " ^ m })
+    else (
+      match parse_error_body body with
+      | Some e -> Error e
+      | None -> Error { code = status_fallback status; message = body })
+  ;;
+end

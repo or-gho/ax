@@ -277,6 +277,160 @@ let%expect_test "name validation and duplicate registration airlocks" =
     |}]
 ;;
 
+(* ---------- isomorphic client ---------- *)
+
+let client_call app proc input =
+  let wr = RPC.Client.encode_request proc input in
+  let uri = RPC.Client.request_uri wr in
+  let resp =
+    match wr.RPC.Client.meth with
+    | `GET -> Ax.Test.request ~headers:wr.RPC.Client.headers app Method.Get uri
+    | `POST ->
+      Ax.Test.request
+        ~headers:wr.RPC.Client.headers
+        ~body:(Body.of_string wr.RPC.Client.body)
+        app
+        Method.Post
+        uri
+  in
+  RPC.Client.decode_response proc ~status:(status_code resp) ~body:(resp_body resp)
+;;
+
+let code_str = function
+  | `Bad_request -> "bad_request"
+  | `Unauthorized -> "unauthorized"
+  | `Forbidden -> "forbidden"
+  | `Not_found -> "not_found"
+  | `Internal -> "internal"
+;;
+
+let show_client tag app proc input =
+  match client_call app proc input with
+  | Ok v ->
+    let c = RPC.output_codec proc in
+    Printf.printf "%s ok=%S\n" tag (c.RPC.encode v)
+  | Error e -> Printf.printf "%s err=%s %S\n" tag (code_str e.RPC.code) e.RPC.message
+;;
+
+let%expect_test "client encode_request and request_uri wire format" =
+  let wr = RPC.Client.encode_request greet "a&b=c?d/e f" in
+  Printf.printf "query uri=%S\n" (RPC.Client.request_uri wr);
+  Printf.printf
+    "query meth=%s path=%S headers=%d body=%S\n"
+    (match wr.RPC.Client.meth with
+     | `GET -> "GET"
+     | `POST -> "POST")
+    wr.RPC.Client.path
+    (List.length wr.RPC.Client.headers)
+    wr.RPC.Client.body;
+  let wr2 = RPC.Client.encode_request ~prefix:"/api/" add1 41 in
+  Printf.printf "mut uri=%S\n" (RPC.Client.request_uri wr2);
+  Printf.printf
+    "mut ct=%S body=%S\n"
+    (List.assoc "content-type" wr2.RPC.Client.headers)
+    wr2.RPC.Client.body;
+  let wr3 = RPC.Client.encode_request ping () in
+  Printf.printf "unit uri=%S\n" (RPC.Client.request_uri wr3);
+  [%expect
+    {|
+    query uri="/rpc/greet?input=a%26b%3Dc%3Fd%2Fe%20f"
+    query meth=GET path="/rpc/greet" headers=0 body=""
+    mut uri="/api/add1"
+    mut ct="application/json; charset=utf-8" body="41"
+    unit uri="/rpc/ping"
+    |}]
+;;
+
+let%expect_test "client round-trips queries and mutations over HTTP" =
+  show_client "ping" app ping ();
+  show_client "double" app double 21;
+  show_client "greet" app greet "a&b=c?d/e f";
+  show_client "add1" app add1 41;
+  show_client "echo" app echo "x y\nz";
+  [%expect
+    {|
+    ping ok="pong"
+    double ok="42"
+    greet ok="hi a&b=c?d/e f"
+    add1 ok="42"
+    echo ok="x y\nz"
+    |}]
+;;
+
+let%expect_test "client decodes error codes losslessly plus status fallback" =
+  show_client "fail400" app (failp "fail400" `Bad_request "bad input") ();
+  show_client "fail401" app (failp "fail401" `Unauthorized "no auth") ();
+  show_client "fail403" app (failp "fail403" `Forbidden "denied") ();
+  show_client "fail404" app (failp "fail404" `Not_found "missing") ();
+  show_client "fail500" app (failp "fail500" `Internal "boom") ();
+  let esc =
+    RPC.query "esc" ~input:RPC.unit ~output:RPC.unit (fun _ () ->
+      Error { RPC.code = `Bad_request; message = "say \"hi\"\n\t\\ end" })
+  in
+  let app2 = RPC.mount (RPC.add esc RPC.empty) (Ax.App.create ()) in
+  show_client "escaped" app2 esc ();
+  (match RPC.Client.decode_response ping ~status:502 ~body:"Bad Gateway" with
+   | Ok _ -> print_endline "502: unexpected ok"
+   | Error e -> Printf.printf "502 err=%s %S\n" (code_str e.RPC.code) e.RPC.message);
+  (match RPC.Client.decode_response double ~status:200 ~body:"not an int" with
+   | Ok _ -> print_endline "200-bad: unexpected ok"
+   | Error e -> Printf.printf "200-bad err=%s %S\n" (code_str e.RPC.code) e.RPC.message);
+  [%expect
+    {|
+    fail400 err=bad_request "bad input"
+    fail401 err=unauthorized "no auth"
+    fail403 err=forbidden "denied"
+    fail404 err=not_found "missing"
+    fail500 err=internal "boom"
+    escaped err=bad_request "say \"hi\"\n\t\\ end"
+    502 err=internal "Bad Gateway"
+    200-bad err=internal "RPC output decode failed: invalid integer not an int"
+    |}]
+;;
+
+let%expect_test "proc introspection and make_codec" =
+  let kind_str = function
+    | `Query -> "query"
+    | `Mutation -> "mutation"
+  in
+  Printf.printf
+    "double kind=%s add1 kind=%s\n"
+    (kind_str (RPC.proc_kind double))
+    (kind_str (RPC.proc_kind add1));
+  let ic = RPC.input_codec double in
+  Printf.printf
+    "in decode=%s\n"
+    (match ic.RPC.decode "21" with
+     | Ok n -> "ok:" ^ string_of_int n
+     | Error m -> "err:" ^ m);
+  let oc = RPC.output_codec double in
+  Printf.printf
+    "out encode=%s decode=%s\n"
+    (oc.RPC.encode 21)
+    (match oc.RPC.decode "42" with
+     | Ok n -> "ok:" ^ string_of_int n
+     | Error m -> "err:" ^ m);
+  let num =
+    RPC.make_codec ~encode:string_of_int ~decode:(fun s ->
+      match int_of_string_opt s with
+      | Some n -> Ok n
+      | None -> Error ("not a number: " ^ s))
+  in
+  Printf.printf
+    "make_codec %s -> %s\n"
+    (num.RPC.encode 7)
+    (match num.RPC.decode (num.RPC.encode (-3)) with
+     | Ok n -> "ok:" ^ string_of_int n
+     | Error m -> "err:" ^ m);
+  [%expect
+    {|
+    double kind=query add1 kind=mutation
+    in decode=ok:21
+    out encode=21 decode=ok:42
+    make_codec 7 -> ok:-3
+    |}]
+;;
+
 (* ---------- QCheck properties ---------- *)
 
 let gen_char = QCheck.map (fun i -> Char.chr (i land 0xFF)) QCheck.int
@@ -361,6 +515,49 @@ let%expect_test "encode_error output is always well-formed JSON-ish" =
        in
        (* no raw control chars; every '"' inside must be backslash-escaped *)
        assert (json_string_well_formed mid);
+       true));
+  [%expect {| |}]
+;;
+
+let%expect_test "client recovers exact error code and message over HTTP" =
+  let gen_code =
+    QCheck.map
+      (fun i ->
+         [| `Bad_request; `Unauthorized; `Forbidden; `Not_found; `Internal |].(i mod 5))
+      QCheck.nat
+  in
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"rpc client error round-trip"
+       ~count:300
+       (QCheck.pair gen_code gen_bytes)
+       (fun (code, msg) ->
+          let p =
+            RPC.query "f" ~input:RPC.unit ~output:RPC.unit (fun _ () ->
+              Error { RPC.code; message = msg })
+          in
+          let app = RPC.mount (RPC.add p RPC.empty) (Ax.App.create ()) in
+          match client_call app p () with
+          | Error e ->
+            assert (e.RPC.code = code);
+            assert (e.RPC.message = msg);
+            true
+          | Ok _ -> false));
+  [%expect {| |}]
+;;
+
+let echoq = RPC.query "echoq" ~input:RPC.string ~output:RPC.string (fun _ s -> Ok s)
+let client_app = RPC.mount (RPC.empty |> RPC.add echoq |> RPC.add echo) (Ax.App.create ())
+
+let%expect_test "client string round-trips query and mutation over HTTP" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make ~name:"rpc client string round-trip" ~count:300 gen_bytes (fun s ->
+       (match client_call client_app echoq s with
+        | Ok v -> assert (v = s)
+        | Error _ -> assert false);
+       (match client_call client_app echo s with
+        | Ok v -> assert (v = s)
+        | Error _ -> assert false);
        true));
   [%expect {| |}]
 ;;

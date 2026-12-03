@@ -811,6 +811,209 @@ let%expect_test "etag determinism and weak-comparison round-trip" =
   [%expect {| |}]
 ;;
 
+(* ---------- Body_limit ---------- *)
+
+let bl_req ?cl body =
+  let hs =
+    match cl with
+    | Some v -> headers [ "content-length", v ]
+    | None -> Headers.empty
+  in
+  mk_ctx Method.Post "/" "" hs (Body.of_string body) empty_params
+;;
+
+let%expect_test "body_limit content-length and body boundaries" =
+  let app = MW.Body_limit.make 4 (fun _ -> Response.text "ok") in
+  let show tag resp =
+    Printf.printf "%s status=%d body=%S\n" tag (status_code resp) (resp_body resp)
+  in
+  show "empty" (app (bl_req ""));
+  show "exact" (app (bl_req "1234"));
+  show "over" (app (bl_req "12345"));
+  show "cl-over-small-body" (app (bl_req ~cl:"999" "1"));
+  show "cl-under-body-over" (app (bl_req ~cl:"2" "12345"));
+  show "cl-nonnum" (app (bl_req ~cl:"abc" "1"));
+  show "cl-negative" (app (bl_req ~cl:"-3" "1"));
+  show "cl-ws-over" (app (bl_req ~cl:" 5 " "1"));
+  show "cl-ws-ok" (app (bl_req ~cl:" 4 " "1234"));
+  [%expect
+    {|
+    empty status=200 body="ok"
+    exact status=200 body="ok"
+    over status=413 body="Payload Too Large"
+    cl-over-small-body status=413 body="Payload Too Large"
+    cl-under-body-over status=413 body="Payload Too Large"
+    cl-nonnum status=200 body="ok"
+    cl-negative status=200 body="ok"
+    cl-ws-over status=413 body="Payload Too Large"
+    cl-ws-ok status=200 body="ok"
+    |}]
+;;
+
+let%expect_test "body_limit rejects before handler and supports on_reject" =
+  let calls = ref 0 in
+  let inner _ctx =
+    incr calls;
+    Response.text "ok"
+  in
+  let app = MW.Body_limit.make 2 inner in
+  ignore (app (bl_req "12"));
+  ignore (app (bl_req ~cl:"99" "1"));
+  ignore (app (bl_req "123"));
+  Printf.printf "handler-calls=%d\n" !calls;
+  let custom =
+    MW.Body_limit.make
+      ~on_reject:(fun _ ->
+        Response.text ~status:Status.payload_too_large "custom-too-large")
+      1
+      inner
+  in
+  let resp = custom (bl_req "ab") in
+  Printf.printf
+    "custom status=%d body=%S calls=%d\n"
+    (status_code resp)
+    (resp_body resp)
+    !calls;
+  (try
+     ignore (MW.Body_limit.make (-1) inner (bl_req ""));
+     print_endline "neg: no error"
+   with
+   | Invalid_argument msg -> Printf.printf "neg: %s\n" msg);
+  [%expect
+    {|
+    handler-calls=1
+    custom status=413 body="custom-too-large" calls=1
+    neg: Body_limit.make: max_bytes must be >= 0
+    |}]
+;;
+
+(* ---------- Timeout ---------- *)
+
+let%expect_test "timeout deadline, remaining, Timed_out, and slow return" =
+  let now = ref 1000L in
+  let clock () = !now in
+  let show_deadline ctx =
+    (match MW.Timeout.deadline_ms ctx with
+     | Some d -> Printf.printf "deadline=%Ld\n" d
+     | None -> print_endline "deadline=<none>");
+    match MW.Timeout.remaining_ms ~now_ms:clock ctx with
+    | Some r -> Printf.printf "remaining=%Ld\n" r
+    | None -> print_endline "remaining=<none>"
+  in
+  let fast =
+    MW.Timeout.make ~now_ms:clock 50 (fun ctx ->
+      show_deadline ctx;
+      Response.text "ok")
+  in
+  let ctx = mk_ctx Method.Get "/" "" Headers.empty Body.empty empty_params in
+  let resp = fast ctx in
+  Printf.printf "fast status=%d\n" (status_code resp);
+  let raiser =
+    MW.Timeout.make ~now_ms:clock 50 (fun ctx ->
+      now := Int64.add !now 60L;
+      MW.Timeout.check ~now_ms:clock ctx;
+      Response.text "unreached")
+  in
+  let resp2 = raiser ctx in
+  Printf.printf "raised status=%d body=%S\n" (status_code resp2) (resp_body resp2);
+  let slow =
+    MW.Timeout.make ~now_ms:clock 50 (fun _ctx ->
+      now := Int64.add !now 60L;
+      Response.text "ok")
+  in
+  let resp3 = slow ctx in
+  Printf.printf "slow status=%d body=%S\n" (status_code resp3) (resp_body resp3);
+  [%expect
+    {|
+    deadline=1050
+    remaining=50
+    fast status=200
+    raised status=504 body="Gateway Timeout"
+    slow status=504 body="Gateway Timeout"
+    |}]
+;;
+
+let%expect_test "timeout nesting clamps to tighter deadline" =
+  let now = ref 1000L in
+  let clock () = !now in
+  let mk budget inner =
+    MW.Timeout.make ~now_ms:clock budget (fun ctx ->
+      (match MW.Timeout.deadline_ms ctx with
+       | Some d -> Printf.printf "deadline=%Ld\n" d
+       | None -> print_endline "deadline=<none>");
+      inner ctx)
+  in
+  let inner50 = mk 50 (fun _ -> Response.text "ok") in
+  let outer1000 = MW.Timeout.make ~now_ms:clock 1000 inner50 in
+  let ctx = mk_ctx Method.Get "/" "" Headers.empty Body.empty empty_params in
+  ignore (outer1000 ctx);
+  let inner1000 = mk 1000 (fun _ -> Response.text "ok") in
+  let outer50 = MW.Timeout.make ~now_ms:clock 50 inner1000 in
+  ignore (outer50 ctx);
+  [%expect
+    {|
+    deadline=1050
+    deadline=1050
+    |}]
+;;
+
+let%expect_test "timeout custom on_reject and invalid budgets" =
+  let now = ref 0L in
+  let clock () = !now in
+  let custom =
+    MW.Timeout.make
+      ~now_ms:clock
+      ~on_reject:(fun _ -> Response.text "custom-timeout")
+      10
+      (fun _ctx ->
+         now := 100L;
+         Response.text "ok")
+  in
+  let ctx = mk_ctx Method.Get "/" "" Headers.empty Body.empty empty_params in
+  let resp = custom ctx in
+  Printf.printf "custom status=%d body=%S\n" (status_code resp) (resp_body resp);
+  (try
+     ignore (MW.Timeout.make ~now_ms:clock 0 (fun _ -> Response.text "ok") ctx);
+     print_endline "zero: no error"
+   with
+   | Invalid_argument msg -> Printf.printf "zero: %s\n" msg);
+  (try
+     ignore (MW.Timeout.make ~now_ms:clock (-5) (fun _ -> Response.text "ok") ctx);
+     print_endline "neg: no error"
+   with
+   | Invalid_argument msg -> Printf.printf "neg: %s\n" msg);
+  [%expect
+    {|
+    custom status=200 body="custom-timeout"
+    zero: Timeout.make: timeout_ms must be > 0
+    neg: Timeout.make: timeout_ms must be > 0
+    |}]
+;;
+
+let%expect_test "body_limit admits iff payload fits the limit" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"body limit boundary"
+       ~count:200
+       (QCheck.pair (QCheck.int_range 0 512) (QCheck.int_range 0 1024))
+       (fun (limit, len) ->
+          let app = MW.Body_limit.make limit (fun _ -> Response.text "ok") in
+          let ctx =
+            mk_ctx
+              Method.Post
+              "/"
+              ""
+              Headers.empty
+              (Body.of_string (String.make len 'a'))
+              empty_params
+          in
+          let code = status_code (app ctx) in
+          assert (code = 200 = (len <= limit));
+          assert (code = 413 = (len > limit));
+          true));
+  [%expect {| |}]
+;;
+
 (* ---------- minor_words hot-path snapshot (full pipeline) ---------- *)
 
 let%expect_test "minor_words hot path — Cors + Logger + App.handle" =
