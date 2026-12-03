@@ -38,8 +38,25 @@ type upgrade_gate =
     sent; pipelined bytes are buffered and answered in order.
     Streaming responses ([Ax_types.Body.is_stream]) are pumped lazily whenever
     the output buffer has headroom — both right after dispatch and inside
-    [read_out] as the socket drains. *)
-val create : ?limits:Ax_http1.Limits.t -> ?upgrade_gate:upgrade_gate -> Ax_core.App.t -> t
+    [read_out] as the socket drains.
+
+    [?write_slab] supplies a shared, worker-owned serialization buffer
+    (e.g. [Bytes.create 32768] per [Ax_io.Server] worker domain). When
+    present, fixed-body responses are packed into it via
+    [Ax_http1.Response_serializer.serialize_into] at an advancing offset,
+    eliminating the per-response [Bytes.t] allocation; oversized or
+    streaming responses fall back to [serialize]. The slab is single
+    checkout: after every [read_out]/[out_advance], no pending slice
+    aliases it — unsent remainders are copied into private bytes, so a
+    partial socket write never lets one connection's bytes be overwritten
+    by the next. [None] (the default) allocates nothing and always uses
+    the per-response [serialize] path. *)
+val create
+  :  ?limits:Ax_http1.Limits.t
+  -> ?upgrade_gate:upgrade_gate
+  -> ?write_slab:bytes
+  -> Ax_core.App.t
+  -> t
 
 val state : t -> state
 

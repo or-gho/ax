@@ -104,13 +104,23 @@ let head_length resp hlen inject_cl body_len =
   + 2
 ;;
 
+(* [prepared] carries the full framing decision plus the encoded body.
+   [plan] fills every field except [wire] (left [""]) WITHOUT consuming
+   the single-use body — [Body.length] substitutes for [Body.take] — so
+   callers can measure the exact wire size and pre-flight a destination
+   buffer. [finish_plan] then takes the body, builds [wire], and asserts
+   its length matches the precomputed wire length ([total - head_len]).
+   Splitting the phases lets
+   [serialize_into] reject an undersized buffer BEFORE consuming the
+   body, leaving the [serialize] fallback viable. *)
 type prepared =
   { headers : Ax_types.Headers.t
   ; inject_cl : bool
   ; body_len : int
-  ; wire : string
+  ; chunked : bool
   ; head_len : int
   ; total : int
+  ; mutable wire : string
   }
 
 (* One pass over headers: detect framing fields and measure serialized
@@ -133,18 +143,14 @@ let header_stats headers =
   acc
 ;;
 
-let wire_body has_te headers body =
-  (* A fixed body under an explicit [Transfer-Encoding: chunked] must be
-     framed — emitting raw bytes would produce a corrupt response. *)
-  if has_te && chunked_te headers then encode_chunk body ^ final_chunk else body
-;;
-
 let status_allows_body resp =
   let code = Ax_types.Status.code (Ax_types.Response.status resp) in
   not ((code >= 100 && code < 200) || code = 204 || code = 304)
 ;;
 
-let prepare resp =
+let rec hex_len n = if n < 16 then 1 else 1 + hex_len (n lsr 4)
+
+let plan resp =
   let body_t = Ax_types.Response.body resp in
   if Ax_types.Body.is_stream body_t
   then
@@ -152,28 +158,48 @@ let prepare resp =
       (Ax_types.Error.Internal
          { message = "streaming body requires incremental serialization" })
   else (
-    match Ax_types.Body.take body_t with
-    | None ->
-      Error (Ax_types.Error.Internal { message = "response body already consumed" })
-    | Some body ->
-      let headers = Ax_types.Response.headers resp in
-      let st = header_stats headers in
-      let has_cl = st land 2 <> 0 in
-      let has_te = st land 1 <> 0 in
-      let hlen = st lsr 2 in
-      (* 1xx/204/304 forbid a body: never inject Content-Length there. *)
-      let inject_cl = (not has_cl) && (not has_te) && status_allows_body resp in
-      let body_len = String.length body in
-      let wire = wire_body has_te headers body in
-      let head_len = head_length resp hlen inject_cl body_len in
-      Ok
-        { headers
-        ; inject_cl
-        ; body_len
-        ; wire
-        ; head_len
-        ; total = head_len + String.length wire
-        })
+    let headers = Ax_types.Response.headers resp in
+    let st = header_stats headers in
+    let has_cl = st land 2 <> 0 in
+    let has_te = st land 1 <> 0 in
+    let hlen = st lsr 2 in
+    (* 1xx/204/304 forbid a body: never inject Content-Length there. *)
+    let inject_cl = (not has_cl) && (not has_te) && status_allows_body resp in
+    let chunked = has_te && chunked_te headers in
+    let body_len = Ax_types.Body.length body_t in
+    let wire_len =
+      if chunked
+      then
+        (* [encode_chunk body ^ final_chunk]: empty payloads emit only the
+           terminal chunk; non-empty add [hex(len)\\r\\n + body + \\r\\n]. *)
+        if body_len = 0
+        then String.length final_chunk
+        else hex_len body_len + 2 + body_len + 2 + String.length final_chunk
+      else body_len
+    in
+    let head_len = head_length resp hlen inject_cl body_len in
+    Ok
+      { headers
+      ; inject_cl
+      ; body_len
+      ; chunked
+      ; head_len
+      ; total = head_len + wire_len
+      ; wire = ""
+      })
+;;
+
+(* Consuming half of [plan]: takes the single-use body, builds [wire],
+   and asserts its length matches the precomputed [wire_len]. *)
+let finish_plan resp p =
+  match Ax_types.Body.take (Ax_types.Response.body resp) with
+  | None -> Error (Ax_types.Error.Internal { message = "response body already consumed" })
+  | Some body ->
+    let wire = if p.chunked then encode_chunk body ^ final_chunk else body in
+    (* [total - head_len] is the precomputed wire length. *)
+    assert (String.length wire = p.total - p.head_len);
+    p.wire <- wire;
+    Ok p
 ;;
 
 let emit_head buf pos resp p =
@@ -215,28 +241,66 @@ let emit_head buf pos resp p =
 ;;
 
 let serialize resp =
-  match prepare resp with
+  match plan resp with
   | Error e -> Error e
   | Ok p ->
-    let out = Bytes.create p.total in
-    let pos = emit_head out 0 resp p in
-    assert (pos = p.head_len);
-    Bytes.blit_string p.wire 0 out pos (String.length p.wire);
-    Ok out
+    (match finish_plan resp p with
+     | Error e -> Error e
+     | Ok p ->
+       let out = Bytes.create p.total in
+       let pos = emit_head out 0 resp p in
+       assert (pos = p.head_len);
+       Bytes.blit_string p.wire 0 out pos (String.length p.wire);
+       Ok out)
 ;;
 
 let serialize_into resp ~buf ~off ~len =
   assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
-  match prepare resp with
+  match plan resp with
   | Error e -> Error e
   | Ok p ->
+    (* Size check runs BEFORE [finish_plan] consumes the body, so an
+       undersized buffer leaves the response serializable via [serialize]. *)
     if p.total > len
     then Error (Ax_types.Error.Internal { message = "serialize_into buffer too small" })
     else (
-      let pos = emit_head buf off resp p in
-      assert (pos = off + p.head_len);
-      Bytes.blit_string p.wire 0 buf pos (String.length p.wire);
-      Ok p.total)
+      match finish_plan resp p with
+      | Error e -> Error e
+      | Ok p ->
+        let pos = emit_head buf off resp p in
+        assert (pos = off + p.head_len);
+        Bytes.blit_string p.wire 0 buf pos (String.length p.wire);
+        Ok p.total)
+;;
+
+(* Allocation-free twin of [plan]'s total: same helpers, scalar locals
+   only — used by hot callers ([io` connection]) that pre-flight a slab
+   on every response. Returns [-1] when the response cannot be
+   serialized; the caller then falls back to [serialize], which surfaces
+   the real [Error]. *)
+let serialized_size resp =
+  let body_t = Ax_types.Response.body resp in
+  if Ax_types.Body.is_stream body_t
+  then -1
+  else (
+    let headers = Ax_types.Response.headers resp in
+    let st = header_stats headers in
+    let has_cl = st land 2 <> 0 in
+    let has_te = st land 1 <> 0 in
+    let hlen = st lsr 2 in
+    let inject_cl = (not has_cl) && (not has_te) && status_allows_body resp in
+    let chunked = has_te && chunked_te headers in
+    let body_len = Ax_types.Body.length body_t in
+    let wire_len =
+      if chunked
+      then
+        if body_len = 0
+        then String.length final_chunk
+        else hex_len body_len + 2 + body_len + 2 + String.length final_chunk
+      else body_len
+    in
+    let head_len = head_length resp hlen inject_cl body_len in
+    head_len + wire_len)
 ;;
 
 let serialize_stream_headers resp =

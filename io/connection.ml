@@ -103,6 +103,8 @@ type t =
   ; mutable stream : stream option
   ; mutable pending_upgrade : (Ax_types.Response.upgrade_transport -> unit) option
   ; mutable upgrade_held : bool
+  ; slab : bytes option
+  ; mutable slab_pos : int
   }
 
 let scratch_size = 16384
@@ -120,7 +122,7 @@ let max_yields = 1024
    generator. Exceeding it fails the connection cleanly. *)
 let max_pending = 8 * 1024 * 1024
 
-let create ?limits ?upgrade_gate app =
+let create ?limits ?upgrade_gate ?write_slab app =
   let lim =
     match limits with
     | Some l -> l
@@ -145,6 +147,8 @@ let create ?limits ?upgrade_gate app =
   ; stream = None
   ; pending_upgrade = None
   ; upgrade_held = false
+  ; slab = write_slab
+  ; slab_pos = 0
   }
 ;;
 
@@ -213,6 +217,11 @@ let keep_alive req =
 (* Enqueues [len] bytes of [data] starting at [off] as a pending slice.
    Returns [false] (and fails the connection) when the pending cap is
    exceeded; callers treat that like any other terminal error. *)
+let output_error c e =
+  if c.first_error = None then c.first_error <- Some e;
+  c.closing <- true
+;;
+
 let enqueue_slice c data off len =
   if len <= 0
   then true
@@ -232,7 +241,6 @@ let enqueue_slice c data off len =
 ;;
 
 let enqueue_string c s = enqueue_slice c (Bytes.unsafe_of_string s) 0 (String.length s)
-let enqueue_bytes c b = enqueue_slice c b 0 (Bytes.length b)
 
 let output_overflow c =
   if c.first_error = None
@@ -254,8 +262,9 @@ let ci_prefix bytes i s =
 ;;
 
 (* Zero-alloc scan of the serialized head for a "Date:" header line
-   (case-insensitive, anchored at a line start). Equivalent to
-   [Headers.mem headers "date"] but avoids per-field lowercase copies. *)
+   (case-insensitive, anchored at a line start) within [lo, hi).
+   Equivalent to [Headers.mem headers "date"] but avoids per-field
+   lowercase copies. *)
 let rec head_scan bytes h i ls =
   if i >= h
   then false
@@ -264,12 +273,13 @@ let rec head_scan bytes h i ls =
   else head_scan bytes h (i + 1) (Bytes.get bytes i = '\n')
 ;;
 
-let head_has_date bytes h = head_scan bytes h 0 true
+let head_has_date bytes lo hi = head_scan bytes hi lo true
 
-(* Locates the "\r\n\r\n" head terminator; -1 when absent. Tail-recursive,
-   allocation-free. *)
-let rec find_head_go bytes total i =
-  if i + 3 >= total
+(* Locates the "\r\n\r\n" head terminator within [lo, hi); -1 when absent.
+   Tail-recursive, allocation-free; returns the absolute index of the
+   first '\\r'. *)
+let rec find_head_go bytes hi i =
+  if i + 3 >= hi
   then -1
   else if
     Bytes.get bytes i = '\r'
@@ -277,44 +287,80 @@ let rec find_head_go bytes total i =
     && Bytes.get bytes (i + 2) = '\r'
     && Bytes.get bytes (i + 3) = '\n'
   then i
-  else find_head_go bytes total (i + 1)
+  else find_head_go bytes hi (i + 1)
 ;;
 
-let find_head_end bytes total = find_head_go bytes total 0
+let find_head_end bytes lo hi = find_head_go bytes hi lo
 
-(* Splits a serialized response (head ++ body, head ending "\r\n\r\n")
-   into zero-copy pending slices, splicing the cached [Date:] line when
-   the response does not already carry one. *)
-let enqueue_serialized c resp =
+(* Enqueues the serialized response occupying [buf[base..base+total)) as
+   zero-copy pending slices, splicing the cached [Date:] line when the
+   response does not already carry one. [buf] may be a per-connection
+   serialization result or a slice of the shared worker write slab. *)
+let enqueue_serialized_region c resp buf base total =
+  let h = find_head_end buf base (base + total) in
+  if h < 0
+  then (
+    (* Defensive: serializer contract guarantees the terminator. *)
+    if c.first_error = None
+    then
+      c.first_error
+      <- Some (Ax_types.Error.Internal { message = "malformed serialized response" });
+    c.closing <- true)
+  else if
+    head_has_date buf base h || Ax_types.Response.version resp <> Ax_types.Version.Http11
+  then ignore (enqueue_slice c buf base total)
+  else (
+    (* head[base..h+2) keeps the first CRLF of the terminator; the cached
+       "Date: ...\r\n\r\n" suffix completes the head; body follows. *)
+    let date = Date_cache.current_header_suffix () in
+    let date_b = Bytes.unsafe_of_string date in
+    ignore (enqueue_slice c buf base (h + 2 - base));
+    ignore (enqueue_slice c date_b 0 (String.length date));
+    ignore (enqueue_slice c buf (h + 4) (base + total - h - 4)))
+;;
+
+(* Fresh-allocation path: [serialize] produces a private [Bytes.t] per
+   response — used when no slab is configured, when a response exceeds
+   the slab's remaining capacity, or as the streaming/error fallback. *)
+let enqueue_serialized_fresh c resp =
   match Ax_http1.Response_serializer.serialize resp with
-  | Error e ->
-    if c.first_error = None then c.first_error <- Some e;
-    c.closing <- true
+  | Error e -> output_error c e
   | Ok bytes ->
     let total = Bytes.length bytes in
     if c.out_len + total > max_pending
     then output_overflow c
-    else (
-      let h = find_head_end bytes total in
-      if h < 0
-      then (
-        (* Defensive: serializer contract guarantees the terminator. *)
-        if c.first_error = None
-        then
-          c.first_error
-          <- Some (Ax_types.Error.Internal { message = "malformed serialized response" });
-        c.closing <- true)
-      else if
-        head_has_date bytes h || Ax_types.Response.version resp <> Ax_types.Version.Http11
-      then ignore (enqueue_bytes c bytes)
-      else (
-        (* head[0..h+2) keeps the first CRLF of the terminator; the cached
-           "Date: ...\r\n\r\n" suffix completes the head; body follows. *)
-        let date = Date_cache.current_header_suffix () in
-        let date_b = Bytes.unsafe_of_string date in
-        ignore (enqueue_slice c bytes 0 (h + 2));
-        ignore (enqueue_slice c date_b 0 (String.length date));
-        ignore (enqueue_slice c bytes (h + 4) (total - h - 4))))
+    else enqueue_serialized_region c resp bytes 0 total
+;;
+
+(* Serializes [resp] into the pending queue. With [~write_slab] the
+   response is packed at the connection's advancing slab offset so a
+   pipelined batch shares one worker-owned buffer; an undersized tail
+   falls back to [serialize] without touching bytes already written.
+   Slab slices never outlive a drain: [release_slab] privatizes any
+   unsent remainder before the next connection or [Poller.wait]. *)
+let enqueue_serialized c resp =
+  match c.slab with
+  | None -> enqueue_serialized_fresh c resp
+  | Some slab ->
+    let pos = c.slab_pos in
+    let avail = Bytes.length slab - pos in
+    (match
+       Ax_http1.Response_serializer.serialize_into resp ~buf:slab ~off:pos ~len:avail
+     with
+     | Ok n ->
+       if c.out_len + n > max_pending
+       then output_overflow c
+       else (
+         enqueue_serialized_region c resp slab pos n;
+         c.slab_pos <- pos + n)
+     | Error e ->
+       (* [serialize_into] checks capacity BEFORE taking the body, so a
+          too-small slab tail is safely retried via [serialize]; every
+          other failure is terminal for this response. [serialized_size]
+          only runs on this rare path to tell the two apart. *)
+       if Ax_http1.Response_serializer.serialized_size resp > avail
+       then enqueue_serialized_fresh c resp
+       else output_error c e)
 ;;
 
 (* Splits [payload] into <= [piece_max] frames: [encode_chunk]-framed for
@@ -556,11 +602,40 @@ let rec copy_out c buf off len acc =
     else copy_out c buf off len (acc + n))
 ;;
 
+(* The shared worker slab is single-checkout: once pending output is
+   consumed, no live ring slice may keep pointing into it — the next
+   connection (or pipelined dispatch) reuses the slab from offset 0.
+   Any unsent slab-backed remainder is copied into private bytes first,
+   so a partial writev/[Would_block] never aliases the slab across
+   [Poller.wait]. Runs after every consume; [slab_pos > 0] is the cheap
+   gate — it is nonzero exactly while this connection holds unchecked-out
+   slab bytes. *)
+let release_slab c =
+  if c.slab_pos > 0
+  then (
+    (match c.slab with
+     | Some slab ->
+       for i = 0 to c.out.cnt - 1 do
+         let j = ring_idx c.out i in
+         if c.out.d.(j) == slab
+         then (
+           assert (
+             c.out.o.(j) >= 0
+             && c.out.l.(j) >= 0
+             && c.out.o.(j) + c.out.l.(j) <= Bytes.length slab);
+           c.out.d.(j) <- Bytes.sub slab c.out.o.(j) c.out.l.(j);
+           c.out.o.(j) <- 0)
+       done
+     | None -> ());
+    c.slab_pos <- 0)
+;;
+
 let read_out c buf ~off ~len =
   assert (off >= 0);
   assert (len >= 0);
   assert (off + len <= Bytes.length buf);
   let n = copy_out c buf off len 0 in
+  release_slab c;
   post_drain c;
   n
 ;;
@@ -584,6 +659,7 @@ let out_advance c n =
   assert (n >= 0);
   assert (n <= c.out_len);
   ignore (advance_out c n 0);
+  release_slab c;
   post_drain c
 ;;
 

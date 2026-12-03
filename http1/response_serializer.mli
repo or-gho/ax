@@ -15,6 +15,20 @@ val serialize_into
   -> len:int
   -> (int, Ax_types.Error.t) result
 
+(** [serialized_size resp] returns the exact number of bytes [serialize]
+    would emit, computed WITHOUT consuming the body and WITHOUT
+    allocating — callers can pre-flight a destination buffer (e.g. a
+    reusable write slab) on every response. Returns [-1] when the
+    response cannot be serialized (streaming body); the caller should
+    then fall back to [serialize], which surfaces the real [Error]. The
+    size check inside [serialize_into] also runs before the body is
+    taken, so a failed [serialize_into] leaves [serialize] viable.
+    Note: single-use consumption is not observable without taking the
+    body, so an already-consumed body still reports its would-be size;
+    [serialize]/[serialize_into] remain authoritative and return [Error]
+    in that case. *)
+val serialized_size : Ax_types.Response.t -> int
+
 (** Encodes a non-empty payload as ["<hex-len>\\r\\n<payload>\\r\\n"].
     Returns [""] if [payload = ""] — an empty string must never produce a
     chunk, since ["0\\r\\n\\n"]-style output would prematurely terminate the

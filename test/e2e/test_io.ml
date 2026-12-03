@@ -816,7 +816,7 @@ let%expect_test "zero-alloc hot path" =
   [%expect
     {|
     buffers.write=0 buffers.read=0 buffers.consume=0
-    connection.feed=237 connection.read_out=0
+    connection.feed=240 connection.read_out=0
     |}]
 ;;
 
@@ -931,6 +931,148 @@ let%expect_test "stream generator exception truncates without final chunk" =
      | None -> "none");
   Ax_io.Connection.close conn;
   [%expect {| exc: len=90 has_partial=true has_final=false state=Closed err=internal |}]
+;;
+
+(* ---------- shared per-worker write slab ---------- *)
+
+(* Removes the cached "Date:" header line so two connections' outputs can
+   be compared byte-for-byte regardless of the second boundary. *)
+let drop_date_lines s =
+  String.concat
+    "\n"
+    (List.filter
+       (fun l ->
+          let n = String.length l in
+          not (n >= 5 && String.lowercase_ascii (String.sub l 0 5) = "date:"))
+       (String.split_on_char '\n' s))
+;;
+
+let%expect_test "write slab: pipelined keep-alive responses share the slab" =
+  let slab = Bytes.create 4096 in
+  let conn = Ax_io.Connection.create ~write_slab:slab (mk_app ()) in
+  let r1 = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let r2 = "GET /users/7 HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let both = r1 ^ r2 in
+  Ax_io.Connection.feed conn (Bytes.of_string both) ~off:0 ~len:(String.length both);
+  let out = drain_all conn in
+  (* Sequential reuse: [slab_pos] must reset once the ring drains, so a
+     later request packs at offset 0 again. *)
+  Ax_io.Connection.feed conn (Bytes.of_string r1) ~off:0 ~len:(String.length r1);
+  let out2 = drain_all conn in
+  Printf.printf
+    "pipelined_200=%d pong=%b user7=%b reuse_pong=%b\n"
+    (count_sub out "HTTP/1.1 200 OK")
+    (find_sub out "pong" >= 0)
+    (find_sub out "user=7" >= 0)
+    (find_sub out2 "pong" >= 0);
+  [%expect {| pipelined_200=2 pong=true user7=true reuse_pong=true |}]
+;;
+
+let%expect_test "connection.feed allocation with write slab" =
+  let payload = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let pbytes = Bytes.of_string payload in
+  let plen = Bytes.length pbytes in
+  let slab = Bytes.create 32768 in
+  let conn = Ax_io.Connection.create ~write_slab:slab (mk_app ()) in
+  (* warmup cycle pays parser/serializer/Date-cache one-time costs *)
+  Ax_io.Connection.feed conn pbytes ~off:0 ~len:plen;
+  let warm = Bytes.create 4096 in
+  ignore (Ax_io.Connection.read_out conn warm ~off:0 ~len:4096);
+  let feed_words =
+    alloc_delta (fun () -> Ax_io.Connection.feed conn pbytes ~off:0 ~len:plen)
+  in
+  let scratch = Bytes.create 4096 in
+  let out_words =
+    alloc_delta (fun () ->
+      ignore (Ax_io.Connection.read_out conn scratch ~off:0 ~len:4096))
+  in
+  Printf.printf "slab feed=%d read_out=%d\n" feed_words out_words;
+  [%expect {| slab feed=233 read_out=0 |}]
+;;
+
+let%expect_test "write slab: oversized response falls back to serialize" =
+  (* 48-byte slab is smaller than any wire response: every dispatch takes
+     the fresh [serialize] path without touching slab bytes. *)
+  let slab = Bytes.create 48 in
+  let conn = Ax_io.Connection.create ~write_slab:slab (mk_app ()) in
+  let r = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Ax_io.Connection.feed conn (Bytes.of_string r) ~off:0 ~len:(String.length r);
+  let out = drain_all conn in
+  Printf.printf
+    "status200=%b pong=%b\n"
+    (find_sub out "200 OK" >= 0)
+    (find_sub out "pong" >= 0);
+  [%expect {| status200=true pong=true |}]
+;;
+
+let%expect_test "write slab: pipelined tail overflow falls back cleanly" =
+  (* 160-byte slab fits the first ~79-byte response but not two: the
+     second dispatch must take [serialize] without corrupting the first
+     response's slab bytes already queued. *)
+  let slab = Bytes.create 160 in
+  let conn = Ax_io.Connection.create ~write_slab:slab (mk_app ()) in
+  let r1 = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let r2 = "GET /users/7 HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let both = r1 ^ r2 in
+  Ax_io.Connection.feed conn (Bytes.of_string both) ~off:0 ~len:(String.length both);
+  let out = drain_all conn in
+  Printf.printf
+    "status200=%d pong=%b user7=%b\n"
+    (count_sub out "HTTP/1.1 200 OK")
+    (find_sub out "pong" >= 0)
+    (find_sub out "user=7" >= 0);
+  [%expect {| status200=2 pong=true user7=true |}]
+;;
+
+let%expect_test "write slab: partial drain privatizes before next connection" =
+  let slab = Bytes.create 4096 in
+  let app = mk_app () in
+  let connA = Ax_io.Connection.create ~write_slab:slab app in
+  let connB = Ax_io.Connection.create ~write_slab:slab app in
+  let rA = "GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n" in
+  let rB = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  (* Reference bytes from a slab-less connection. *)
+  let ref_conn = Ax_io.Connection.create app in
+  Ax_io.Connection.feed ref_conn (Bytes.of_string rA) ~off:0 ~len:(String.length rA);
+  let expected = drop_date_lines (drain_all ref_conn) in
+  Ax_io.Connection.close ref_conn;
+  (* connA feeds, then drains in 37-byte chunks — each partial [read_out]
+     must privatize the unsent slab tail before connB reuses the slab. *)
+  Ax_io.Connection.feed connA (Bytes.of_string rA) ~off:0 ~len:(String.length rA);
+  let scratch = Bytes.create 37 in
+  let acc = Buffer.create 256 in
+  let interleaved = ref false in
+  while Ax_io.Connection.readable connA > 0 do
+    let n = Ax_io.Connection.read_out connA scratch ~off:0 ~len:37 in
+    Buffer.add_subbytes acc scratch 0 n;
+    if (not !interleaved) && Ax_io.Connection.readable connA > 0
+    then (
+      interleaved := true;
+      Ax_io.Connection.feed connB (Bytes.of_string rB) ~off:0 ~len:(String.length rB);
+      let b_out = drain_all connB in
+      if find_sub b_out "pong" < 0 then failwith "connB output corrupted")
+  done;
+  let got = drop_date_lines (Buffer.contents acc) in
+  Printf.printf "interleaved=%b match=%b\n" !interleaved (String.equal got expected);
+  Ax_io.Connection.close connA;
+  Ax_io.Connection.close connB;
+  [%expect {| interleaved=true match=true |}]
+;;
+
+let%expect_test "write slab: streaming body bypasses slab safely" =
+  let slab = Bytes.create 4096 in
+  let conn = Ax_io.Connection.create ~write_slab:slab (stream_app [ "s-A"; "s-B" ]) in
+  let r = "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n" in
+  Ax_io.Connection.feed conn (Bytes.of_string r) ~off:0 ~len:(String.length r);
+  let out = drain_all conn in
+  Printf.printf
+    "chunked=%b sA=%b sB=%b final=%b\n"
+    (find_sub out "chunked" >= 0)
+    (find_sub out "s-A" >= 0)
+    (find_sub out "s-B" >= 0)
+    (find_sub out "0\r\n\r\n" >= 0);
+  Ax_io.Connection.close conn;
+  [%expect {| chunked=true sA=true sB=true final=true |}]
 ;;
 
 (* ---------- e2e: real TCP server streaming SSE ---------- *)
@@ -1992,7 +2134,7 @@ let%expect_test "connection.feed steady-state allocation" =
     out_words
     dispatched;
   assert (ctrl > 0 && feed_words > 0 && out_words = 0 && dispatched);
-  [%expect {| ctrl=14 steady feed=237 read_out=0 dispatched=true |}]
+  [%expect {| ctrl=14 steady feed=240 read_out=0 dispatched=true |}]
 ;;
 
 (* Attribution for the Audit Receipt: splits the steady-state feed cost
@@ -2035,5 +2177,5 @@ let%expect_test "connection.feed allocation attribution" =
     parse_words
     handle_words
     ser_words;
-  [%expect {| attribution: parse=148 handle=33 serialize=35 |}]
+  [%expect {| attribution: parse=148 handle=33 serialize=38 |}]
 ;;

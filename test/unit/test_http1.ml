@@ -435,27 +435,39 @@ let%expect_test "response serialization structure round-trip" =
 let parity_case name mk =
   let r1 = mk () in
   let r2 = mk () in
+  let r3 = mk () in
   let buf = Bytes.create 65536 in
-  match Response_serializer.serialize r1 with
+  (* [serialized_size] is non-consuming: safe to call on a third
+     independent response before either serializer runs. *)
+  let size = Response_serializer.serialized_size r3 in
+  let s1 = Response_serializer.serialize r1 in
+  let size_note =
+    match s1 with
+    | Error _ -> if size = -1 then "size-na" else "SIZE-MISMATCH"
+    | Ok b1 -> if size = Bytes.length b1 then "size-ok" else "SIZE-MISMATCH"
+  in
+  match s1 with
   | Error e1 ->
     (match Response_serializer.serialize_into r2 ~buf ~off:0 ~len:(Bytes.length buf) with
      | Error e2 ->
        Printf.printf
-         "%s: %s\n"
+         "%s: %s %s\n"
          name
          (if Error.to_debug_string e1 = Error.to_debug_string e2
           then "error-parity"
           else "MISMATCH")
-     | Ok _ -> Printf.printf "%s: MISMATCH\n" name)
+         size_note
+     | Ok _ -> Printf.printf "%s: MISMATCH %s\n" name size_note)
   | Ok b1 ->
     (match Response_serializer.serialize_into r2 ~buf ~off:0 ~len:(Bytes.length buf) with
-     | Error _ -> Printf.printf "%s: MISMATCH\n" name
+     | Error _ -> Printf.printf "%s: MISMATCH %s\n" name size_note
      | Ok n ->
        let w2 = Bytes.sub_string buf 0 n in
        Printf.printf
-         "%s: %s\n"
+         "%s: %s %s\n"
          name
-         (if String.equal (Bytes.to_string b1) w2 then "byte-parity" else "MISMATCH"))
+         (if String.equal (Bytes.to_string b1) w2 then "byte-parity" else "MISMATCH")
+         size_note)
 ;;
 
 let%expect_test "serialize and serialize_into emit identical wire bytes" =
@@ -500,15 +512,29 @@ let%expect_test "serialize and serialize_into emit identical wire bytes" =
   parity_case "302-location" (fun () -> Response.redirect "/next");
   [%expect
     {|
-    200-fixed: byte-parity
-    200-empty: byte-parity
-    200-of-seq: error-parity
-    200-of-stream: error-parity
-    204: byte-parity
-    304-etag: byte-parity
-    101-upgrade: byte-parity
-    302-location: byte-parity
+    200-fixed: byte-parity size-ok
+    200-empty: byte-parity size-ok
+    200-of-seq: error-parity size-na
+    200-of-stream: error-parity size-na
+    204: byte-parity size-ok
+    304-etag: byte-parity size-ok
+    101-upgrade: byte-parity size-ok
+    302-location: byte-parity size-ok
     |}]
+;;
+
+(* [serialize_into]'s size check runs before the body is taken, so an
+   undersized buffer must leave the response serializable via [serialize]. *)
+let%expect_test "serialize_into undersized buffer does not consume body" =
+  let resp = Response.text "retry-me" in
+  let tiny = Bytes.create 4 in
+  (match Response_serializer.serialize_into resp ~buf:tiny ~off:0 ~len:4 with
+   | Error _ -> ()
+   | Ok _ -> print_endline "unexpected fit");
+  (match Response_serializer.serialize resp with
+   | Ok b -> Printf.printf "recovered=%d\n" (Bytes.length b)
+   | Error _ -> print_endline "MISMATCH");
+  [%expect {| recovered=87 |}]
 ;;
 
 let tiny_limits : Limits.t =
