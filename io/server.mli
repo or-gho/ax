@@ -84,7 +84,7 @@ val default_config : config
     Postcondition: [0 <= port <= 65535] ([0] requests an ephemeral
     OS-assigned port), positive byte limits, positive timeouts,
     [idle_timeout_ms >= 0] (0 disables the keep-alive idle timeout),
-    [shutdown_grace_ms >= 0], [workers >= 1],
+    [shutdown_grace_ms >= 0], [shutdown_timeout_ms >= 0], [workers >= 1],
     [ws_ping_interval_ms >= 0] (0 disables pings),
     [ws_pong_timeout_ms > 0], [max_ws_connections >= 0], and
     [max_upgraded_connections >= 0] (both 0 disables protocol upgrades —
@@ -115,9 +115,12 @@ val configure_client_socket : Unix.file_descr -> unit
     per-connection read/write deadlines.
     [shutdown] is polled each iteration; once it returns [true] the worker
     stops accepting (listener receive-shutdown + pending accepts discarded),
-    immediately closes idle connections, keeps servicing in-flight requests
-    until they finish or [shutdown_grace_ms] elapses, then closes the rest
-    and returns — no fd leaks, no unhandled exceptions.
+    immediately closes idle connections, signals the upgrade reactor to send
+    WebSocket [1001 Going Away] close frames, keeps servicing in-flight
+    requests and draining upgraded sockets until they finish or the drain
+    budget ([min shutdown_grace_ms shutdown_timeout_ms]) elapses, then
+    force-closes the rest and returns — no fd leaks, no unhandled
+    exceptions.
     [idle_timeout_ms] bounds how long a keep-alive connection may sit
     between requests (0 disables); [read_timeout_ms] still guards
     partial-request stalls (Slowloris).

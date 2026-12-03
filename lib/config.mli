@@ -22,7 +22,7 @@ val default : t
 (** Contract: asserts [0 <= port <= 65535] ([0] requests an ephemeral
     OS-assigned port), positive byte limits, positive timeouts,
     [idle_timeout_ms >= 0] (0 disables the keep-alive idle timeout),
-    [shutdown_grace_ms >= 0], [workers >= 1],
+    [shutdown_grace_ms >= 0], [shutdown_timeout_ms >= 0], [workers >= 1],
     [ws_ping_interval_ms >= 0] (0 disables pings),
     [ws_pong_timeout_ms > 0], [max_ws_connections >= 0], and
     [max_upgraded_connections >= 0] (both 0 disables upgrades) before

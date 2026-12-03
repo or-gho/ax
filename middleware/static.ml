@@ -3,10 +3,18 @@ type config =
   ; root : string
   ; index : string option
   ; cache_control : string option
+  ; max_file_bytes : int
   }
 
+let default_max_file_bytes = 16 * 1024 * 1024
+
 let default_config ~prefix ~root =
-  { prefix; root; index = Some "index.html"; cache_control = Some "public, max-age=3600" }
+  { prefix
+  ; root
+  ; index = Some "index.html"
+  ; cache_control = Some "public, max-age=3600"
+  ; max_file_bytes = default_max_file_bytes
+  }
 ;;
 
 let normalize_prefix p =
@@ -16,17 +24,66 @@ let normalize_prefix p =
   else p
 ;;
 
+(* [""] and ["/"] both mean "match every path" for [dir]. *)
+let normalize_dir_prefix = function
+  | "" | "/" -> "/"
+  | p ->
+    if String.length p > 0 && p.[0] = '/'
+    then normalize_prefix p
+    else invalid_arg "Static.dir: prefix must start with '/'"
+;;
+
 let rel_of_path prefix path =
   let plen = String.length prefix in
   if path = prefix
   then Some ""
   else if plen = 1 && prefix = "/" && String.length path > 1
   then Some (String.sub path 1 (String.length path - 1))
-  else if String.length path > plen + 1 && String.sub path 0 (plen + 1) = prefix ^ "/"
+  else if String.length path >= plen + 1 && String.sub path 0 (plen + 1) = prefix ^ "/"
   then Some (String.sub path (plen + 1) (String.length path - plen - 1))
   else None
 ;;
 
+let hex_val c =
+  if c >= '0' && c <= '9'
+  then Some (Char.code c - Char.code '0')
+  else if c >= 'a' && c <= 'f'
+  then Some (Char.code c - Char.code 'a' + 10)
+  else if c >= 'A' && c <= 'F'
+  then Some (Char.code c - Char.code 'A' + 10)
+  else None
+;;
+
+(* Percent-decodes a URL path segment string. ['+'] is literal in paths.
+   Returns [None] on a truncated or non-hex escape. *)
+let pct_decode s =
+  if not (String.contains s '%')
+  then Some s
+  else (
+    let n = String.length s in
+    let buf = Buffer.create n in
+    let i = ref 0 in
+    let bad = ref false in
+    while !i < n && not !bad do
+      if s.[!i] = '%'
+      then
+        if !i + 2 >= n
+        then bad := true
+        else (
+          match hex_val s.[!i + 1], hex_val s.[!i + 2] with
+          | Some hi, Some lo ->
+            Buffer.add_char buf (Char.chr ((hi * 16) + lo));
+            i := !i + 3
+          | _ -> bad := true)
+      else (
+        Buffer.add_char buf s.[!i];
+        incr i)
+    done;
+    if !bad then None else Some (Buffer.contents buf))
+;;
+
+(* Traversal airlock on the DECODED relative path: NUL, backslash, and any
+   "." / ".." segment are rejected before touching the filesystem. *)
 let bad_rel rel =
   String.contains rel '\x00'
   || String.contains rel '\\'
@@ -53,20 +110,23 @@ let mime_of_path path =
   | ".gif" -> "image/gif"
   | ".webp" -> "image/webp"
   | ".ico" -> "image/x-icon"
-  | ".woff2" | ".woff" -> "font/woff2"
+  | ".woff2" -> "font/woff2"
+  | ".woff" -> "font/woff"
+  | ".txt" -> "text/plain; charset=utf-8"
   | ".xml" -> "application/xml"
   | ".pdf" -> "application/pdf"
-  | ".txt" -> "text/plain; charset=utf-8"
   | ".wasm" -> "application/wasm"
   | _ -> "application/octet-stream"
 ;;
 
+(* Strong entity-tag from (size, mtime): changes to either invalidate
+   caches without leaking inode or path information. *)
 let etag_of_stat (st : Unix.stats) =
   let mt = Int64.to_int (Int64.of_float (st.st_mtime *. 1e9)) in
-  Printf.sprintf "W/\"%x-%x\"" st.st_size mt
+  Printf.sprintf "\"%x-%x\"" st.st_size mt
 ;;
 
-let weak_match etag if_none_match =
+let tag_match etag if_none_match =
   let norm s =
     let s = String.trim s in
     if String.length s >= 2 && String.sub s 0 2 = "W/"
@@ -81,18 +141,18 @@ let weak_match etag if_none_match =
     (String.split_on_char ',' if_none_match)
 ;;
 
-let text_response version status msg =
-  Ax_types.Response.make
-    ~version
-    status
-    (Ax_types.Headers.of_list_exn [ "content-type", "text/plain" ])
-    (Ax_types.Body.of_string msg)
-;;
-
-let not_modified_status =
-  match Ax_types.Status.of_int 304 with
+let status code reason =
+  match Ax_types.Status.make code reason with
   | Some s -> s
   | None -> assert false
+;;
+
+let text_response version st msg =
+  Ax_types.Response.make
+    ~version
+    st
+    (Ax_types.Headers.of_list_exn [ "content-type", "text/plain" ])
+    (Ax_types.Body.of_string msg)
 ;;
 
 let realpath path =
@@ -140,50 +200,170 @@ let resolve version canonical_root candidate index =
          | _ -> Error (text_response version Ax_types.Status.forbidden "403 Forbidden")))
 ;;
 
-let read_file path st =
-  try
-    Some
-      (In_channel.with_open_bin path (fun ic ->
-         really_input_string ic (in_channel_length ic)))
-  with
-  | _ -> None
+(* Parses a single [Range: bytes=...] header against [size]. Returns:
+   [Some (Some (start, len))] satisfiable, [Some None] unsatisfiable
+   (416), [None] absent or malformed (serve the full entity). *)
+let parse_range headers size =
+  match Ax_types.Headers.get headers "range" with
+  | None -> None
+  | Some v ->
+    let v = String.trim v in
+    let unit = "bytes=" in
+    if
+      String.length v <= String.length unit
+      || String.sub v 0 (String.length unit) <> unit
+      || String.contains v ','
+    then None
+    else (
+      let spec =
+        String.sub v (String.length unit) (String.length v - String.length unit)
+      in
+      let dash = String.index_opt spec '-' in
+      match dash with
+      | None -> None
+      | Some d ->
+        let a = String.sub spec 0 d in
+        let b = String.sub spec (d + 1) (String.length spec - d - 1) in
+        let parse s =
+          try Some (int_of_string (String.trim s)) with
+          | _ -> None
+        in
+        (match parse a, parse b with
+         | Some lo, Some hi when a <> "" && b <> "" ->
+           if lo < 0 || hi < lo || lo >= size
+           then Some None
+           else (
+             let en = min hi (size - 1) in
+             Some (Some (lo, en - lo + 1)))
+         | Some lo, None when a <> "" && b = "" ->
+           if lo < 0 || lo >= size then Some None else Some (Some (lo, size - lo))
+         | None, Some hi when a = "" && b <> "" && hi > 0 ->
+           let len = min hi size in
+           Some (Some (size - len, len))
+         | _ -> None))
 ;;
 
-let file_response version http_method req_headers path st cache_control =
-  let etag = etag_of_stat st in
-  let h0 =
-    Ax_types.Headers.of_list_exn
-      [ "content-type", mime_of_path path
-      ; "content-length", string_of_int st.st_size
-      ; "etag", etag
-      ]
-  in
+let with_cache_control cache_control h =
+  match cache_control with
+  | Some cc ->
+    (match Ax_types.Headers.add "cache-control" cc h with
+     | Ok h -> h
+     | Error _ -> h)
+  | None -> h
+;;
+
+let headers_of fields cache_control =
+  with_cache_control cache_control (Ax_types.Headers.of_list_exn fields)
+;;
+
+let base_headers path (st : Unix.stats) etag cache_control =
+  headers_of
+    [ "content-type", mime_of_path path
+    ; "content-length", string_of_int st.st_size
+    ; "etag", etag
+    ; "accept-ranges", "bytes"
+    ]
+    cache_control
+;;
+
+let read_slice path (st : Unix.stats) off len =
+  try
+    In_channel.with_open_bin path (fun ic ->
+      In_channel.seek ic (Int64.of_int off);
+      really_input_string ic len)
+  with
+  | _ -> ""
+;;
+
+let read_file path st = read_slice path st 0 st.st_size
+
+(* Emits the entity response: 304 on [If-None-Match], 206 on a satisfiable
+   single range, 416 on an unsatisfiable one, else 200 (or a headers-only
+   200 for HEAD). *)
+let not_modified_response version etag cache_control =
+  Ax_types.Response.make
+    ~version
+    (status 304 "Not Modified")
+    (headers_of [ "etag", etag; "accept-ranges", "bytes" ] cache_control)
+    Ax_types.Body.empty
+;;
+
+let unsatisfiable_response version (st : Unix.stats) =
+  Ax_types.Response.make
+    ~version
+    (status 416 "Range Not Satisfiable")
+    (Ax_types.Headers.of_list_exn
+       [ "content-range", Printf.sprintf "bytes */%d" st.st_size ])
+    Ax_types.Body.empty
+;;
+
+let partial_response
+      version
+      http_method
+      path
+      (st : Unix.stats)
+      etag
+      cache_control
+      (start, len)
+  =
   let h =
-    match cache_control with
-    | Some cc ->
-      (match Ax_types.Headers.add "cache-control" cc h0 with
-       | Ok h -> h
-       | Error _ -> h0)
-    | None -> h0
+    headers_of
+      [ "content-type", mime_of_path path
+      ; "content-length", string_of_int len
+      ; "etag", etag
+      ; "accept-ranges", "bytes"
+      ; ( "content-range"
+        , Printf.sprintf "bytes %d-%d/%d" start (start + len - 1) st.st_size )
+      ]
+      cache_control
   in
-  let not_modified =
-    match Ax_types.Headers.get req_headers "if-none-match" with
-    | Some v -> weak_match etag v
-    | None -> false
+  let body =
+    if http_method = Ax_types.Method.Head
+    then Ax_types.Body.empty
+    else Ax_types.Body.of_string (read_slice path st start len)
   in
-  if not_modified
-  then Ax_types.Response.make ~version not_modified_status h Ax_types.Body.empty
-  else if http_method = Ax_types.Method.Head
+  Ax_types.Response.make ~version (status 206 "Partial Content") h body
+;;
+
+let full_response version http_method path (st : Unix.stats) etag cache_control =
+  let h = base_headers path st etag cache_control in
+  if http_method = Ax_types.Method.Head
   then Ax_types.Response.make ~version Ax_types.Status.ok h Ax_types.Body.empty
   else (
-    match read_file path st with
-    | None -> text_response version Ax_types.Status.not_found "404 Not Found"
-    | Some contents ->
-      Ax_types.Response.make
-        ~version
-        Ax_types.Status.ok
-        h
-        (Ax_types.Body.of_string contents))
+    let contents = read_file path st in
+    Ax_types.Response.make
+      ~version
+      Ax_types.Status.ok
+      h
+      (Ax_types.Body.of_string contents))
+;;
+
+let entity_response
+      version
+      http_method
+      req_headers
+      path
+      (st : Unix.stats)
+      cache_control
+      max_file_bytes
+  =
+  if st.st_size > max_file_bytes
+  then text_response version Ax_types.Status.payload_too_large "413 Payload Too Large"
+  else (
+    let etag = etag_of_stat st in
+    let not_modified =
+      match Ax_types.Headers.get req_headers "if-none-match" with
+      | Some v -> tag_match etag v
+      | None -> false
+    in
+    if not_modified
+    then not_modified_response version etag cache_control
+    else (
+      match parse_range req_headers st.st_size with
+      | Some None -> unsatisfiable_response version st
+      | Some (Some range) ->
+        partial_response version http_method path st etag cache_control range
+      | None -> full_response version http_method path st etag cache_control))
 ;;
 
 let method_not_allowed version =
@@ -194,360 +374,113 @@ let method_not_allowed version =
     (Ax_types.Body.of_string "405 Method Not Allowed")
 ;;
 
+type outcome =
+  | NoMatch
+  | Respond of Ax_types.Response.t
+
+(* Shared request pipeline: prefix match, method gate, percent-decode,
+   traversal airlock, filesystem resolution, entity response. *)
+let respond config version http_method req_headers raw_path =
+  (* Defensive: [Target.path] carries no query, but strip one anyway. *)
+  let path =
+    match String.index_opt raw_path '?' with
+    | Some i -> String.sub raw_path 0 i
+    | None -> raw_path
+  in
+  match rel_of_path config.prefix path with
+  | None -> NoMatch
+  | Some rel ->
+    if http_method <> Ax_types.Method.Get && http_method <> Ax_types.Method.Head
+    then Respond (method_not_allowed version)
+    else (
+      match pct_decode rel with
+      | None ->
+        Respond (text_response version Ax_types.Status.bad_request "400 Bad Request")
+      | Some dec ->
+        if bad_rel dec
+        then Respond (text_response version Ax_types.Status.forbidden "403 Forbidden")
+        else (
+          let candidate =
+            if dec = "" then config.root else Filename.concat config.root dec
+          in
+          match realpath config.root with
+          | None ->
+            Respond (text_response version Ax_types.Status.not_found "404 Not Found")
+          | Some canonical_root ->
+            (match resolve version canonical_root candidate config.index with
+             | Error resp -> Respond resp
+             | Ok (f, st) ->
+               Respond
+                 (entity_response
+                    version
+                    http_method
+                    req_headers
+                    f
+                    st
+                    config.cache_control
+                    config.max_file_bytes))))
+;;
+
 let layer config =
-  let prefix = normalize_prefix config.prefix in
+  let cfg = { config with prefix = normalize_prefix config.prefix } in
   fun inner ctx ->
     let req = Ax_core.Context.request ctx in
-    let version = Ax_types.Request.version req in
     let path = Ax_types.Request.Target.path (Ax_types.Request.target req) in
-    match rel_of_path prefix path with
-    | None -> inner ctx
-    | Some rel ->
-      let http_method = Ax_types.Request.method_ req in
-      if http_method <> Ax_types.Method.Get && http_method <> Ax_types.Method.Head
-      then method_not_allowed version
-      else if bad_rel rel
-      then text_response version Ax_types.Status.bad_request "400 Bad Request"
-      else (
-        let candidate =
-          if rel = "" then config.root else Filename.concat config.root rel
-        in
-        match realpath config.root with
-        | None -> text_response version Ax_types.Status.not_found "404 Not Found"
-        | Some canonical_root ->
-          (match resolve version canonical_root candidate config.index with
-           | Error resp -> resp
-           | Ok (f, st) ->
-             file_response
-               version
-               http_method
-               (Ax_types.Request.headers req)
-               f
-               st
-               config.cache_control))
+    match
+      respond
+        cfg
+        (Ax_types.Request.version req)
+        (Ax_types.Request.method_ req)
+        (Ax_types.Request.headers req)
+        path
+    with
+    | NoMatch -> inner ctx
+    | Respond resp -> resp
 ;;
 
 let serve ~prefix ~root = layer (default_config ~prefix ~root)
 
-(* ================= dir: standalone safe static-file handler ================= *)
-
-let hex_val c =
-  if c >= '0' && c <= '9'
-  then Some (Char.code c - Char.code '0')
-  else if c >= 'a' && c <= 'f'
-  then Some (Char.code c - Char.code 'a' + 10)
-  else if c >= 'A' && c <= 'F'
-  then Some (Char.code c - Char.code 'A' + 10)
-  else None
-
-(* Percent-decodes [%XX] escapes; [None] on truncated or non-hex input. *)
-let percent_decode s =
-  let n = String.length s in
-  let buf = Buffer.create n in
-  let rec go i =
-    if i >= n
-    then Some (Buffer.contents buf)
-    else if s.[i] = '%'
-    then
-      if i + 2 < n
-      then (
-        match hex_val s.[i + 1], hex_val s.[i + 2] with
-        | Some a, Some b ->
-          Buffer.add_char buf (Char.unsafe_chr (a * 16 + b));
-          go (i + 3)
-        | _ -> None)
-      else None
-    else (
-      Buffer.add_char buf s.[i];
-      go (i + 1))
-  in
-  go 0
-;;
-
-(* [403] airlock: decoded path must not contain NUL, backslash, or any
-   [".."] segment. Checked before any filesystem access. *)
-let traversal_bad rel =
-  String.contains rel '\x00'
-  || String.contains rel '\\'
-  || List.exists (fun s -> s = "..") (String.split_on_char '/' rel)
-;;
-
-(* Relative path inside [prefix]; [None] when the request path is outside
-   the mount point (caller answers 404). *)
-let dir_rel prefix path =
-  if prefix = "" || prefix = "/"
-  then
-    if String.length path > 1
-    then Some (String.sub path 1 (String.length path - 1))
-    else Some ""
-  else rel_of_path (normalize_prefix prefix) path
-;;
-
-let status_partial =
-  match Ax_types.Status.of_int 206 with
-  | Some s -> s
-  | None -> assert false
-
-let status_range_not_satisfiable =
-  match Ax_types.Status.of_int 416 with
-  | Some s -> s
-  | None -> assert false
-
-(* Strong entity-tag derived from (mtime, size). *)
-let strong_etag (st : Unix.stats) =
-  let mt = Int64.to_int (Int64.of_float (st.st_mtime *. 1e9)) in
-  Printf.sprintf "\"%x-%x\"" st.st_size mt
-;;
-
-(* [If-None-Match] per RFC 9110 §13.1.2 weak comparison: [*], single tags,
-   and comma-separated lists with optional [W/] prefixes. *)
-let etag_matches etag if_none_match =
-  let norm s =
-    let s = String.trim s in
-    if String.length s >= 2 && String.sub s 0 2 = "W/"
-    then String.sub s 2 (String.length s - 2)
-    else s
-  in
-  let ours = norm etag in
-  List.exists
-    (fun t ->
-       let t = String.trim t in
-       t = "*" || norm t = ours)
-    (String.split_on_char ',' if_none_match)
-;;
-
-(* Parses a single [Range: bytes=...] unit. Returns:
-   - [Some (start, len)]: satisfiable byte range
-   - [None]: header absent/malformed/ignored — serve the full body
-   - [Some (-1, total)]: unsatisfiable — caller answers 416 *)
-let parse_range value total =
-  let v = String.trim value in
-  if String.length v < 6 || String.sub v 0 6 <> "bytes="
-  then None
-  else (
-    let spec = String.trim (String.sub v 6 (String.length v - 6)) in
-    if String.contains spec ','
-    then None
-    else (
-      match String.index_opt spec '-' with
-      | None -> None
-      | Some dash ->
-        let a = String.trim (String.sub spec 0 dash) in
-        let b =
-          String.trim (String.sub spec (dash + 1) (String.length spec - dash - 1))
-        in
-        let num s =
-          if s = ""
-          then None
-          else
-            try Some (int_of_string s) with
-            | _ -> None
-        in
-        match num a, num b with
-        | None, None -> None
-        | Some s, None ->
-          if s < 0 || s >= total || total <= 0
-          then Some (-1, total)
-          else Some (s, total - s)
-        | None, Some n ->
-          if n <= 0 || total <= 0
-          then Some (-1, total)
-          else
-            let len = min n total in
-            Some (total - len, len)
-        | Some s, Some e ->
-          if s < 0 || e < s || s >= total || total <= 0
-          then Some (-1, total)
-          else Some (s, min (e - s + 1) (total - s))))
-;;
-
-let headers_of_list fields =
-  match Ax_types.Headers.of_list fields with
-  | Ok h -> h
-  | Error _ -> Ax_types.Headers.empty
-
-let dir_error version status msg =
-  Ax_types.Response.make
-    ~version
-    status
-    (headers_of_list [ "content-type", "text/plain" ])
-    (Ax_types.Body.of_string msg)
-;;
-
-let dir_method_not_allowed version =
-  Ax_types.Response.make
-    ~version
-    Ax_types.Status.method_not_allowed
-    (headers_of_list [ "content-type", "text/plain"; "allow", "GET, HEAD" ])
-    (Ax_types.Body.of_string "405 Method Not Allowed")
-;;
-
-(* Reads [len] bytes of [path] starting at [start]; [None] on I/O failure. *)
-let read_range path start len =
-  try
-    let ic = open_in_bin path in
-    let r =
-      try
-        seek_in ic start;
-        Some (really_input_string ic len)
-      with
-      | _ -> None
-    in
-    close_in ic;
-    r
-  with
-  | _ -> None
-;;
-
-let dir_file_response version http_method req_headers path (st : Unix.stats) cache_control range =
-  let total = st.st_size in
-  let etag = strong_etag st in
-  let base_fields =
-    [ "content-type", mime_of_path path
-    ; "etag", etag
-    ; "accept-ranges", "bytes"
-    ]
-    @ (match cache_control with
-       | Some cc -> [ "cache-control", cc ]
-       | None -> [])
-  in
-  let not_modified =
-    match Ax_types.Headers.get req_headers "if-none-match" with
-    | Some v -> etag_matches etag v
-    | None -> false
-  in
-  if not_modified
-  then
-    Ax_types.Response.make
-      ~version
-      not_modified_status
-      (headers_of_list base_fields)
-      Ax_types.Body.empty
-  else (
-    match range with
-    | Some (-1, _) ->
-      Ax_types.Response.make
-        ~version
-        status_range_not_satisfiable
-        (headers_of_list
-           (base_fields @ [ "content-range", Printf.sprintf "bytes */%d" total ]))
-        Ax_types.Body.empty
-    | Some (start, len) ->
-      let fields =
-        base_fields
-        @ [ "content-length", string_of_int len
-          ; "content-range",
-            Printf.sprintf "bytes %d-%d/%d" start (start + len - 1) total
-          ]
-      in
-      let h = headers_of_list fields in
-      if http_method = Ax_types.Method.Head
-      then Ax_types.Response.make ~version status_partial h Ax_types.Body.empty
-      else (
-        match read_range path start len with
-        | None -> dir_error version Ax_types.Status.not_found "404 Not Found"
-        | Some chunk ->
-          Ax_types.Response.make ~version status_partial h (Ax_types.Body.of_string chunk))
-    | None ->
-      let fields = base_fields @ [ "content-length", string_of_int total ] in
-      let h = headers_of_list fields in
-      if http_method = Ax_types.Method.Head
-      then Ax_types.Response.make ~version Ax_types.Status.ok h Ax_types.Body.empty
-      else (
-        match read_range path 0 total with
-        | None -> dir_error version Ax_types.Status.not_found "404 Not Found"
-        | Some contents ->
-          Ax_types.Response.make ~version Ax_types.Status.ok h (Ax_types.Body.of_string contents)))
-;;
-
-let dir_serve_file max_file_bytes version method_ req_headers path (st : Unix.stats) cache_control =
-  if st.st_size > max_file_bytes
-  then dir_error version Ax_types.Status.payload_too_large "413 Payload Too Large"
-  else
-    let range =
-      match Ax_types.Headers.get req_headers "range" with
-      | Some v -> parse_range v st.st_size
-      | None -> None
-    in
-    dir_file_response version method_ req_headers path st cache_control range
-;;
-
-let dir_serve_index real_root max_file_bytes index version method_ req_headers (ct : string)
-    cache_control =
-  match index with
-  | None -> dir_error version Ax_types.Status.not_found "404 Not Found"
-  | Some idx ->
-    let f = Filename.concat ct idx in
-    (match realpath f with
-     | None -> dir_error version Ax_types.Status.not_found "404 Not Found"
-     | Some fc ->
-       if not (contained real_root fc)
-       then dir_error version Ax_types.Status.forbidden "403 Forbidden"
-       else (
-         match stat_or_none fc with
-         | Some st when st.st_kind = Unix.S_REG ->
-           dir_serve_file max_file_bytes version method_ req_headers fc st
-             cache_control
-         | _ -> dir_error version Ax_types.Status.not_found "404 Not Found"))
-;;
-
-let dir ?(prefix = "") ?(index = Some "index.html") ?cache_control
-    ?(max_file_bytes = 16 * 1024 * 1024) root =
-  let real_root =
-    try Unix.realpath root
-    with
-    | Unix.Unix_error _ -> invalid_arg "Static.dir: root does not exist"
-  in
-  (match stat_or_none real_root with
-   | Some st when st.st_kind = Unix.S_DIR -> ()
-   | _ -> invalid_arg "Static.dir: root is not a directory");
-  if max_file_bytes < 0 then invalid_arg "Static.dir: max_file_bytes must be >= 0";
-  let prefix =
-    if prefix <> "" && prefix <> "/" && prefix.[0] <> '/'
-    then "/" ^ prefix
-    else prefix
-  in
+(* Terminal handler variant of [serve]: non-matching paths get [404]
+   instead of passing through, so it can be mounted directly on a route. *)
+let handler_of_config config inner_fallback =
   fun ctx ->
+  let req = Ax_core.Context.request ctx in
+  let path = Ax_types.Request.Target.path (Ax_types.Request.target req) in
+  match
+    respond
+      config
+      (Ax_types.Request.version req)
+      (Ax_types.Request.method_ req)
+      (Ax_types.Request.headers req)
+      path
+  with
+  | NoMatch -> inner_fallback ctx
+  | Respond resp -> resp
+;;
+
+let dir
+      ?(prefix = "")
+      ?(index = Some "index.html")
+      ?(cache_control = "public, max-age=3600")
+      ?(max_file_bytes = default_max_file_bytes)
+      root
+  =
+  if max_file_bytes < 0 then invalid_arg "Static.dir: max_file_bytes must be >= 0";
+  (match realpath root with
+   | None -> invalid_arg "Static.dir: root does not exist"
+   | Some rr ->
+     (match stat_or_none rr with
+      | Some st when st.st_kind = Unix.S_DIR -> ()
+      | _ -> invalid_arg "Static.dir: root is not a directory"));
+  let config =
+    { prefix = normalize_dir_prefix prefix
+    ; root
+    ; index
+    ; cache_control = Some cache_control
+    ; max_file_bytes
+    }
+  in
+  handler_of_config config (fun ctx ->
     let req = Ax_core.Context.request ctx in
-    let version = Ax_types.Request.version req in
-    let raw_path = Ax_types.Request.Target.path (Ax_types.Request.target req) in
-    let path =
-      match String.index_opt raw_path '?' with
-      | Some i -> String.sub raw_path 0 i
-      | None -> raw_path
-    in
-    let method_ = Ax_types.Request.method_ req in
-    if method_ <> Ax_types.Method.Get && method_ <> Ax_types.Method.Head
-    then dir_method_not_allowed version
-    else (
-      match dir_rel prefix path with
-      | None -> dir_error version Ax_types.Status.not_found "404 Not Found"
-      | Some rel ->
-        (match percent_decode rel with
-         | None -> dir_error version Ax_types.Status.bad_request "400 Bad Request"
-         | Some dec ->
-           if traversal_bad dec
-           then dir_error version Ax_types.Status.forbidden "403 Forbidden"
-           else (
-             let candidate =
-               if dec = "" then real_root else Filename.concat real_root dec
-             in
-             (match realpath candidate with
-              | None -> dir_error version Ax_types.Status.not_found "404 Not Found"
-              | Some ct ->
-                if not (contained real_root ct)
-                then dir_error version Ax_types.Status.forbidden "403 Forbidden"
-                else (
-                  match stat_or_none ct with
-                  | None -> dir_error version Ax_types.Status.not_found "404 Not Found"
-                  | Some st ->
-                    (match st.st_kind with
-                     | Unix.S_REG ->
-                       dir_serve_file max_file_bytes version method_
-                         (Ax_types.Request.headers req) ct st cache_control
-                     | Unix.S_DIR ->
-                       dir_serve_index real_root max_file_bytes index version
-                         method_ (Ax_types.Request.headers req) ct cache_control
-                     | _ ->
-                       dir_error version Ax_types.Status.forbidden "403 Forbidden"))))))
+    text_response (Ax_types.Request.version req) Ax_types.Status.not_found "404 Not Found")
 ;;

@@ -370,13 +370,16 @@ let sweep_expired poller cfg conns =
 ;;
 
 (* Starts graceful drain: stop accepting on this worker's listener, close idle
-   connections, and arm the grace deadline for in-flight requests. *)
-let begin_drain cfg listen_fd drain_deadline poller conns =
+   connections, signal the upgrade reactor to send close frames, and arm the
+   drain deadline ([min shutdown_grace_ms shutdown_timeout_ms]) for in-flight
+   requests and upgraded sockets. *)
+let begin_drain ws cfg listen_fd drain_deadline poller conns =
   let drain_ms = min cfg.shutdown_grace_ms cfg.shutdown_timeout_ms in
   drain_deadline := Unix.gettimeofday () +. (float_of_int drain_ms /. 1000.);
   (try Unix.shutdown listen_fd Unix.SHUTDOWN_RECEIVE with
    | _ -> ());
-  close_idle poller conns
+  close_idle poller conns;
+  Ws_reactor.begin_close ws
 ;;
 
 (* One drain iteration: closes connections that went idle; returns [true] when
@@ -507,7 +510,7 @@ let worker_loop listen_fd cfg app shutdown register_poller pool =
     if (not !draining) && shutdown ()
     then (
       draining := true;
-      begin_drain cfg listen_fd drain_deadline poller conns);
+      begin_drain ws cfg listen_fd drain_deadline poller conns);
     if !draining && Hashtbl.length conns = 0 && Ws_reactor.length ws = 0
     then stop := true
     else (

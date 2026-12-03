@@ -3,47 +3,49 @@ type config =
   ; root : string
   ; index : string option
   ; cache_control : string option
+  ; max_file_bytes : int
   }
 
 (** Defaults: [index = Some "index.html"],
-    [cache_control = Some "public, max-age=3600"]. *)
+    [cache_control = Some "public, max-age=3600"],
+    [max_file_bytes = 16 MiB]. *)
 val default_config : prefix:string -> root:string -> config
 
-(** Serves [GET] and [HEAD] requests matching [prefix] from [root] with strict
-    path-traversal protection, built-in MIME detection (html, css, js, mjs,
-    json, svg, png, jpg/jpeg, gif, webp, ico, woff2, txt, wasm, fallback
-    [application/octet-stream]), weak [ETag] + [304 Not Modified] support on
-    [If-None-Match], and [Body.empty] on [HEAD]. Non-matching prefixes pass
-    through to the next handler; [POST]/[PUT]/[DELETE] under [prefix] return
-    [405 Method Not Allowed] with [Allow: GET, HEAD]. *)
+(** Serves [GET] and [HEAD] requests matching [prefix] from [root].
+
+    - Only [GET] and [HEAD] are served; other methods under [prefix]
+      return [405 Method Not Allowed] with [Allow: GET, HEAD]. Non-matching
+      prefixes pass through to the next handler.
+    - The URL path is percent-decoded (malformed [%XX] escapes return
+      [400 Bad Request]); NUL bytes, backslashes, and ["."] / [".."]
+      segments are rejected with [403 Forbidden] before any filesystem
+      access, and [Unix.realpath] of the target must stay inside
+      [Unix.realpath root] so symlinks cannot escape.
+    - Directory paths resolve to [index] (default ["index.html"]).
+    - Files larger than [max_file_bytes] return
+      [413 Payload Too Large].
+    - Responses carry [Content-Type] (built-in MIME table), a strong
+      [ETag] derived from (mtime, size), and [Accept-Ranges: bytes].
+      [If-None-Match] yields [304 Not Modified]; a single
+      [Range: bytes=start-end] yields [206 Partial Content] or
+      [416 Range Not Satisfiable]. [HEAD] returns headers only. *)
 val layer : config -> Ax_core.Middleware.t
 
 (** Convenience shorthand for [layer (default_config ~prefix ~root)]. *)
 val serve : prefix:string -> root:string -> Ax_core.Middleware.t
 
-(** Safe static file and directory handler with ETag and byte-range support.
+(** Terminal-handler variant of [serve]: requests whose path does not match
+    [prefix] (default [""] — every path) get [404 Not Found] instead of
+    passing through, so the result can be mounted directly as a route
+    handler. [index] defaults to [Some "index.html"], [cache_control] to
+    [Some "public, max-age=3600"], and [max_file_bytes] to 16 MiB.
 
-    Serve files rooted at [root] directory.
-    - Only responds to [GET] and [HEAD] requests (returns [405 Method Not
-      Allowed] with [Allow: GET, HEAD] otherwise).
-    - Percent-decodes the request path (rejecting malformed [%XX] with
-      [400 Bad Request]), rejects NUL bytes, backslashes, or [..] segments
-      with [403 Forbidden], and verifies [Unix.realpath] of the target stays
-      inside [Unix.realpath root] (blocking symlink escapes).
-    - Maps URL path relative to [prefix] (default [""]); directory paths
-      resolve to [index] (default [Some "index.html"]).
-    - Rejects files larger than [max_file_bytes] (default
-      [16 * 1024 * 1024]) with [413 Payload Too Large].
-    - Emits [Content-Type], strong [ETag] based on [(mtime, size)],
-      [Accept-Ranges: bytes], and honors [If-None-Match] ([304 Not Modified])
-      and single-range [Range: bytes=start-end] ([206 Partial Content] or
-      [416 Range Not Satisfiable]).
-    @raise Invalid_argument if [root] does not exist, is not a directory, or
-      [max_file_bytes < 0]. *)
-val dir :
-  ?prefix:string ->
-  ?index:string option ->
-  ?cache_control:string ->
-  ?max_file_bytes:int ->
-  string ->
-  Ax_core.Handler.t
+    @raise Invalid_argument if [root] does not exist, is not a directory,
+      [prefix] does not start with [\/], or [max_file_bytes < 0]. *)
+val dir
+  :  ?prefix:string
+  -> ?index:string option
+  -> ?cache_control:string
+  -> ?max_file_bytes:int
+  -> string
+  -> Ax_core.Handler.t

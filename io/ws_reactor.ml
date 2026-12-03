@@ -357,6 +357,31 @@ let sweep r now =
     r.next_dl <- !dl)
 ;;
 
+(* Graceful shutdown signal: every suspended read is resumed with [-1]
+   (the transport's orderly-stop code), continuations that re-suspend are
+   dropped, and queued output keeps flushing under POLLOUT interest until
+   [maybe_finalize] retires each entry. Entries that cannot drain are
+   force-closed by [close_all] when the drain deadline expires. *)
+let begin_close r =
+  Hashtbl.iter
+    (fun _ e ->
+       e.closing <- true;
+       (match e.pending with
+        | Some (k, _) ->
+          e.pending <- None;
+          ignore (drive r e k (-1))
+        | None -> ());
+       (* A handler that re-suspends after the shutdown signal is cut
+          off: its continuation is dropped and the entry finalized. *)
+       if e.pending <> None
+       then (
+         e.pending <- None;
+         e.finished <- true);
+       flush_out r e;
+       maybe_finalize r e)
+    r.conns
+;;
+
 (* Graceful shutdown: suspended reads are resumed with [-1] so handlers run
    their close path, queued output gets one best-effort non-blocking
    flush, then every fd is closed and its gate slot released. *)
