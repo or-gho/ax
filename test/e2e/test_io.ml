@@ -2179,3 +2179,123 @@ let%expect_test "connection.feed allocation attribution" =
     ser_words;
   [%expect {| attribution: parse=140 handle=33 serialize=23 |}]
 ;;
+
+let%expect_test "stream_bodies: pull-based request body over real socket" =
+  let app =
+    App.create ()
+    |> fun app ->
+    App.post
+      "/echo"
+      (fun ctx ->
+         let body =
+           Ax_types.Body.drain_to_string
+             ~max_bytes:50
+             (Ax_types.Request.body (Context.request ctx))
+         in
+         match body with
+         | Ok s -> Response.text s
+         | Error `Too_large ->
+           (match Status.of_int 413 with
+            | Some s413 -> Response.text ~status:s413 "too-large"
+            | None -> assert false)
+         | Error (`Stream_error m) -> Response.text m)
+      app
+  in
+  let port =
+    match Ax_io.Listener.create ~host:"127.0.0.1" ~port:0 with
+    | Ok l ->
+      let p = Ax_io.Listener.port l in
+      Ax_io.Listener.close l;
+      p
+    | Error _ -> failwith "listener probe failed"
+  in
+  let stop = Atomic.make false in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; stream_bodies = true
+    }
+  in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  let rec try_connect retry =
+    let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    match
+      try
+        Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+        true
+      with
+      | _ -> false
+    with
+    | true -> Some fd
+    | false ->
+      Unix.close fd;
+      if retry <= 0
+      then None
+      else (
+        Unix.sleepf 0.02;
+        try_connect (retry - 1))
+  in
+  let send_recv req =
+    match try_connect 250 with
+    | None -> "CONNECT-FAIL"
+    | Some fd ->
+      (try
+         ignore (Unix.write_substring fd req 0 (String.length req));
+         let resp = read_response fd in
+         Unix.close fd;
+         resp
+       with
+       | _ ->
+         (try Unix.close fd with
+          | _ -> ());
+         "IO-FAIL")
+  in
+  (* Fixed-length body, then a second keep-alive request proving the
+     drained stream leaves the socket reusable. *)
+  let fd =
+    match try_connect 250 with
+    | Some fd -> fd
+    | None -> failwith "connect failed"
+  in
+  let req1 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world" in
+  ignore (Unix.write_substring fd req1 0 (String.length req1));
+  let r1 = read_response fd in
+  let req2 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nchunk" in
+  ignore (Unix.write_substring fd req2 0 (String.length req2));
+  let r2 = read_response fd in
+  Unix.close fd;
+  (* Chunked body with extension + trailer over a fresh connection. *)
+  let r3 =
+    send_recv
+      ("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+       ^ "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: v\r\n\r\n")
+  in
+  (* Oversized declared body is rejected by the decoder mid-pull. *)
+  let r4 =
+    send_recv
+      ("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"
+       ^ String.make 100 'x')
+  in
+  Printf.printf
+    "r1=%S\nr2=%S\nr3=%S\nr4-status=%S\n"
+    (String.sub r1 0 (min 40 (String.length r1)))
+    (String.sub r2 0 (min 40 (String.length r2)))
+    (String.sub r3 0 (min 60 (String.length r3)))
+    (String.sub r4 0 (min 30 (String.length r4)));
+  Atomic.set stop true;
+  Thread.join server;
+  [%expect
+    {|
+    r1="HTTP/1.1 200 OK\r\ncontent-type: text/plai"
+    r2="HTTP/1.1 200 OK\r\ncontent-type: text/plai"
+    r3="HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nco"
+    r4-status="HTTP/1.1 413 Payload Too Large"
+    |}]
+;;

@@ -10,9 +10,19 @@ type config =
   ; tls : Tls.config option
   ; workers : int
   ; max_upgraded_connections : int
+  ; stream_bodies : bool
   }
 
 val default : config
+
+(** [true] when pull-based request body streaming is enabled: handlers
+    consume bodies incrementally via [Ax_types.Body.read_chunk] /
+    [iter_chunks] / [drain_to_string] instead of receiving a fully
+    buffered payload. Default [false] keeps the buffered fast path. *)
+val stream_bodies : config -> bool
+
+(** Returns [config] with pull-based request body streaming set to [b]. *)
+val with_stream_bodies : bool -> config -> config
 
 (** Alias for [default]; the production-safe preset (16 KiB headers,
     10 MiB bodies, 5 s read/write, 60 s keep-alive idle, 10 s shutdown

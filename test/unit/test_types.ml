@@ -493,10 +493,10 @@ let%expect_test "Body.of_stream/of_seq single-consumer take_stream" =
   let body =
     Body.of_stream (fun () ->
       match !pulls with
-      | [] -> None
+      | [] -> Ok None
       | h :: t ->
         pulls := t;
-        Some h)
+        Ok (Some h))
   in
   print_endline (string_of_bool (Body.is_stream body));
   print_endline (string_of_int (Body.length body));
@@ -511,8 +511,9 @@ let%expect_test "Body.of_stream/of_seq single-consumer take_stream" =
      let chunks =
        List.init 5 (fun _ -> pull ())
        |> List.map (function
-         | Some s -> "Some " ^ s
-         | None -> "None")
+         | Ok (Some s) -> "Some " ^ s
+         | Ok None -> "None"
+         | Error e -> "Err " ^ e)
        |> String.concat ";"
      in
      Printf.printf "chunks=%s\n" chunks;
@@ -525,7 +526,7 @@ let%expect_test "Body.of_stream/of_seq single-consumer take_stream" =
    | Ok pull ->
      print_endline
        (match pull (), pull (), pull () with
-        | Some "x", Some "yz", None -> "seq-eof-ok"
+        | Ok (Some "x"), Ok (Some "yz"), Ok None -> "seq-eof-ok"
         | _ -> "seq-bad")
    | Error _ -> print_endline "seq=unexpected");
   (match Body.take_stream Body.empty with

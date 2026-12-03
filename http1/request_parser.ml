@@ -369,3 +369,271 @@ let feed st ~buf ~off ~len =
     in
     loop ())
 ;;
+
+(* ================= streaming request bodies ================= *)
+
+type body_framing =
+  | No_body
+  | Fixed_length of int
+  | Chunked
+
+(* Chunked decoder sub-state: [C_size] reads a chunk-size line, [C_data]
+   emits payload, [C_data_cr] expects the post-data CRLF, [C_trailer]
+   skips trailer lines until the empty line, [C_done] is terminal. *)
+type cstate =
+  | C_size
+  | C_data
+  | C_data_cr
+  | C_trailer
+  | C_done
+
+type body_decoder =
+  { framing : body_framing
+  ; max_bytes : int
+  ; mutable total : int
+  ; mutable remaining : int
+  ; mutable cstate : cstate
+  ; mutable eol : int
+  ; mutable chunk_left : int
+  ; line : Buffer.t
+  ; mutable done_ : bool
+  }
+
+(* Locate the "\r\n\r\n" head terminator in [buf[lo..hi)]; -1 when absent.
+   Returns the absolute index of the first '\r'. *)
+let rec find_head_end_go buf hi i =
+  if i + 3 >= hi
+  then -1
+  else if
+    Bytes.unsafe_get buf i = '\r'
+    && Bytes.unsafe_get buf (i + 1) = '\n'
+    && Bytes.unsafe_get buf (i + 2) = '\r'
+    && Bytes.unsafe_get buf (i + 3) = '\n'
+  then i
+  else find_head_end_go buf hi (i + 1)
+;;
+
+let find_lf_from buf i stop =
+  let rec go j =
+    if j >= stop then -1 else if Bytes.unsafe_get buf j = '\n' then j else go (j + 1)
+  in
+  go i
+;;
+
+(* Parses only the request head (request line + headers) from [buf].
+   Returns [`Headers] with the body offset (relative to [off]) once the
+   "\r\n\r\n" terminator is present; body bytes are never consumed here. *)
+let parse_headers_only ?(limits = Limits.default) buf ~off ~len =
+  let stop = off + len in
+  let h = find_head_end_go buf stop off in
+  if h < 0
+  then `Need_more
+  else (
+    let q = find_lf_from buf off stop in
+    if q <= off || q >= h || Bytes.unsafe_get buf (q - 1) <> '\r'
+    then `Error (Ax_types.Error.Malformed_request { message = "malformed request line" })
+    else (
+      let line = Bytes.sub_string buf off (q - 1 - off) in
+      match parse_request_line line with
+      | Stdlib.Error e -> `Error e
+      | Stdlib.Ok (m, t, v) ->
+        let hp = Header_parser.create ~limits () in
+        let hres, _hc = Header_parser.feed hp ~buf ~off:(q + 1) ~len:(h + 4 - q - 1) in
+        (match hres with
+         | Header_parser.Error e -> `Error e
+         | Header_parser.Need_more_bytes _ ->
+           `Error (Ax_types.Error.Malformed_request { message = "incomplete headers" })
+         | Header_parser.Headers (hdrs, _hstate) ->
+           (match framing_of hdrs with
+            | Stdlib.Error e -> `Error e
+            | Stdlib.Ok fr ->
+              let req = Ax_types.Request.make m t v hdrs Ax_types.Body.empty in
+              let framing =
+                match fr with
+                | Body_reader.None -> No_body
+                | Body_reader.Content_length n -> Fixed_length n
+                | Body_reader.Chunked -> Chunked
+              in
+              `Headers (req, framing, h + 4 - off)))))
+;;
+
+let create_body_decoder ~max_bytes framing =
+  if max_bytes < 0 then invalid_arg "create_body_decoder: max_bytes must be >= 0";
+  { framing
+  ; max_bytes
+  ; total = 0
+  ; remaining =
+      (match framing with
+       | Fixed_length n -> n
+       | _ -> 0)
+  ; cstate = C_size
+  ; eol = 0
+  ; chunk_left = 0
+  ; line = Buffer.create 64
+  ; done_ =
+      (match framing with
+       | No_body -> true
+       | _ -> false)
+  }
+;;
+
+(* Reads one CRLF-terminated line into [d.line] starting at [pos].
+   Returns [`Line content newpos] when a full line was consumed,
+   [`Partial newpos] when the slice ended mid-line, or [`Bad] on a
+   missing CR before LF. *)
+let read_line d buf pos stop =
+  let j = find_lf_from buf pos stop in
+  if j < 0
+  then (
+    Buffer.add_subbytes d.line buf pos (stop - pos);
+    `Partial stop)
+  else if j = pos || Bytes.unsafe_get buf (j - 1) <> '\r'
+  then `Bad
+  else (
+    Buffer.add_subbytes d.line buf pos (j - 1 - pos);
+    let s = Buffer.contents d.line in
+    Buffer.clear d.line;
+    `Line (s, j + 1))
+;;
+
+let hex_value c =
+  if c >= '0' && c <= '9'
+  then Char.code c - Char.code '0'
+  else if c >= 'a' && c <= 'f'
+  then Char.code c - Char.code 'a' + 10
+  else if c >= 'A' && c <= 'F'
+  then Char.code c - Char.code 'A' + 10
+  else -1
+;;
+
+(* Parses a chunk-size line ("HEX[;extensions]"); [None] on malformed
+   input. Hex digits are accumulated manually so oversized sizes error
+   instead of raising. *)
+let parse_chunk_size s =
+  let semi =
+    try String.index s ';' with
+    | Not_found -> String.length s
+  in
+  let hex = String.trim (String.sub s 0 semi) in
+  let n = String.length hex in
+  if n = 0 || n > 16
+  then None
+  else (
+    let rec go acc i =
+      if i >= n
+      then Some acc
+      else (
+        let v = hex_value hex.[i] in
+        if v < 0 || acc > 0x0FFFFFFF then None else go ((acc * 16) + v) (i + 1))
+    in
+    go 0 0)
+;;
+
+(* One incremental step of the chunked state machine over
+   [buf[pos..stop)]. Returns the feed result and the new position. *)
+let rec chunked_step d buf pos stop =
+  if d.done_
+  then `Done pos, pos
+  else if pos >= stop
+  then `Need_more pos, pos
+  else (
+    match d.cstate with
+    | C_done -> `Done pos, pos
+    | C_size | C_trailer ->
+      (match read_line d buf pos stop with
+       | `Partial p -> `Need_more p, p
+       | `Bad -> `Error "malformed chunk framing", pos
+       | `Line (s, p) ->
+         if d.cstate = C_trailer
+         then
+           if s = ""
+           then (
+             d.done_ <- true;
+             d.cstate <- C_done;
+             `Done p, p)
+           else chunked_step d buf p stop
+         else (
+           match parse_chunk_size s with
+           | None -> `Error "invalid chunk size", pos
+           | Some 0 ->
+             Buffer.clear d.line;
+             d.cstate <- C_trailer;
+             chunked_step d buf p stop
+           | Some size ->
+             if d.total + size > d.max_bytes
+             then `Too_large, pos
+             else (
+               d.chunk_left <- size;
+               d.cstate <- C_data;
+               chunked_step d buf p stop)))
+    | C_data ->
+      let n = min d.chunk_left (stop - pos) in
+      if n <= 0
+      then chunked_step d buf pos stop
+      else (
+        d.total <- d.total + n;
+        d.chunk_left <- d.chunk_left - n;
+        if d.chunk_left = 0 then d.cstate <- C_data_cr;
+        `Chunk (Bytes.sub_string buf pos n, n), pos + n)
+    | C_data_cr ->
+      if d.eol = 0
+      then
+        if Bytes.unsafe_get buf pos <> '\r'
+        then `Error "malformed chunk terminator", pos
+        else (
+          d.eol <- 1;
+          chunked_step d buf (pos + 1) stop)
+      else if Bytes.unsafe_get buf pos <> '\n'
+      then `Error "malformed chunk terminator", pos
+      else (
+        d.eol <- 0;
+        d.cstate <- C_size;
+        chunked_step d buf (pos + 1) stop))
+;;
+
+let feed_body d ~buf ~off ~len
+  : [ `Chunk of string * int
+    | `Need_more of int
+    | `Done of int
+    | `Too_large
+    | `Error of string
+    ]
+  =
+  assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
+  let stop = off + len in
+  if d.done_
+  then `Done 0
+  else (
+    match d.framing with
+    | No_body -> `Done 0
+    | Fixed_length _ ->
+      if d.remaining <= 0
+      then (
+        d.done_ <- true;
+        `Done 0)
+      else if len <= 0
+      then `Need_more 0
+      else (
+        let n = min d.remaining len in
+        if d.total + n > d.max_bytes
+        then `Too_large
+        else (
+          d.total <- d.total + n;
+          d.remaining <- d.remaining - n;
+          `Chunk (Bytes.sub_string buf off n, n)))
+    | Chunked ->
+      let rec loop pos =
+        if pos >= stop
+        then `Need_more (pos - off)
+        else (
+          match chunked_step d buf pos stop with
+          | `Chunk (s, _n), p -> `Chunk (s, p - off)
+          | `Need_more _, p -> `Need_more (p - off)
+          | `Done _, p ->
+            d.done_ <- true;
+            `Done (p - off)
+          | `Too_large, _ -> `Too_large
+          | `Error m, _ -> `Error m)
+      in
+      loop off)
+;;

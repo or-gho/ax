@@ -7,10 +7,14 @@ val of_string : string -> t
     payload is already a [string]. *)
 val of_bytes : bytes -> t
 
-(** Creates a single-consumer pull-stream body. The thunk is invoked
-    repeatedly: [Some ""] yields without emitting bytes, [Some chunk]
-    (non-empty) emits one chunk, and [None] signals EOF. *)
-val of_stream : (unit -> string option) -> t
+(** {1 Pull-Based Streaming} *)
+
+(** Construct a pull-based streaming body.
+    - [pull ()] returns [Ok (Some chunk)] for the next non-empty byte chunk,
+      [Ok None] on clean EOF, or [Error reason] on framing/size/I/O failure.
+    - [content_length] is optional metadata (known for [Content-Length], [None]
+      for chunked streams). *)
+val of_stream : ?content_length:int -> (unit -> (string option, string) result) -> t
 
 (** Adapts a standard [string Seq.t] into a pull-stream body; each element
     becomes one chunk. *)
@@ -26,9 +30,32 @@ val is_stream : t -> bool
     when the stream was already consumed. *)
 val take_stream
   :  t
-  -> (unit -> string option, [ `Empty | `Already_taken | `Not_a_stream ]) result
+  -> ( unit -> (string option, string) result
+       , [ `Empty | `Already_taken | `Not_a_stream ] )
+       result
 
-(** Byte length of a fixed body; [0] for streams (unknown until drained). *)
+(** Pull the next non-empty chunk from [t].
+    - On [of_stream], invokes the underlying puller (returning [Ok None]
+      persistently once EOF or an error has been reached).
+    - On buffered bodies ([empty], [of_string], [of_bytes]), yields the
+      full payload once (if non-empty) and [Ok None] thereafter. *)
+val read_chunk : t -> (string option, string) result
+
+(** Fold/iterate over all remaining chunks of [t] in a tail-recursive loop
+    until [Ok None] or the first [Error _]. *)
+val iter_chunks : (string -> unit) -> t -> (unit, string) result
+
+(** Drain remaining chunks into a [string] up to [max_bytes].
+    Aborts immediately with [Error `Too_large] as soon as cumulative bytes
+    exceed [max_bytes] without pulling subsequent chunks.
+    @raise Invalid_argument if [max_bytes < 0]. *)
+val drain_to_string
+  :  max_bytes:int
+  -> t
+  -> (string, [ `Too_large | `Stream_error of string ]) result
+
+(** Byte length of a fixed body or the declared [content_length] of a
+    stream; [0] when unknown (chunked). *)
 val length : t -> int
 
 (** [true] only for fixed bodies with no bytes; streams report [false] since
@@ -48,7 +75,7 @@ val contents : t -> string
     Exception: empty bodies return [Some ""] on every call — [Body.empty] is
     a shared constant and is never marked consumed.
     Stream bodies return [None]: they have no buffered bytes and must be
-    consumed via [take_stream].
+    consumed via [take_stream] or [read_chunk].
     Paired airlock: callee marks the body consumed; callers must not assume
     the body remains readable after extraction or serialization. *)
 val take : t -> string option

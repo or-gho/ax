@@ -10,6 +10,7 @@ let to_io_config (valid : Config.t) =
   ; tls = valid.tls
   ; workers = valid.workers
   ; max_upgraded_connections = valid.max_upgraded_connections
+  ; stream_bodies = valid.stream_bodies
   }
 ;;
 

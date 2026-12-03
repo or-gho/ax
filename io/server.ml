@@ -10,6 +10,7 @@ type config =
   ; tls : Tls.config option
   ; workers : int
   ; max_upgraded_connections : int
+  ; stream_bodies : bool
   }
 
 let default =
@@ -24,10 +25,13 @@ let default =
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
   ; max_upgraded_connections = 256
+  ; stream_bodies = false
   }
 ;;
 
 let default_config = default
+let stream_bodies config = config.stream_bodies
+let with_stream_bodies b config = { config with stream_bodies = b }
 
 let validate config =
   if config.port < 0 || config.port > 65535
@@ -236,6 +240,38 @@ let close_conn poller conns kfd =
    responses per checkout; overflow falls back to [serialize]. *)
 let write_slab_size = 32 * 1024
 
+(* Socket refill for pull-based request bodies: reads [fd] into [rbuf] and
+   appends to the connection's input buffer. Non-blocking reads that hit
+   EAGAIN wait on [Unix.select] up to [timeout_ms]; a silent peer past the
+   deadline surfaces as [`Timeout] so the body pull fails cleanly. *)
+let body_source fd timeout_ms rbuf c =
+  fun () ->
+  let rec attempt () =
+    match
+      try Ok (Unix.read fd rbuf 0 (Bytes.length rbuf)) with
+      | e when is_would_block e -> Error `Again
+      | _ -> Error `Closed
+    with
+    | Ok 0 -> `Eof
+    | Ok n ->
+      (* [feed] during [Handling] only buffers: the pull loop drains
+           [inbuf] itself, so no re-entrant pump runs here. *)
+      Connection.feed c rbuf ~off:0 ~len:n;
+      `Ok
+    | Error `Again ->
+      (match
+         try Ok (Unix.select [ fd ] [] [] (float_of_int timeout_ms /. 1000.)) with
+         | Unix.Unix_error (Unix.EINTR, _, _) -> Error `Intr
+         | _ -> Error `Intr
+       with
+       | Ok ([], _, _) -> `Timeout
+       | Ok _ -> attempt ()
+       | Error `Intr -> attempt ())
+    | Error `Closed -> `Eof
+  in
+  attempt ()
+;;
+
 let rec accept_all poller listen_fd cfg app conns pool slab =
   match
     try Ok (Unix.accept listen_fd) with
@@ -253,16 +289,21 @@ let rec accept_all poller listen_fd cfg app conns pool slab =
       }
     in
     let now = Unix.gettimeofday () in
+    let c =
+      Connection.create
+        ~limits
+        ~upgrade_gate:pool.gate
+        ~write_slab:slab
+        ~stream_bodies:cfg.stream_bodies
+        app
+    in
+    let rbuf = Bytes.create 65536 in
+    if cfg.stream_bodies
+    then Connection.set_body_source c (body_source fd cfg.read_timeout_ms rbuf c);
     Hashtbl.replace
       conns
       (Poller.descr_of_fd fd)
-      { fd
-      ; c = Connection.create ~limits ~upgrade_gate:pool.gate ~write_slab:slab app
-      ; rbuf = Bytes.create 65536
-      ; last_read = now
-      ; last_write = now
-      ; reg_wr = false
-      };
+      { fd; c; rbuf; last_read = now; last_write = now; reg_wr = false };
     Poller.add poller fd ~id:(Poller.descr_of_fd fd) ~read:true ~write:false;
     accept_all poller listen_fd cfg app conns pool slab
 ;;

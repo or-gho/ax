@@ -32,6 +32,17 @@ type upgrade_gate =
   ; release : unit -> unit
   }
 
+(** Result of the socket-refill callback used by pull-based request body
+    streaming ([set_body_source]): [`Ok] means fresh bytes were appended to
+    the input buffer, [`Eof] a clean peer close, [`Timeout] the read
+    deadline expired, [`Error] a fatal I/O failure. *)
+type body_source_result =
+  [ `Ok
+  | `Eof
+  | `Timeout
+  | `Error of string
+  ]
+
 (** Creates a sequential request/response state machine for one connection.
     The machine owns no socket: callers shuttle bytes via [feed]/[read_out].
     Phase 1 keeps alive HTTP/1.1 connections unless [Connection: close] is
@@ -55,8 +66,16 @@ val create
   :  ?limits:Ax_http1.Limits.t
   -> ?upgrade_gate:upgrade_gate
   -> ?write_slab:bytes
+  -> ?stream_bodies:bool
   -> Ax_core.App.t
   -> t
+
+(** Installs the socket-refill callback used when [?stream_bodies] request
+    streaming is enabled: pull-based body reads drain the input buffer and
+    invoke this callback (which appends socket bytes to it) only when the
+    incremental decoder needs more wire data. No-op semantics when the
+    callback returns [`Eof]/[`Timeout]/[`Error]. *)
+val set_body_source : t -> (unit -> body_source_result) -> unit
 
 val state : t -> state
 

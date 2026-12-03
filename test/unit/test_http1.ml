@@ -486,10 +486,10 @@ let%expect_test "serialize and serialize_into emit identical wire bytes" =
       Headers.empty
       (Body.of_stream (fun () ->
          match !rest with
-         | [] -> None
+         | [] -> Ok None
          | h :: t ->
            rest := t;
-           Some h)));
+           Ok (Some h))));
   parity_case "204" (fun () ->
     Response.make Status.no_content Headers.empty (Body.of_string ""));
   parity_case "304-etag" (fun () ->
@@ -703,7 +703,7 @@ let%expect_test "encode_chunk framing invariants" =
 
 let%expect_test "serialize_stream_headers http11 vs http10 vs no-body status" =
   let mk_resp version status headers =
-    Response.make ~version status headers (Body.of_stream (fun () -> None))
+    Response.make ~version status headers (Body.of_stream (fun () -> Ok None))
   in
   let h11 =
     mk_resp
@@ -763,4 +763,211 @@ let%expect_test "fixed body with explicit Transfer-Encoding: chunked is framed" 
        (contains_sub s "2\r\nhi\r\n0\r\n\r\n")
    | Error e -> Printf.printf "error: %s\n" (Error.to_debug_string e));
   [%expect {| tail="hi\r\n0\r\n\r\n" framed=true |}]
+;;
+
+(* ---------- pull-based streaming bodies ---------- *)
+
+let%expect_test "Body.read_chunk/iter_chunks/drain_to_string" =
+  let show_chunk = function
+    | Ok (Some s) -> "Some " ^ s
+    | Ok None -> "None"
+    | Error e -> "Err " ^ e
+  in
+  let fixed = Body.of_string "hello" in
+  let f1 = show_chunk (Body.read_chunk fixed) in
+  let f2 = show_chunk (Body.read_chunk fixed) in
+  Printf.printf "fixed1=%s fixed2=%s\n" f1 f2;
+  let pulls = Queue.create () in
+  List.iter (fun s -> Queue.add s pulls) [ ""; "ab"; ""; "cd" ];
+  let stream =
+    Body.of_stream ~content_length:4 (fun () ->
+      if Queue.is_empty pulls then Ok None else Ok (Some (Queue.pop pulls)))
+  in
+  Printf.printf "len=%d is_stream=%b\n" (Body.length stream) (Body.is_stream stream);
+  let s1 = show_chunk (Body.read_chunk stream) in
+  let s2 = show_chunk (Body.read_chunk stream) in
+  let s3 = show_chunk (Body.read_chunk stream) in
+  let s4 = show_chunk (Body.read_chunk stream) in
+  Printf.printf "s1=%s s2=%s s3=%s s4=%s\n" s1 s2 s3 s4;
+  let pulls2 = Queue.create () in
+  List.iter (fun s -> Queue.add s pulls2) [ "ab"; "cd" ];
+  let it_stream =
+    Body.of_stream (fun () ->
+      if Queue.is_empty pulls2 then Ok None else Ok (Some (Queue.pop pulls2)))
+  in
+  (match Body.iter_chunks (fun s -> Printf.printf "chunk=%s;" s) it_stream with
+   | Ok () -> print_newline ()
+   | Error e -> Printf.printf "iter-err=%s\n" e);
+  let drain = Body.of_string "abcdef" in
+  (match Body.drain_to_string ~max_bytes:6 drain with
+   | Ok s -> Printf.printf "drain-ok=%S\n" s
+   | Error _ -> print_endline "drain-err");
+  let drain2 = Body.of_string "abcdef" in
+  (match Body.drain_to_string ~max_bytes:5 drain2 with
+   | Ok _ -> print_endline "drain2-ok"
+   | Error `Too_large -> print_endline "drain2=Too_large"
+   | Error (`Stream_error _) -> print_endline "drain2=streamerr");
+  [%expect
+    {|
+    fixed1=Some hello fixed2=None
+    len=4 is_stream=true
+    s1=Some ab s2=Some cd s3=None s4=None
+    chunk=ab;chunk=cd;
+    drain-ok="abcdef"
+    drain2=Too_large
+    |}]
+;;
+
+let%expect_test "parse_headers_only + feed_body fixed and chunked" =
+  let head = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\n" in
+  let wire = head ^ "hello world" in
+  let buf = Bytes.of_string wire in
+  (match Request_parser.parse_headers_only buf ~off:0 ~len:(Bytes.length buf) with
+   | `Need_more -> print_endline "need-more"
+   | `Error e -> Printf.printf "err=%s\n" (Error.to_debug_string e)
+   | `Headers (req, fr, off) ->
+     Printf.printf
+       "framing=%s off=%d method=%s\n"
+       (match fr with
+        | Request_parser.No_body -> "none"
+        | Request_parser.Fixed_length n -> "fixed " ^ string_of_int n
+        | Request_parser.Chunked -> "chunked")
+       off
+       (Method.to_string (Request.method_ req));
+     let dec = Request_parser.create_body_decoder ~max_bytes:100 fr in
+     let rec pull acc =
+       match Request_parser.feed_body dec ~buf ~off ~len:(Bytes.length buf - off) with
+       | `Chunk (s, consumed) -> pull (acc ^ s)
+       | `Need_more consumed -> pull (acc ^ "<nm>")
+       | `Done consumed -> Printf.printf "done acc=%S consumed=%d\n" acc consumed
+       | `Too_large -> print_endline "too-large"
+       | `Error m -> Printf.printf "dec-err=%s\n" m
+     in
+     pull "");
+  let chead = "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" in
+  let cwire =
+    chead
+    ^ "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: v\r\n\r\nGET /n HTTP/1.1\r\n\r\n"
+  in
+  let cbuf = Bytes.of_string cwire in
+  (match Request_parser.parse_headers_only cbuf ~off:0 ~len:(Bytes.length cbuf) with
+   | `Need_more -> print_endline "c-need-more"
+   | `Error e -> Printf.printf "c-err=%s\n" (Error.to_debug_string e)
+   | `Headers (_req, fr, off) ->
+     Printf.printf
+       "cframing=%s coff=%d\n"
+       (match fr with
+        | Request_parser.Chunked -> "chunked"
+        | _ -> "other")
+       off;
+     let dec = Request_parser.create_body_decoder ~max_bytes:100 fr in
+     let rec pull2 acc pos =
+       match
+         Request_parser.feed_body dec ~buf:cbuf ~off:pos ~len:(Bytes.length cbuf - pos)
+       with
+       | `Chunk (s, consumed) -> pull2 (acc ^ s) (pos + consumed)
+       | `Need_more consumed -> pull2 (acc ^ "<nm>") (pos + consumed)
+       | `Done consumed ->
+         Printf.printf
+           "cdone acc=%S consumed=%d next=%S\n"
+           acc
+           consumed
+           (String.sub cwire (pos + consumed) 14)
+       | `Too_large -> print_endline "c-too-large"
+       | `Error m -> Printf.printf "c-dec-err=%s\n" m
+     in
+     pull2 "" off);
+  let bad = Bytes.of_string (chead ^ "zz\r\n") in
+  (match
+     let dec =
+       match Request_parser.parse_headers_only bad ~off:0 ~len:(Bytes.length bad) with
+       | `Headers (_r, fr, off) ->
+         Some (Request_parser.create_body_decoder ~max_bytes:100 fr, off)
+       | _ -> None
+     in
+     match dec with
+     | Some (d, off) ->
+       Request_parser.feed_body d ~buf:bad ~off ~len:(Bytes.length bad - off)
+     | None -> `Error "no-headers"
+   with
+   | `Error m -> Printf.printf "badhex=%s\n" m
+   | _ -> print_endline "badhex=unexpected");
+  [%expect
+    {|
+    framing=fixed 11 off=50 method=POST
+    done acc="hello world" consumed=0
+    cframing=chunked coff=58
+    cdone acc="hello world" consumed=15 next="GET /n HTTP/1."
+    badhex=invalid chunk size
+    |}]
+;;
+
+let%expect_test "feed_body max_bytes overflow" =
+  let head = "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n" in
+  let buf = Bytes.of_string (head ^ "0123456789") in
+  (match Request_parser.parse_headers_only buf ~off:0 ~len:(Bytes.length buf) with
+   | `Headers (_r, fr, off) ->
+     let dec = Request_parser.create_body_decoder ~max_bytes:4 fr in
+     let rec go pos =
+       match Request_parser.feed_body dec ~buf ~off:pos ~len:(Bytes.length buf - pos) with
+       | `Chunk (s, c) ->
+         Printf.printf "chunk=%S c=%d\n" s c;
+         go (pos + c)
+       | `Need_more c -> go (pos + c)
+       | `Done c -> Printf.printf "done c=%d\n" c
+       | `Too_large -> print_endline "overflow=Too_large"
+       | `Error m -> Printf.printf "err=%s\n" m
+     in
+     go off
+   | _ -> print_endline "no-headers");
+  [%expect
+    {|
+    overflow=Too_large
+    |}]
+;;
+
+(* ---------- pull-stream round-trip property ---------- *)
+
+let gen_bounded_payload =
+  QCheck.map
+    (fun a ->
+       let n = min 2048 (Array.length a) in
+       String.init n (fun i -> a.(i)))
+    (QCheck.array QCheck.char)
+;;
+
+let rec split_sizes pos sizes payload acc =
+  let n = String.length payload in
+  if pos >= n
+  then List.rev acc
+  else (
+    match sizes with
+    | [] -> split_sizes pos [ 64 ] payload acc
+    | sz :: rest ->
+      let take = min sz (n - pos) in
+      split_sizes (pos + take) rest payload (String.sub payload pos take :: acc))
+;;
+
+let stream_of_chunks chunks =
+  let remaining = ref chunks in
+  Body.of_stream (fun () ->
+    match !remaining with
+    | [] -> Ok None
+    | c :: rest ->
+      remaining := rest;
+      Ok (Some c))
+;;
+
+let%expect_test "stream drain round-trips arbitrary chunked payloads" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"stream drain round-trip"
+       ~count:200
+       (QCheck.pair gen_bounded_payload (QCheck.list (QCheck.int_range 1 64)))
+       (fun (payload, sizes) ->
+          let chunks = split_sizes 0 sizes payload [] in
+          match Body.drain_to_string ~max_bytes:4096 (stream_of_chunks chunks) with
+          | Ok s -> s = payload
+          | Error _ -> false));
+  [%expect {| |}]
 ;;
