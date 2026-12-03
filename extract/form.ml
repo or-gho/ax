@@ -4,12 +4,7 @@ let media_type headers =
   match Ax_types.Headers.get headers "content-type" with
   | None -> None
   | Some ct ->
-    let base =
-      match String.index_opt ct ';' with
-      | Some i -> String.sub ct 0 i
-      | None -> ct
-    in
-    Some (String.lowercase_ascii (String.trim base))
+    Some (String.lowercase_ascii (String.trim (Internal.strip_media_params ct)))
 ;;
 
 let check_content_type ctx =

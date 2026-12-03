@@ -42,8 +42,9 @@ Arrows mean "depends on":
 - `extract/` → `core/`, `types/`
 - `middleware/` → `core/`, `types/`
 - `http1/` → `types/`
+- `ws/` → `types/`
 - `io/` → `http1/`, `core/`, `types/`
-- `lib/` (`ax`) → `io/`, `core/`, `router/`, `middleware/`, `extract/`, `types/`
+- `lib/` (`ax`) → `io/`, `core/`, `router/`, `middleware/`, `extract/`, `types/`, `ws/`
 
 ### Shared Boundary Types
 
@@ -86,6 +87,7 @@ A box has "descended" once its Children section is filled in. Each child then ge
 | `ax-compress` (optional) | ✅ Complete | Deflate response compression (`camlzip`); isolated so core `ax` stays dependency-free |
 | `ax-yojson` (optional) | ✅ Complete | `Yojson` body extractor + `Response.json`; `Yojson.Safe.t` never appears in core `ax` |
 | `ax-crypto` (optional) | ✅ Complete | HMAC-SHA256 signed cookies, `Ax_crypto.Session` stateless signed-cookie sessions, double-submit CSRF middleware |
+| `ws/` | ✅ Complete | RFC 6455 WebSocket: pure-OCaml SHA-1/Base64 handshake, incremental masked-frame decoder with fragmentation + UTF-8 validation, `Ax.Ws.upgrade` route helper, `101` upgrade handoff through `Io.Server` (Poller→dedicated domain, capped by `max_upgraded_connections`) |
 | `ax-tls` (optional) | ✅ Complete | TLS termination (`tls`/`x509`/`tls.unix`) outside the core dependency cone |
 | `bench/` | ✅ Complete | Dependency-free harness (`Unix.gettimeofday` + `Gc.quick_stat`): router/http1/pipeline/TCP benchmarks with ops/sec, ns/op, and words/op for OxCaml comparison — `dune build @bench` |
 | `TLA+` spec | ✅ Complete | `spec/connection.tla` models `Ax_io.Connection` states, keep-alive pipelining, buffer bounds, timeouts, and shutdown; TLC-verified invariants + `EventuallyCloses` liveness — 203 distinct states, 0 errors (`spec/connection.cfg`) |

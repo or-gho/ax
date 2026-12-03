@@ -38,6 +38,10 @@ let[@inline] [@zero_alloc] put_body w body =
     true
   end
 
+let status_allows_body resp =
+  let code = Ax_types.Status.code (Ax_types.Response.status resp) in
+  not ((code >= 100 && code < 200) || code = 204 || code = 304)
+
 (* Emits status line, headers, optional Content-Length, blank line, and body
    in wire order. Returns [false] on the first write that would exceed
    [w.limit]; partial output is allowed because callers only inspect the
@@ -72,8 +76,10 @@ let emit resp body w =
       true headers
   in
   headers_ok
-  && ((has_cl || has_te)
-      || (put_str w "content-length: " && put_uint w body_len && put_str w "\r\n"))
+  && ((has_cl || has_te || not (status_allows_body resp))
+      || (put_str w "content-length: "
+          && put_uint w body_len
+          && put_str w "\r\n"))
   && put_str w "\r\n"
   && put_body w body
 
@@ -224,7 +230,8 @@ let prepare resp =
       let has_cl = st land 2 <> 0 in
       let has_te = st land 1 <> 0 in
       let hlen = st lsr 2 in
-      let inject_cl = (not has_cl) && not has_te in
+      (* 1xx/204/304 forbid a body: never inject Content-Length there. *)
+      let inject_cl = (not has_cl) && (not has_te) && status_allows_body resp in
       let body_len = String.length body in
       let wire = wire_body has_te headers body in
       let head_len = head_length resp hlen inject_cl body_len in
@@ -304,10 +311,6 @@ let serialize_into resp ~buf ~off ~len =
        | None ->
          Error (Ax_types.Error.Internal { message = "response body already consumed" }))
     else Error (Ax_types.Error.Internal { message = "serialize_into buffer too small" })
-
-let status_allows_body resp =
-  let code = Ax_types.Status.code (Ax_types.Response.status resp) in
-  not ((code >= 100 && code < 200) || code = 204 || code = 304)
 
 let serialize_stream_headers resp =
   let headers = Ax_types.Response.headers resp in

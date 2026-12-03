@@ -4,7 +4,8 @@
  (libraries ax_types ax_http1 ax_core unix)
  (foreign_stubs
   (language c)
-  (names poll_stub writev_stubs)))
+  (names poller_stubs writev_stubs))
+ (ocamlopt_flags (:standard -zero-alloc-check default)))
 
 (mdx
  (files README.md)

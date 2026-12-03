@@ -9,6 +9,7 @@ type config =
   ; shutdown_grace_ms : int
   ; tls : Tls.config option
   ; workers : int
+  ; max_upgraded_connections : int
   }
 
 val default : config
@@ -22,7 +23,12 @@ val default_config : config
     Postcondition: [0 <= port <= 65535] ([0] requests an ephemeral
     OS-assigned port), positive byte limits, positive timeouts,
     [idle_timeout_ms >= 0] (0 disables the keep-alive idle timeout),
-    [shutdown_grace_ms >= 0], [workers >= 1]. *)
+    [shutdown_grace_ms >= 0], [workers >= 1], and
+    [max_upgraded_connections >= 0] (0 disables protocol upgrades —
+    every [101] response is refused with 503). Responses carrying an
+    upgrade handler are flushed, then the fd leaves the Poller and runs
+    in a dedicated Domain bounded by this cap; excess upgrades receive
+    503 instead of 101. *)
 val validate : config -> (config, string) result
 
 (** Spawns [n] worker domains that each run [f], joins them all, and
@@ -40,7 +46,8 @@ val configure_client_socket : Unix.file_descr -> unit
     listener sockets via SO_REUSEPORT, spawns one long-lived worker Domain
     per listener, and passes [Ax_core.App.handle app] as the sole request
     callback. Each worker multiplexes its listener plus active connections
-    through [Unix.poll], enforcing per-connection read/write deadlines.
+    through [Poller] (epoll/kqueue/poll readiness multiplexer), enforcing
+    per-connection read/write deadlines.
     [shutdown] is polled each iteration; once it returns [true] the worker
     stops accepting (listener receive-shutdown + pending accepts discarded),
     immediately closes idle connections, keeps servicing in-flight requests

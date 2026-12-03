@@ -3,6 +3,22 @@
 
 type t
 
+(** Raw bidirectional byte transport handed to an upgrade handler after
+    the [101 Switching Protocols] response has been fully flushed.
+
+    [read buf off len] blocks until at least one byte is available and
+    returns the count copied into [buf[off..off+n)]; it returns [0] on
+    EOF and [-1] when the transport requests a graceful shutdown (the
+    handler should run its close handshake and return). [write s]
+    transmits [s] in full and may raise on a dead connection. [close]
+    releases the underlying descriptor; it is called exactly once by the
+    upgrade runner after the handler returns or raises. *)
+type upgrade_transport =
+  { read : bytes -> int -> int -> int
+  ; write : string -> unit
+  ; close : unit -> unit
+  }
+
 (** [version] defaults to [Version.Http11]. *)
 val make : ?version:Version.t -> Status.t -> Headers.t -> Body.t -> t
 
@@ -61,6 +77,16 @@ val with_cookie : Cookie.t -> t -> t
 
 (** Convenience for [with_cookie (Cookie.clearing ?path ?domain name) t]. *)
 val clear_cookie : ?path:string -> ?domain:string -> string -> t -> t
+
+(** Attaches a protocol-upgrade handler (e.g. WebSocket) to the response.
+    Wire-agnostic: [core] and [http1`] serialize the response normally;
+    the transport layer ([io`]) invokes the handler with an
+    [upgrade_transport] once the response bytes are flushed, then owns
+    the connection outside the HTTP/1.1 state machine. *)
+val with_upgrade : (upgrade_transport -> unit) -> t -> t
+
+(** [Some fn] when the response carries an upgrade handler. *)
+val upgrade_handler : t -> (upgrade_transport -> unit) option
 
 val pp : Format.formatter -> t -> unit
 val to_debug_string : t -> string

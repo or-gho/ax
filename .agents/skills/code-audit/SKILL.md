@@ -14,11 +14,19 @@ Run this audit on every box before marking it complete and before starting the n
 - **SIMPLIFY** — `.mli` self-sufficiency: a reviewer must be able to understand every contract and invariant from the `.mli` alone, without reading the `.ml`.
 
 ## 2. Idiomatic OCaml & Anti-Bloat Rules
-- **SIMPLIFY** — Prefer `Option`/`Result` combinators (`Option.map`, `Result.bind`, `let*`, `let+`) over nested `match` pyramids.
-- **SIMPLIFY** — Use `Stdlib` (`String`, `Bytes`, `List`, `Seq`, `Buffer`, `Format`) instead of hand-rolled loops.
-- **SIMPLIFY** — Keep functions short (< 40 lines, <= 3 indentation levels); split or simplify when exceeded.
+
+- **SIMPLIFY** — Prefer `Option`/`Result` combinators (`Option.map`, `Result.bind`, `let*`, `let+`) when they improve clarity. Explicit pattern matching is equally valid when it makes control flow clearer.
+- **SIMPLIFY** — Prefer `Stdlib` (`String`, `Bytes`, `List`, `Seq`, `Buffer`, `Format`) over unnecessary hand-written abstractions. Explicit loops are valid, especially in measured hot paths where they improve allocation or performance.
+- **GUIDELINE** — Prefer functions under 40 lines, but this is not a hard limit. Keep cohesive algorithms together when splitting them would introduce unnecessary helpers, indirection, state plumbing, or obscure control flow. Do not split functions merely to satisfy a line count.
 - **BLOCKER** — Zero dead code, unused helpers, or no-op stubs.
-- **NIT** — Comments explain *why* and invariants, never *what* the syntax already says.
+- **NIT** — Comments explain why and invariants, never what the syntax already says.
+
+## 2.1 Structural & Performance Preservation
+
+- **BLOCKER** — Preserve the existing box boundaries, module ownership, and dependency direction unless the task explicitly requires changing them.
+- **BLOCKER** — Do not restructure measured hot paths solely for stylistic compliance. Avoid unnecessary helper extraction, closure creation, intermediate data structures, and abstraction layers.
+- **REQUIRE** — When changing a measured hot path, compare before/after allocation and benchmark results under equivalent conditions. Investigate regressions rather than accepting them as stylistic trade-offs.
+- **GUIDELINE** — Prefer the smallest change that satisfies the box contract. Do not reorganize unrelated code or repeatedly move logic between modules during an implementation task.
 
 ## 3. OxCaml Readability Gate
 - **BLOCKER** — No unboxed OxCaml layouts (`int16#`, `int#`, `char#`, `#{...}` records, `@ local` annotations) may appear in public signatures: `lib/ax.mli`, `lib/ax.ml`, or any `.mli` that ships in the `ax` package API surface. Unboxed layouts stay inside `.ml` files behind abstract types (see `.agents/skills/oxcaml-idioms/SKILL.md` §2.1).

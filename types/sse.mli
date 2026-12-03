@@ -24,3 +24,8 @@ val event :
 
 val format : event -> string
 (** Formats [event] into a valid SSE frame ending with ["\n\n"]. *)
+
+(** Constructor-style debug rendering for snapshot tests. *)
+val to_debug_string : event -> string
+
+val pp : Format.formatter -> event -> unit

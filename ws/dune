@@ -1,0 +1,9 @@
+(library
+ (name ax_ws)
+ (public_name ax.ws)
+ (libraries ax_types)
+ (ocamlopt_flags (:standard -zero-alloc-check default)))
+
+(mdx
+ (files README.md)
+ (libraries ax ax_types ax_core ax_ws))

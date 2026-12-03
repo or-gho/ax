@@ -9,6 +9,7 @@ let to_io_config (valid : Config.t) =
   ; shutdown_grace_ms = valid.shutdown_grace_ms
   ; tls = valid.tls
   ; workers = valid.workers
+  ; max_upgraded_connections = valid.max_upgraded_connections
   }
 ;;
 

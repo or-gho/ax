@@ -99,13 +99,13 @@ let () =
 ## Decisions
 - `core/` exposes exactly one direct-style entry point, `Request -> Response`; `io/` owns the event loop and installs the effect handler that suspends and resumes handlers.
 - `io/` drives one incremental parse entry and one serialize entry from `http1/`; it passes bytes and parser results through without making HTTP-semantic decisions.
-- `Ax_io.Server.serve` runs a fixed N-domain worker pool (`config.workers`, default `Domain.recommended_domain_count`): each worker binds its own non-blocking listener socket via `SO_REUSEPORT`/`SO_REUSEADDR` and multiplexes listener + active connections through `poll(2)` (C stub in `poll_stub.c`, since OCaml's `Unix` exposes no `poll`), eliminating `Unix.select`'s FD ceiling.
-- Per-connection `read_timeout_ms`/`write_timeout_ms` are enforced as deadlines in the poll loop; `?shutdown:(unit -> bool)` stops accepts, closes connections through `Connection.Closed` (no fd leaks), and joins all worker domains before `serve` returns `Ok`.
+- `Ax_io.Server.serve` runs a fixed N-domain worker pool (`config.workers`, default `Domain.recommended_domain_count`): each worker binds its own non-blocking listener socket via `SO_REUSEPORT`/`SO_REUSEADDR` and multiplexes listener + active connections through `Ax_io.Poller` (C stubs in `poller_stubs.c`: epoll on Linux, kqueue on macOS/BSD, `poll(2)` fallback; selectable via `AX_POLLER`), eliminating `Unix.select`'s FD ceiling and the per-tick fd-array rebuild of the old `poll` loop.
+- Per-connection `read_timeout_ms`/`write_timeout_ms` are enforced as deadlines in the `Poller.wait` loop; `?shutdown:(unit -> bool)` stops accepts, closes connections through `Connection.Closed` (no fd leaks), and joins all worker domains before `serve` returns `Ok`.
 
 ## Open questions
 - What are the exact signatures and error outcomes of the single parse entry, serialize entry, and core entry point? Their parent specs identify the boundaries but do not define these details.
 - Is pipelining supported after Phase 1, and what ordering/backpressure rules would it require?
-- ~~Which runtime/socket readiness mechanism~~ Resolved: `poll(2)` per worker domain via `poll_stub.c`; shutdown is the `?shutdown` flag polled each iteration (max ~250 ms latency).
+- ~~Which runtime/socket readiness mechanism~~ Resolved: `Ax_io.Poller` per worker domain (epoll/kqueue/poll, level-triggered, zero-alloc event buffer); shutdown is the `?shutdown` flag checked each iteration plus a cross-domain `Poller.wakeup` that interrupts a blocked `wait` immediately.
 - Which timeout categories and defaults are configurable, and what shared error represents timeout?
 - What listener socket options are required, and how are accept failures retried or surfaced?
 - What buffer sizes, growth/pooling strategy, and backpressure contract are used?
@@ -126,7 +126,7 @@ machine without `io/` knowing about it:
   Cancellation via `Eio.Fiber` instead of the `?shutdown` flag.
 - **Miou / Picos**: identical shape — their `IO.timeout`/deadline APIs map
   directly onto `last_read`/`last_write` deadline checks already enforced
-  in the `poll(2)` worker loop.
+  in the `Poller` worker loop.
 
 A future `ax-eio` package would only need to depend on `ax` + `eio` and
 reuse `Ax_io.Connection` verbatim; core `ax.opam` stays dependency-free either

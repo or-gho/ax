@@ -64,4 +64,7 @@ val to_set_cookie_header : t -> string
     Paired airlock: callee asserts the wire-safety invariant; caller
     ([Response.with_cookie]) asserts a [set-cookie] header was appended. *)
 
+(** Constructor-style debug rendering for snapshot tests. *)
+val to_debug_string : t -> string
+
 val pp : Format.formatter -> t -> unit

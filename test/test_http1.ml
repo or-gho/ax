@@ -376,7 +376,13 @@ let response_wire_ok (resp, body_str) =
       String.length bodywire = String.length body_str
       && lines_ok lines
       && status_line
-      && contains_sub head ("content-length: " ^ string_of_int (String.length body_str))
+      && (let code = Status.code (Response.status resp) in
+          let allows_body =
+            not ((code >= 100 && code < 200) || code = 204 || code = 304)
+          in
+          not allows_body
+          || contains_sub head
+               ("content-length: " ^ string_of_int (String.length body_str)))
     | None -> false
 
 let%expect_test "response serialization structure round-trip" =
@@ -517,6 +523,59 @@ let%expect_test "zero-alloc hot path" =
     headers.mem_hit.minor_words=0 headers.mem_miss.minor_words=0
     target.path.minor_words=3 path=/users/42
     serialize_into.minor_words=13 wrote=78
+    |}]
+
+(* Both serialization paths must emit byte-identical output, including the
+   1xx/204/304 no-body framing rules (no injected Content-Length) and
+   explicit Content-Length / Transfer-Encoding precedence. Each call gets a
+   fresh response because both paths consume the fixed body via [Body.take]. *)
+let%expect_test "serialize / serialize_into byte parity" =
+  let st s = match Status.of_int s with Some t -> t | None -> assert false in
+  let hdrs l =
+    match Headers.of_list l with Ok h -> h | Error _ -> assert false
+  in
+  let cases =
+    [ (Status.ok, Headers.empty, "hello")
+    ; (Status.no_content, Headers.empty, "hello")
+    ; (st 304, Headers.empty, "hello")
+    ; (st 101, Headers.empty, "")
+    ; (Status.ok, hdrs [ "content-length", "999" ], "hello")
+    ; (Status.ok, hdrs [ "transfer-encoding", "chunked" ], "hello")
+    ; (Status.ok, Headers.empty, "")
+    ; (Status.found, Headers.empty, "body")
+    ]
+  in
+  let buf = Bytes.create 4096 in
+  let outcome status headers body =
+    let mk () =
+      Response.make ~version:Version.Http11 status headers
+        (Body.of_bytes body)
+    in
+    match Response_serializer.serialize (mk ()) with
+    | Error _ -> "serialize-error"
+    | Ok whole -> (
+      match Response_serializer.serialize_into (mk ()) ~buf ~off:0 ~len:4096 with
+      | Error _ -> "into-error"
+      | Ok n ->
+        if n = Bytes.length whole
+           && Bytes.sub_string buf 0 n = Bytes.to_string whole
+        then "ok"
+        else "DIFF")
+  in
+  List.iter
+    (fun (s, h, b) ->
+      Printf.printf "%d len=%d -> %s\n" (Status.code s) (String.length b)
+        (outcome s h b))
+    cases;
+  [%expect {|
+    200 len=5 -> ok
+    204 len=5 -> ok
+    304 len=5 -> ok
+    101 len=0 -> ok
+    200 len=5 -> ok
+    200 len=5 -> ok
+    200 len=0 -> ok
+    302 len=4 -> ok
     |}]
 
 (* ---------- chunked streaming ---------- *)

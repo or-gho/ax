@@ -9,6 +9,7 @@ type t =
   ; shutdown_grace_ms : int
   ; tls : Ax_io.Tls.config option
   ; workers : int
+  ; max_upgraded_connections : int
   }
 
 let default =
@@ -22,6 +23,7 @@ let default =
   ; shutdown_grace_ms = 10000
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
+  ; max_upgraded_connections = 256
   }
 ;;
 
@@ -42,5 +44,7 @@ let validate config =
   then Error "shutdown_grace_ms must be >= 0"
   else if config.workers < 1
   then Error "workers must be >= 1"
+  else if config.max_upgraded_connections < 0
+  then Error "max_upgraded_connections must be >= 0"
   else Ok config
 ;;

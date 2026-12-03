@@ -104,6 +104,14 @@ let parse_pairs ~source ~sep ~plus_as_space ~trim ~skip_empty raw =
   | None -> Ok (List.rev !acc)
 ;;
 
+(* Strips ";param=value" suffixes from a Content-Type header value,
+   leaving the media type (still untrimmed/un-cased). *)
+let strip_media_params s =
+  match String.index_opt s ';' with
+  | Some i -> String.sub s 0 i
+  | None -> s
+;;
+
 let parse_int ~source name raw =
   match
     try Ok (int_of_string raw) with
