@@ -134,7 +134,7 @@ let redirect ?status location =
     | None -> Status.found
   in
   assert (Status.code s >= 300 && Status.code s <= 399);
-  with_header "location" location (make s Headers.empty Body.empty)
+  with_header "location" location (make s Headers.empty (Body.of_string ""))
 ;;
 
 let to_debug_string t =

@@ -1,5 +1,5 @@
 (library
- (name test_ax)
+ (name test_ax_unit)
  (inline_tests)
  (preprocess
   (pps ppx_expect))

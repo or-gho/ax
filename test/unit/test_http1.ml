@@ -407,10 +407,17 @@ let response_wire_ok (resp, body_str) =
            && String.for_all (fun c -> c >= '0' && c <= '9') (String.sub l 9 3)
          | [] -> false
        in
+       (* Response_serializer suppresses Content-Length on 1xx/204/304
+          (status_allows_body); the property must mirror that policy. *)
+       let code = Status.code (Response.status resp) in
+       let cl_expected = not ((code >= 100 && code < 200) || code = 204 || code = 304) in
        String.length bodywire = String.length body_str
        && lines_ok lines
        && status_line
-       && contains_sub head ("content-length: " ^ string_of_int (String.length body_str))
+       &&
+       if cl_expected
+       then contains_sub head ("content-length: " ^ string_of_int (String.length body_str))
+       else not (contains_sub head "content-length: ")
      | None -> false)
 ;;
 
@@ -418,6 +425,90 @@ let%expect_test "response serialization structure round-trip" =
   QCheck.Test.check_exn
     (QCheck.Test.make ~name:"response wire structure" gen_response response_wire_ok);
   [%expect {| |}]
+;;
+
+(* ---------- serialize / serialize_into byte parity ---------- *)
+
+(* [Body.t] is consumable, so each case builds two independent responses;
+   parity is judged on identical wire bytes (or identical errors for
+   stream bodies, which [prepare] rejects before framing). *)
+let parity_case name mk =
+  let r1 = mk () in
+  let r2 = mk () in
+  let buf = Bytes.create 65536 in
+  match Response_serializer.serialize r1 with
+  | Error e1 ->
+    (match Response_serializer.serialize_into r2 ~buf ~off:0 ~len:(Bytes.length buf) with
+     | Error e2 ->
+       Printf.printf
+         "%s: %s\n"
+         name
+         (if Error.to_debug_string e1 = Error.to_debug_string e2
+          then "error-parity"
+          else "MISMATCH")
+     | Ok _ -> Printf.printf "%s: MISMATCH\n" name)
+  | Ok b1 ->
+    (match Response_serializer.serialize_into r2 ~buf ~off:0 ~len:(Bytes.length buf) with
+     | Error _ -> Printf.printf "%s: MISMATCH\n" name
+     | Ok n ->
+       let w2 = Bytes.sub_string buf 0 n in
+       Printf.printf
+         "%s: %s\n"
+         name
+         (if String.equal (Bytes.to_string b1) w2 then "byte-parity" else "MISMATCH"))
+;;
+
+let%expect_test "serialize and serialize_into emit identical wire bytes" =
+  parity_case "200-fixed" (fun () ->
+    Response.make Status.ok Headers.empty (Body.of_string "hello"));
+  parity_case "200-empty" (fun () -> Response.text "");
+  parity_case "200-of-seq" (fun () ->
+    Response.make
+      Status.ok
+      Headers.empty
+      (Body.of_seq (List.to_seq [ "chunk1"; "chunk2" ])));
+  parity_case "200-of-stream" (fun () ->
+    let rest = ref [ "a"; "b" ] in
+    Response.make
+      Status.ok
+      Headers.empty
+      (Body.of_stream (fun () ->
+         match !rest with
+         | [] -> None
+         | h :: t ->
+           rest := t;
+           Some h)));
+  parity_case "204" (fun () ->
+    Response.make Status.no_content Headers.empty (Body.of_string ""));
+  parity_case "304-etag" (fun () ->
+    let s304 =
+      match Status.of_int 304 with
+      | Some s -> s
+      | None -> assert false
+    in
+    Response.make s304 (Headers.of_list_exn [ "etag", "\"v1\"" ]) (Body.of_string ""));
+  parity_case "101-upgrade" (fun () ->
+    let s101 =
+      match Status.of_int 101 with
+      | Some s -> s
+      | None -> assert false
+    in
+    Response.make
+      s101
+      (Headers.of_list_exn [ "upgrade", "websocket"; "connection", "Upgrade" ])
+      (Body.of_string ""));
+  parity_case "302-location" (fun () -> Response.redirect "/next");
+  [%expect
+    {|
+    200-fixed: byte-parity
+    200-empty: byte-parity
+    200-of-seq: error-parity
+    200-of-stream: error-parity
+    204: byte-parity
+    304-etag: byte-parity
+    101-upgrade: byte-parity
+    302-location: byte-parity
+    |}]
 ;;
 
 let tiny_limits : Limits.t =

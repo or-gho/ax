@@ -439,15 +439,54 @@ let bench_poller () =
 
 (* ---------- main ---------- *)
 
+let contains_sub s sub = find_sub s sub 0 >= 0
+
+let bench_groups () =
+  [ "router", bench_router
+  ; ( "http1.parse"
+    , fun () ->
+        [ bench_parse "http1.parse.get" get_req; bench_parse "http1.parse.post" post_req ]
+    )
+  ; "http1.serialize", bench_serialize
+  ; ("pipeline", fun () -> [ bench_pipeline () ])
+  ; "tcp.loopback", bench_tcp
+  ; "tcp.concurrent", bench_tcp_concurrent
+  ; "poller", bench_poller
+  ]
+;;
+
+let is_tcp_group label = String.length label >= 4 && String.sub label 0 4 = "tcp."
+
+let usage () =
+  Printf.eprintf "usage: bench_ax.exe [--micro] [substring ...]\n";
+  Printf.eprintf
+    "  --micro      skip TCP benchmarks (router/http1/pipeline/poller only)\n";
+  Printf.eprintf
+    "  substring    keep only benchmarks whose name contains every substring\n";
+  exit 2
+;;
+
 let () =
+  let micro = ref false in
+  let substrs = ref [] in
+  Array.iteri
+    (fun i a ->
+       if i = 0
+       then ()
+       else if a = "--micro"
+       then micro := true
+       else if String.length a >= 2 && a.[0] = '-' && a.[1] = '-'
+       then (
+         Printf.eprintf "bench_ax: unknown flag %s\n" a;
+         usage ())
+       else substrs := a :: !substrs)
+    Sys.argv;
   let results =
-    bench_router ()
-    @ [ bench_parse "http1.parse.get" get_req; bench_parse "http1.parse.post" post_req ]
-    @ bench_serialize ()
-    @ [ bench_pipeline () ]
-    @ bench_tcp ()
-    @ bench_tcp_concurrent ()
-    @ bench_poller ()
+    bench_groups ()
+    |> List.filter (fun (label, _) -> (not !micro) || not (is_tcp_group label))
+    |> List.concat_map (fun (_, run) -> run ())
+    |> List.filter (fun r ->
+      List.for_all (fun s -> contains_sub r.Bench_harness.name s) !substrs)
   in
   Bench_harness.print_table results;
   List.iter print_endline !extra_lines

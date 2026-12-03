@@ -689,3 +689,18 @@ let%expect_test "SSE frame safety properties" =
        check_sse_field_rejected);
   [%expect {||}]
 ;;
+
+let%expect_test "fresh empty response bodies are independent" =
+  let r1 = Response.text "" in
+  let r2 = Response.text "" in
+  let r3 = Response.redirect "/next" in
+  let first = Body.take (Response.body r1) in
+  let second = Body.take (Response.body r2) in
+  let third = Body.take (Response.body r3) in
+  let show = function
+    | Some s -> Printf.sprintf "%S" s
+    | None -> "None"
+  in
+  Printf.printf "first=%s second=%s third=%s\n" (show first) (show second) (show third);
+  [%expect {| first="" second="" third="" |}]
+;;
