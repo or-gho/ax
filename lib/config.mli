@@ -30,9 +30,10 @@ val default : t
 val validate : t -> (t, string) result
 
 (** Maximum drain budget in milliseconds after shutdown begins
-    (default 5_000; 0 force-closes immediately). The effective budget is
-    the minimum of this and the deprecated [shutdown_grace_ms] alias.
-    See [Ax_io.Server]. *)
+    (default [max_int] — unbounded — so [shutdown_grace_ms] controls the
+    budget unless this is set explicitly; 0 force-closes immediately).
+    The effective budget is the minimum of this and
+    [shutdown_grace_ms]. See [Ax_io.Server]. *)
 val shutdown_timeout_ms : t -> int
 
 (** Returns [t] with the shutdown drain budget set to [ms]. *)

@@ -69,6 +69,7 @@ type t =
   ; conns : (int, entry) Hashtbl.t
   ; mutable sweep_at : float
   ; mutable next_dl : float
+  ; mutable shutdown : bool
   }
 
 let create poller ~ping_interval_ms ~pong_timeout_ms ~max_outq_bytes =
@@ -79,6 +80,7 @@ let create poller ~ping_interval_ms ~pong_timeout_ms ~max_outq_bytes =
   ; conns = Hashtbl.create 256
   ; sweep_at = 0.0
   ; next_dl = infinity
+  ; shutdown = false
   }
 ;;
 
@@ -152,6 +154,24 @@ let tr_write r e s =
 
 let tr_close e () = e.closing <- true
 
+(* Non-blocking socket ops that retry [EINTR] instead of treating a
+   delivered signal as a dead peer. *)
+let rec read_fd fd buf off len =
+  try Ok (Unix.read fd buf off len) with
+  | Unix.Unix_error (Unix.EINTR, _, _) -> read_fd fd buf off len
+  | Unix.Unix_error (Unix.EAGAIN, _, _)
+  | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
+    Error `Again
+  | _ -> Error `Dead
+
+let rec write_fd fd s off len =
+  try Ok (Unix.write fd (Bytes.unsafe_of_string s) off len) with
+  | Unix.Unix_error (Unix.EINTR, _, _) -> write_fd fd s off len
+  | Unix.Unix_error (Unix.EAGAIN, _, _)
+  | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
+    Error `Again
+  | _ -> Error `Dead
+
 let evict r e =
   if not e.evict
   then (
@@ -171,22 +191,25 @@ let evict r e =
     sync_mask r e)
 ;;
 
+(* Dead socket: queued bytes can never be delivered — evict so the
+   handler runs its close path, then drop the queue so [maybe_finalize]
+   retires the fd immediately instead of waiting out a drain deadline. *)
+let dead r e =
+  evict r e;
+  Queue.clear e.outq;
+  e.out_len <- 0
+
 (* Drains the output queue with non-blocking writes; on a dead socket the
-   entry is evicted. Stops silently on EAGAIN. *)
+   entry is evicted and its queue dropped. Stops silently on EAGAIN. *)
 let flush_out r e =
   let rec loop () =
     if not (Queue.is_empty e.outq)
     then (
       let h = Queue.peek e.outq in
-      match
-        try Ok (Unix.write e.fd (Bytes.unsafe_of_string h.s) h.off h.len) with
-        | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _)
-          -> Error `Again
-        | _ -> Error `Dead
-      with
-      | Error `Dead -> evict r e
+      match write_fd e.fd h.s h.off h.len with
+      | Error `Dead -> dead r e
       | Error `Again -> ()
-      | Ok 0 -> evict r e
+      | Ok 0 -> dead r e
       | Ok n ->
         h.off <- h.off + n;
         h.len <- h.len - n;
@@ -216,7 +239,39 @@ let close_entry r e =
    sweep after [pong_timeout]. *)
 let maybe_finalize r e =
   if (e.finished || e.closing || e.evict) && e.pending = None
-  then if Queue.is_empty e.outq then close_entry r e else sync_mask r e
+  then
+    if Queue.is_empty e.outq
+    then close_entry r e
+    else (
+      (* Bound the output drain: a peer that never reads must not pin
+         the entry — [sweep] hard-closes evicted entries once
+         [pong_timeout] elapses. *)
+      if not e.evict
+      then (
+        e.evict <- true;
+        e.evict_at <- Unix.gettimeofday ());
+      sync_mask r e)
+;;
+
+(* Delivers the graceful-shutdown signal to one entry: suspended reads
+   resume with [-1] (the transport's orderly-stop code), continuations
+   that re-suspend are dropped, and queued output keeps flushing under
+   POLLOUT interest until [maybe_finalize] retires the entry. *)
+let signal_entry r e =
+  e.closing <- true;
+  (match e.pending with
+   | Some (k, _) ->
+     e.pending <- None;
+     ignore (drive r e k (-1))
+   | None -> ());
+  (* A handler that re-suspends after the shutdown signal is cut
+     off: its continuation is dropped and the entry finalized. *)
+  if e.pending <> None
+  then (
+    e.pending <- None;
+    e.finished <- true);
+  flush_out r e;
+  maybe_finalize r e
 ;;
 
 (* Resumes a suspended read after socket readiness. *)
@@ -229,14 +284,9 @@ let service_read r e =
       e.pending <- None;
       e.finished <- true)
     else (
-      match
-        try Ok (Unix.read e.fd req.buf req.off req.len) with
-        | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _)
-          -> Error `Again
-        | _ -> Error `Dead
-      with
+      match read_fd e.fd req.buf req.off req.len with
       | Error `Again -> ()
-      | Error `Dead -> evict r e
+      | Error `Dead -> dead r e
       | Ok 0 ->
         e.pending <- None;
         ignore (drive r e k 0)
@@ -280,7 +330,7 @@ let register r ~fd ~leftover fn ~release =
     ; ping_sent = 0.0
     ; evict = false
     ; evict_at = 0.0
-    ; closing = false
+    ; closing = r.shutdown
     ; finished = false
     ; closed = false
     }
@@ -301,7 +351,9 @@ let register r ~fd ~leftover fn ~release =
      e.finished <- true;
      e.evict <- true);
   sync_mask r e;
-  maybe_finalize r e
+  (* Upgrades completing after [begin_close] still get the orderly
+     [-1] / 1001 signal instead of lingering until the drain deadline. *)
+  if e.closing then signal_entry r e else maybe_finalize r e
 ;;
 
 let length r = Hashtbl.length r.conns
@@ -343,43 +395,33 @@ let sweep r now =
            then (
              let due = e.last_rx +. r.ping_interval in
              dl := min !dl due;
-             if now >= due
+             if now >= due && not e.closing
              then (
                let ping = Ax_ws.Frame.encode_ping () in
-               Queue.add { s = ping; off = 0; len = String.length ping } e.outq;
-               e.out_len <- e.out_len + String.length ping;
-               e.awaiting_pong <- true;
-               e.ping_sent <- now;
-               sync_mask r e)))
+               let n = String.length ping in
+               if e.out_len + n <= r.max_outq
+               then (
+                 Queue.add { s = ping; off = 0; len = n } e.outq;
+                 e.out_len <- e.out_len + n;
+                 e.awaiting_pong <- true;
+                 e.ping_sent <- now;
+                 sync_mask r e))))
       r.conns;
     List.iter (evict r) !evicting;
+    List.iter (maybe_finalize r) !evicting;
     List.iter (close_entry r) !hard;
     r.next_dl <- !dl)
 ;;
 
-(* Graceful shutdown signal: every suspended read is resumed with [-1]
-   (the transport's orderly-stop code), continuations that re-suspend are
-   dropped, and queued output keeps flushing under POLLOUT interest until
-   [maybe_finalize] retires each entry. Entries that cannot drain are
-   force-closed by [close_all] when the drain deadline expires. *)
+(* Graceful shutdown signal for every live entry. [r.shutdown] is set
+   first so connections upgraded mid-drain ([register]) inherit the
+   signal immediately. Entries are snapshotted before iteration:
+   [signal_entry] can retire entries via [close_entry], which mutates
+   [r.conns]. *)
 let begin_close r =
-  Hashtbl.iter
-    (fun _ e ->
-       e.closing <- true;
-       (match e.pending with
-        | Some (k, _) ->
-          e.pending <- None;
-          ignore (drive r e k (-1))
-        | None -> ());
-       (* A handler that re-suspends after the shutdown signal is cut
-          off: its continuation is dropped and the entry finalized. *)
-       if e.pending <> None
-       then (
-         e.pending <- None;
-         e.finished <- true);
-       flush_out r e;
-       maybe_finalize r e)
-    r.conns
+  r.shutdown <- true;
+  let entries = Hashtbl.fold (fun _ e acc -> e :: acc) r.conns [] in
+  List.iter (signal_entry r) entries
 ;;
 
 (* Graceful shutdown: suspended reads are resumed with [-1] so handlers run

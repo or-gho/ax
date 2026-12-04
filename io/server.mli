@@ -30,10 +30,10 @@ val with_stream_bodies : bool -> config -> config
 
 (** Maximum time in milliseconds the server drains in-flight requests and
     upgraded (WebSocket) connections after [shutdown] flips before
-    force-closing stragglers (default 5_000; [0] force-closes immediately).
-    The effective drain budget is
-    [min shutdown_grace_ms shutdown_timeout_ms]; [shutdown_grace_ms]
-    remains as a deprecated alias. *)
+    force-closing stragglers. Default [max_int] (unbounded) so the
+    deprecated [shutdown_grace_ms] alias controls the budget unless this
+    field is set explicitly; [0] force-closes immediately. The effective
+    drain budget is [min shutdown_grace_ms shutdown_timeout_ms]. *)
 val shutdown_timeout_ms : config -> int
 
 (** Returns [config] with the shutdown drain budget set to [ms]. *)

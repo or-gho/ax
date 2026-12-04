@@ -147,7 +147,9 @@ let create ?limits ?upgrade_gate ?write_slab ?(stream_bodies = false) app =
      header-only parse, so size it for the configured header limit plus
      pipelined-body slack instead of the fixed 64 KiB. *)
   let inbuf_cap =
-    if stream_bodies then max 65536 (lim.max_header_bytes + 8192) else 65536
+    if stream_bodies
+    then max 65536 (lim.max_request_line_bytes + lim.max_header_bytes + 8192)
+    else 65536
   in
   { app
   ; limits = lim
