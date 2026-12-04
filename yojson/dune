@@ -1,7 +1,7 @@
 (library
  (name ax_yojson)
  (public_name ax-yojson)
- (libraries ax yojson))
+ (libraries ax.types ax.extract yojson))
 
 (mdx
  (package ax-yojson)

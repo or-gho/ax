@@ -6,8 +6,8 @@ let truncate s =
 let body ?max_bytes decode ctx =
   let raw =
     match max_bytes with
-    | Some n -> Ax.Extract.Body.raw_bounded ~max_bytes:n ctx
-    | None -> Ax.Extract.Body.raw ctx
+    | Some n -> Ax_extract.Body.raw_bounded ~max_bytes:n ctx
+    | None -> Ax_extract.Body.raw ctx
   in
   match raw with
   | Error e -> Error e
@@ -16,13 +16,13 @@ let body ?max_bytes decode ctx =
        try Ok (Yojson.Safe.from_string s) with
        | Yojson.Json_error msg -> Error msg
      with
-     | Error msg -> Error (Ax.Extract.Extractor.Malformed_json msg)
+     | Error msg -> Error (Ax_extract.Extractor.Malformed_json msg)
      | Ok json ->
        (match decode json with
         | Ok v -> Ok v
         | Error msg ->
           Error
-            (Ax.Extract.Extractor.Invalid_format
+            (Ax_extract.Extractor.Invalid_format
                { source = "json"
                ; name = "body"
                ; expected = "decoder accepted value (" ^ msg ^ ")"
@@ -31,5 +31,5 @@ let body ?max_bytes decode ctx =
 ;;
 
 let json ?status ?headers value =
-  Ax.Types.Response.json ?status ?headers (Yojson.Safe.to_string value)
+  Ax_types.Response.json ?status ?headers (Yojson.Safe.to_string value)
 ;;

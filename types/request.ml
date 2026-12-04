@@ -10,7 +10,15 @@ module Target = struct
 
   let make ?query path =
     assert (String.length path > 0 && path.[0] = '/');
-    T (path, Option.value query ~default:"")
+    match query with
+    | Some q -> T (path, q)
+    | None ->
+      (match String.index_opt path '?' with
+       | Some i ->
+         T
+           ( String.sub path 0 i,
+             String.sub path (i + 1) (String.length path - i - 1) )
+       | None -> T (path, ""))
 
   let of_bytes b poff plen qoff qlen =
     assert (poff >= 0 && plen > 0 && poff + plen <= 32767);

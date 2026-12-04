@@ -1,0 +1,4 @@
+(library
+ (name ax_web)
+ (public_name ax.web)
+ (libraries ax.types ax.router ax.core ax.extract))
