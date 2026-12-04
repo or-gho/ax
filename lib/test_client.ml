@@ -238,3 +238,109 @@ let post_form ?headers c target fields =
     Ax_types.Method.Post
     target
 ;;
+
+(* ---------- In-memory WebSocket client ---------- *)
+
+let ws_request path =
+  Ax_types.Request.get
+    path
+    ~headers:
+      (Ax_types.Headers.of_list_exn
+         [ "host", "localhost"
+         ; "upgrade", "websocket"
+         ; "connection", "Upgrade"
+         ; "sec-websocket-version", "13"
+         ; "sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="
+         ])
+;;
+
+let fd_read buf off len fd =
+  let rec go acc =
+    if acc > 0
+    then acc
+    else (
+      match Unix.read fd buf off len with
+      | 0 -> 0
+      | n -> go n
+      | exception Unix.Unix_error _ -> 0)
+  in
+  go 0
+;;
+
+let fd_write_all fd s =
+  let b = Bytes.of_string s in
+  let len = Bytes.length b in
+  let rec go off =
+    if off < len
+    then (
+      let n = Unix.write fd b off (len - off) in
+      go (off + n))
+  in
+  go 0
+;;
+
+type ws_client =
+  { fd : Unix.file_descr
+  ; decoder : Ax_ws.Decoder.t
+  ; events : Ax_ws.Types.event Queue.t
+  ; mutable closed : bool
+  }
+
+let ws_connect ?(path = "/ws") app =
+  let resp = Ax_core.App.handle app (ws_request path) in
+  if Ax_types.Status.code (Ax_types.Response.status resp) <> 101
+  then failwith "Ax.Test.ws_connect: handshake failed";
+  match Ax_types.Response.upgrade_handler resp with
+  | None -> failwith "Ax.Test.ws_connect: no upgrade handler"
+  | Some handler ->
+    let srv_fd, cli_fd = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    let transport =
+      { Ax_types.Response.read = (fun buf off len -> fd_read buf off len srv_fd)
+      ; write = (fun s -> fd_write_all srv_fd s)
+      ; close = (fun () -> Unix.close srv_fd)
+      }
+    in
+    ignore (Thread.create (fun () -> handler transport) ());
+    { fd = cli_fd
+    ; decoder = Ax_ws.Decoder.create ~require_mask:false ()
+    ; events = Queue.create ()
+    ; closed = false
+    }
+;;
+
+let ws_send_frame c opcode payload =
+  fd_write_all c.fd (Ax_ws.Frame.encode_masked_client_frame ~opcode ~fin:true ~payload ())
+;;
+
+let ws_send_text c s = ws_send_frame c 0x1 s
+let ws_ping ?(payload = "") c () = ws_send_frame c 0x9 payload
+
+let ws_close c =
+  if not c.closed
+  then (
+    ws_send_frame c 0x8 "";
+    Unix.shutdown c.fd Unix.SHUTDOWN_SEND;
+    c.closed <- true)
+;;
+
+let ws_fill c =
+  if Queue.is_empty c.events && not c.closed
+  then (
+    let buf = Bytes.create 4096 in
+    match Unix.read c.fd buf 0 4096 with
+    | 0 -> c.closed <- true
+    | n ->
+      (match Ax_ws.Decoder.feed c.decoder buf ~off:0 ~len:n with
+       | Ok evs -> List.iter (fun e -> Queue.add e c.events) evs
+       | Error _ -> c.closed <- true))
+;;
+
+let ws_recv c =
+  let rec loop () =
+    ws_fill c;
+    if Queue.is_empty c.events
+    then if c.closed then None else loop ()
+    else Some (Queue.pop c.events)
+  in
+  loop ()
+;;

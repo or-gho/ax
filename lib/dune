@@ -2,6 +2,7 @@
  (name ax)
  (public_name ax)
  (libraries
+  unix
   (re_export ax.types)
   (re_export ax.router)
   (re_export ax.core)

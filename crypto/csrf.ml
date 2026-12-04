@@ -46,3 +46,53 @@ let make ?cookie_name ?header_name () =
        | Some c, Some h when c <> "" && h <> "" && constant_time_eq c h -> inner ctx
        | _ -> Ax.Types.Response.text ~status:Ax.Types.Status.forbidden "forbidden")
 ;;
+
+(* ---------- Form-friendly + standalone token helpers ---------- *)
+
+let equal = constant_time_eq
+
+let token () =
+  match
+    try Some (new_token ()) with
+    | Mirage_crypto_rng.Unseeded_generator | Mirage_crypto_rng.No_default_generator ->
+      None
+  with
+  | Some t -> t
+  | None ->
+    Mirage_crypto_rng_unix.use_default ();
+    new_token ()
+;;
+
+let session_token ?(session_key = "csrf_token") session =
+  match Session.get session_key session with
+  | Some t when t <> "" -> t, session
+  | _ ->
+    let t = token () in
+    t, Session.set session_key t session
+;;
+
+let verify_form ?(field_name = "_csrf") ?(session_key = "csrf_token") session ctx =
+  match Session.get session_key session with
+  | Some expected when expected <> "" ->
+    (match Ax.Extract.run (Ax.Extract.Form.string_opt field_name) ctx with
+     | Ok (Some got) -> constant_time_eq expected got
+     | _ -> false)
+  | _ -> false
+;;
+
+let make_form ?(field_name = "_csrf") ?(session_key = "csrf_token") ~secret () =
+  fun inner ctx ->
+  let m = Ax.Request.method_ (Ax.Context.request ctx) in
+  match m with
+  | Ax.Method.Get | Ax.Method.Head | Ax.Method.Options ->
+    let session = Session.load ~secret ctx in
+    let had_token = Session.get session_key session <> None in
+    let _, session = session_token ~session_key session in
+    let resp = inner ctx in
+    if had_token then resp else Session.commit ~secret session resp
+  | _ ->
+    let session = Session.load ~secret ctx in
+    if verify_form ~field_name ~session_key session ctx
+    then inner ctx
+    else Ax.Types.Response.text ~status:Ax.Types.Status.forbidden "forbidden"
+;;

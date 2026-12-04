@@ -635,3 +635,42 @@ let%expect_test "frame codec + decoder allocation budget" =
     enc_text enc_close feed_words;
   [%expect {| enc_text.words=2 enc_close.words=2 feed.words=18 |}]
 ;;
+(* ---------- Ax.Test in-memory client ---------- *)
+let%expect_test "Ax.Test.ws_connect handshake and echo" =
+  let app =
+    App.create ()
+    |> App.get "/ws" (fun ctx ->
+      Ws.upgrade
+        (fun ws ->
+           let rec loop () =
+             match Ws.recv ws with
+             | Some (Ws.Message (Ws.Text m)) ->
+               ignore (Ws.send_text ("echo:" ^ m) ws);
+               loop ()
+             | Some _ -> loop ()
+             | None -> ()
+           in
+           loop ())
+        (Context.request ctx))
+  in
+  let c = Test.ws_connect ~path:"/ws" app in
+  Test.ws_send_text c "hello";
+  (match Test.ws_recv c with
+   | Some (Ws.Message (Ws.Text m)) -> Printf.printf "got=%S\n" m
+   | e -> Printf.printf "unexpected %s\n" (Ws.event_to_debug_string (Option.get e)));
+  Test.ws_ping ~payload:"pz" c ();
+  (match Test.ws_recv c with
+   | Some (Ws.Pong p) -> Printf.printf "pong=%S\n" p
+   | e -> Printf.printf "unexpected2 %s\n" (Ws.event_to_debug_string (Option.get e)));
+  Test.ws_close c;
+  (match Test.ws_recv c with
+   | Some (Ws.Close _) -> Printf.printf "closed\n"
+   | None -> Printf.printf "eof\n"
+   | Some e -> Printf.printf "unexpected3 %s\n" (Ws.event_to_debug_string e));
+  [%expect
+    {|
+    got="echo:hello"
+    pong="pz"
+    eof
+    |}]
+;;

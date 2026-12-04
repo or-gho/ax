@@ -115,6 +115,19 @@ let () =
     (Sse.format (Sse.event "a\nb") = "data: a\ndata: b\n\n")
 ```
 
+For the receiving side, `Sse.Parser` incrementally decodes
+`text/event-stream` bytes into `Sse.event` values following the WHATWG
+grammar (multi-line `data:`, comments, `event:`/`id:`/`retry:`, `\r\n` /
+`\n` / lone `\r` endings) across arbitrary chunk boundaries:
+
+```ocaml
+let p = Sse.Parser.create () in
+let evs =
+  Sse.Parser.feed p "event: tick\ndata: hello\n\n" @ Sse.Parser.flush p
+in
+assert (List.length evs = 1)
+```
+
 Pull-based request bodies let a handler consume a large upload
 chunk-by-chunk instead of buffering it whole. `Body.of_stream` wraps a
 `unit -> (string option, string) result` puller; `read_chunk`,

@@ -55,3 +55,27 @@ val put_json
   -> string
   -> string
   -> Ax_types.Response.t
+
+(** In-memory WebSocket client connected to an [App.t] upgrade route.
+    Performs the RFC 6455 handshake via [App.handle] and bridges the
+    upgrade transport over a Unix socketpair; the server handler runs on
+    a dedicated thread. No sockets beyond the local socketpair are used. *)
+type ws_client
+
+(** Connects to [path] (default ["/ws"]) on [app], expecting a
+    [101 Switching Protocols] response. Raises [Failure] if the route
+    does not upgrade. *)
+val ws_connect : ?path:string -> Ax_core.App.t -> ws_client
+
+(** Sends a masked client Text frame. *)
+val ws_send_text : ws_client -> string -> unit
+
+(** Sends a masked client Ping frame with optional payload. *)
+val ws_ping : ?payload:string -> ws_client -> unit -> unit
+
+(** Sends a masked Close frame and half-closes the client side. *)
+val ws_close : ws_client -> unit
+
+(** Blocks until the next decoded server event; [None] once the peer
+    closed or the transport reached EOF. *)
+val ws_recv : ws_client -> Ax_ws.Types.event option

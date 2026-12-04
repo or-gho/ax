@@ -1,7 +1,7 @@
 (library
  (name ax_crypto)
  (public_name ax-crypto)
- (libraries ax digestif mirage-crypto-rng))
+ (libraries ax digestif mirage-crypto-rng mirage-crypto-rng.unix))
 
 (mdx
  (package ax-crypto)

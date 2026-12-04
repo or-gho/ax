@@ -297,10 +297,25 @@ let mount
           | `Query, _ -> method_not_allowed version "GET"
           | `Mutation, _ -> method_not_allowed version "POST"))
   in
-  (* [App.not_found] is the only mount point that sees unmatched paths:
-     [App.use] middleware is baked into matched routes only, and the
-     default 404 bypasses the pipeline entirely. *)
-  Ax.App.not_found dispatch app
+  (* Register [dispatch] as real wildcard routes (one per concrete method)
+     instead of [App.not_found]: matched routes are wrapped by [App.use]
+     middleware and survive [App.merge]/[App.scope], whereas [not_found]
+     handlers bypass route middleware composition and are dropped when
+     sub-apps merge. [prefix ^ "/*"] also covers [prefix] itself, so
+     prefix-root and nested unknown paths keep their JSON 404s. *)
+  let methods =
+    [ Ax.Method.Get
+    ; Ax.Method.Post
+    ; Ax.Method.Put
+    ; Ax.Method.Delete
+    ; Ax.Method.Patch
+    ; Ax.Method.Head
+    ; Ax.Method.Options
+    ; Ax.Method.Connect
+    ; Ax.Method.Trace
+    ]
+  in
+  List.fold_left (fun app m -> Ax.App.route m (prefix ^ "/*") dispatch app) app methods
 ;;
 
 let call router ?ctx proc input =

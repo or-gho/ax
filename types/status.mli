@@ -29,6 +29,9 @@ val ok : t
 val created : t
 val accepted : t
 val found : t
+val see_other : t
+val temporary_redirect : t
+val permanent_redirect : t
 val no_content : t
 val bad_request : t
 val unauthorized : t
@@ -36,6 +39,9 @@ val forbidden : t
 val not_found : t
 val method_not_allowed : t
 val payload_too_large : t
+val unprocessable_entity : t
+val too_many_requests : t
 val internal_error : t
+val service_unavailable : t
 val pp : Format.formatter -> t -> unit
 val to_debug_string : t -> string
