@@ -636,9 +636,7 @@ let%expect_test "static dir: head+range, if-range, empty-file range, weak etag" 
       (resp_body r2);
     (* RFC 9110 §13.1.5: weak validators never satisfy If-Range — our
        etag is weak, so even echoing it back disables Range (200). *)
-    let r3 =
-      get Method.Get "/assets/app.js" [ "range", "bytes=0-4"; "if-range", etag ]
-    in
+    let r3 = get Method.Get "/assets/app.js" [ "range", "bytes=0-4"; "if-range", etag ] in
     Printf.printf
       "if-range weak-etag -> %d cr=%s len=%s body=%S\n"
       (status_code r3)
@@ -646,8 +644,7 @@ let%expect_test "static dir: head+range, if-range, empty-file range, weak etag" 
       (opt (rh r3 "content-length"))
       (resp_body r3);
     let r4 =
-      get Method.Get "/assets/app.js"
-        [ "range", "bytes=0-4"; "if-range", "W/\"stale\"" ]
+      get Method.Get "/assets/app.js" [ "range", "bytes=0-4"; "if-range", "W/\"stale\"" ]
     in
     Printf.printf
       "if-range W/ literal -> %d cr=%s len=%s\n"
@@ -661,8 +658,8 @@ let%expect_test "static dir: head+range, if-range, empty-file range, weak etag" 
       (opt (rh r5 "content-range"))
       (opt (rh r5 "content-length"))
       (resp_body r5);
-    (try Unix.unlink (Filename.concat dir "empty.txt") with
-     | Unix.Unix_error _ -> ()));
+    try Unix.unlink (Filename.concat dir "empty.txt") with
+    | Unix.Unix_error _ -> ());
   [%expect
     {|
     weak_etag=true

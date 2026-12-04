@@ -2283,9 +2283,7 @@ let%expect_test "stream_bodies: pull-based request body over real socket" =
   in
   let body_of resp =
     let he = find_sub resp "\r\n\r\n" in
-    if he >= 0
-    then String.sub resp (he + 4) (String.length resp - he - 4)
-    else resp
+    if he >= 0 then String.sub resp (he + 4) (String.length resp - he - 4) else resp
   in
   (* Fixed-length body, then a second keep-alive request proving the
      drained stream leaves the socket reusable. *)
@@ -2310,7 +2308,8 @@ let%expect_test "stream_bodies: pull-based request body over real socket" =
   (* Oversized declared body is rejected by the decoder mid-pull; sent
      unfragmented so the 413 cannot race a still-open upload. *)
   let r4 =
-    send_recv ~frag:false
+    send_recv
+      ~frag:false
       ("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"
        ^ String.make 100 'x')
   in

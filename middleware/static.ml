@@ -207,49 +207,49 @@ let resolve version canonical_root candidate index =
 let parse_range headers size =
   if size = 0
   then None
-  else
-  match Ax_types.Headers.get headers "range" with
-  | None -> None
-  | Some v ->
-    let v = String.trim v in
-    let unit = "bytes=" in
-    if
-      String.length v <= String.length unit
-      || String.sub v 0 (String.length unit) <> unit
-      || String.contains v ','
-    then None
-    else (
-      let spec =
-        String.sub v (String.length unit) (String.length v - String.length unit)
-      in
-      let dash = String.index_opt spec '-' in
-      match dash with
-      | None -> None
-      | Some d ->
-        let a = String.sub spec 0 d in
-        let b = String.sub spec (d + 1) (String.length spec - d - 1) in
-        let parse s =
-          let s = String.trim s in
-          if
-            String.length s > 0
-            && String.length s <= 18
-            && String.for_all (fun c -> c >= '0' && c <= '9') s
-          then Some (int_of_string s)
-          else None
+  else (
+    match Ax_types.Headers.get headers "range" with
+    | None -> None
+    | Some v ->
+      let v = String.trim v in
+      let unit = "bytes=" in
+      if
+        String.length v <= String.length unit
+        || String.sub v 0 (String.length unit) <> unit
+        || String.contains v ','
+      then None
+      else (
+        let spec =
+          String.sub v (String.length unit) (String.length v - String.length unit)
         in
-        (match parse a, parse b with
-         | Some lo, Some hi when a <> "" && b <> "" ->
-           if lo < 0 || hi < lo || lo >= size
-           then Some None
-           else (
-             let en = min hi (size - 1) in
-             Some (Some (lo, en - lo + 1)))
-         | Some lo, None when a <> "" && b = "" ->
-           if lo < 0 || lo >= size then Some None else Some (Some (lo, size - lo))
-         | None, Some hi when a = "" && b <> "" && hi > 0 ->
-           let len = min hi size in
-           Some (Some (size - len, len))
-         | _ -> None))
+        let dash = String.index_opt spec '-' in
+        match dash with
+        | None -> None
+        | Some d ->
+          let a = String.sub spec 0 d in
+          let b = String.sub spec (d + 1) (String.length spec - d - 1) in
+          let parse s =
+            let s = String.trim s in
+            if
+              String.length s > 0
+              && String.length s <= 18
+              && String.for_all (fun c -> c >= '0' && c <= '9') s
+            then Some (int_of_string s)
+            else None
+          in
+          (match parse a, parse b with
+           | Some lo, Some hi when a <> "" && b <> "" ->
+             if lo < 0 || hi < lo || lo >= size
+             then Some None
+             else (
+               let en = min hi (size - 1) in
+               Some (Some (lo, en - lo + 1)))
+           | Some lo, None when a <> "" && b = "" ->
+             if lo < 0 || lo >= size then Some None else Some (Some (lo, size - lo))
+           | None, Some hi when a = "" && b <> "" && hi > 0 ->
+             let len = min hi size in
+             Some (Some (size - len, len))
+           | _ -> None)))
 ;;
 
 let with_cache_control cache_control h =
@@ -278,7 +278,7 @@ let base_headers path (st : Unix.stats) etag cache_control =
 (* Reads [len] bytes at [off]; [Error ()] when the file vanished, became
    unreadable, or shrank between [stat] and read — callers must not emit
    entity headers for a body that cannot be produced. *)
-let read_slice path (st : Unix.stats) off len =
+let read_slice path off len =
   try
     Ok
       (In_channel.with_open_bin path (fun ic ->
@@ -288,7 +288,7 @@ let read_slice path (st : Unix.stats) off len =
   | Unix.Unix_error _ | Sys_error _ | End_of_file -> Error ()
 ;;
 
-let read_file path st = read_slice path st 0 st.st_size
+let read_file path (st : Unix.stats) = read_slice path 0 st.st_size
 
 (* Emits the entity response: 304 on [If-None-Match], 206 on a satisfiable
    single range, 416 on an unsatisfiable one, else 200 (or a headers-only
@@ -333,10 +333,10 @@ let partial_response
   let body =
     if http_method = Ax_types.Method.Head
     then Ok Ax_types.Body.empty
-    else
-      match read_slice path st start len with
+    else (
+      match read_slice path start len with
       | Ok s -> Ok (Ax_types.Body.of_string s)
-      | Error () -> Error ()
+      | Error () -> Error ())
   in
   match body with
   | Error () -> text_response version Ax_types.Status.not_found "404 Not Found"
@@ -366,9 +366,7 @@ let if_range_matches if_range etag =
     let s = String.trim s in
     String.length s >= 2 && String.sub s 0 2 = "W/"
   in
-  (not (weak if_range))
-  && (not (weak etag))
-  && String.trim if_range = etag
+  (not (weak if_range)) && (not (weak etag)) && String.trim if_range = etag
 ;;
 
 let entity_response
@@ -403,12 +401,12 @@ let entity_response
       in
       if not range_allowed
       then full_response version http_method path st etag cache_control
-      else
+      else (
         match parse_range req_headers st.st_size with
         | Some None -> unsatisfiable_response version st
         | Some (Some range) ->
           partial_response version http_method path st etag cache_control range
-        | None -> full_response version http_method path st etag cache_control))
+        | None -> full_response version http_method path st etag cache_control)))
 ;;
 
 let method_not_allowed version =

@@ -26,7 +26,7 @@ let find_end b =
   let len = Buffer.length b in
   if len >= 2 && Buffer.nth b 0 = '\r' && Buffer.nth b 1 = '\n'
   then Found (0, 2)
-  else
+  else (
     let rec go i =
       if i >= len
       then Need_more
@@ -50,16 +50,17 @@ let find_end b =
         then Bad "bare LF in header block"
         else go (i + 1))
     in
-    go 0
+    go 0)
 ;;
 
 (* Same scan as [find_end] but over the incoming slice [off,stop) of a
    bytes buffer; used on the unbuffered fast path where the whole header
    block seen so far lies inside the slice. *)
 let find_end_slice b off stop =
-  if off + 1 < stop && Bytes.unsafe_get b off = '\r' && Bytes.unsafe_get b (off + 1) = '\n'
+  if
+    off + 1 < stop && Bytes.unsafe_get b off = '\r' && Bytes.unsafe_get b (off + 1) = '\n'
   then Found (off, 2)
-  else
+  else (
     let rec go i =
       if i >= stop
       then Need_more
@@ -83,7 +84,7 @@ let find_end_slice b off stop =
         then Bad "bare LF in header block"
         else go (i + 1))
     in
-    go off
+    go off)
 ;;
 
 (* Index of the first [c] in [s[i..endpos)], or [endpos] when absent.

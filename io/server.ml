@@ -300,14 +300,13 @@ let rec accept_all poller listen_fd cfg app conns pool slab =
         app
     in
     let rbuf = Bytes.create 65536 in
-    let kfd =
-      { fd; c; rbuf; last_read = now; last_write = now; reg_wr = false }
-    in
+    let kfd = { fd; c; rbuf; last_read = now; last_write = now; reg_wr = false } in
     if cfg.stream_bodies
     then
-      Connection.set_body_source c
-        (body_source fd cfg.read_timeout_ms rbuf c
-           (fun () -> kfd.last_read <- Unix.gettimeofday ()));
+      Connection.set_body_source
+        c
+        (body_source fd cfg.read_timeout_ms rbuf c (fun () ->
+           kfd.last_read <- Unix.gettimeofday ()));
     Hashtbl.replace conns (Poller.descr_of_fd fd) kfd;
     Poller.add poller fd ~id:(Poller.descr_of_fd fd) ~read:true ~write:false;
     accept_all poller listen_fd cfg app conns pool slab

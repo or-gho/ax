@@ -443,32 +443,30 @@ let parse_headers_only ?(limits = Limits.default) buf ~off ~len =
     then `Error (Ax_types.Error.Malformed_request { message = "malformed request line" })
     else (
       let line = Bytes.sub_string buf off (q - 1 - off) in
-      (match Limits.check_request_line limits (q - 1 - off) with
-       | Some e -> `Error e
-       | None ->
-         (match parse_request_line line with
-          | Stdlib.Error e -> `Error e
-          | Stdlib.Ok (m, t, v) ->
-            let hp = Header_parser.create ~limits () in
-            let hres, _hc =
-              Header_parser.feed hp ~buf ~off:(q + 1) ~len:(h + 4 - q - 1)
-            in
-            (match hres with
-             | Header_parser.Error e -> `Error e
-             | Header_parser.Need_more_bytes _ ->
-               `Error (Ax_types.Error.Malformed_request { message = "incomplete headers" })
-             | Header_parser.Headers (hdrs, _hstate) ->
-               (match framing_of hdrs with
-                | Stdlib.Error e -> `Error e
-                | Stdlib.Ok fr ->
-                  let req = Ax_types.Request.make m t v hdrs Ax_types.Body.empty in
-                  let framing =
-                    match fr with
-                    | Body_reader.None -> No_body
-                    | Body_reader.Content_length n -> Fixed_length n
-                    | Body_reader.Chunked -> Chunked
-                  in
-                  `Headers (req, framing, h + 4 - off)))))))
+      match Limits.check_request_line limits (q - 1 - off) with
+      | Some e -> `Error e
+      | None ->
+        (match parse_request_line line with
+         | Stdlib.Error e -> `Error e
+         | Stdlib.Ok (m, t, v) ->
+           let hp = Header_parser.create ~limits () in
+           let hres, _hc = Header_parser.feed hp ~buf ~off:(q + 1) ~len:(h + 4 - q - 1) in
+           (match hres with
+            | Header_parser.Error e -> `Error e
+            | Header_parser.Need_more_bytes _ ->
+              `Error (Ax_types.Error.Malformed_request { message = "incomplete headers" })
+            | Header_parser.Headers (hdrs, _hstate) ->
+              (match framing_of hdrs with
+               | Stdlib.Error e -> `Error e
+               | Stdlib.Ok fr ->
+                 let req = Ax_types.Request.make m t v hdrs Ax_types.Body.empty in
+                 let framing =
+                   match fr with
+                   | Body_reader.None -> No_body
+                   | Body_reader.Content_length n -> Fixed_length n
+                   | Body_reader.Chunked -> Chunked
+                 in
+                 `Headers (req, framing, h + 4 - off))))))
 ;;
 
 let create_body_decoder ~max_bytes framing =
@@ -512,10 +510,10 @@ let read_line d buf pos stop ~limit =
       let s = Buffer.contents d.line in
       Buffer.clear d.line;
       `Line (s, pos + 1))
-  else
+  else (
     let j = find_lf_from buf pos stop in
     if j < 0
-    then
+    then (
       let n = stop - pos in
       let trailing_cr = n > 0 && Bytes.unsafe_get buf (stop - 1) = '\r' in
       let content = if trailing_cr then n - 1 else n in
@@ -524,10 +522,10 @@ let read_line d buf pos stop ~limit =
       else (
         Buffer.add_subbytes d.line buf pos content;
         d.pending_cr <- trailing_cr;
-        `Partial stop)
+        `Partial stop))
     else if j = pos || Bytes.unsafe_get buf (j - 1) <> '\r'
     then `Bad
-    else
+    else (
       let content = j - 1 - pos in
       if Buffer.length d.line + content > limit
       then `Too_large
@@ -535,7 +533,7 @@ let read_line d buf pos stop ~limit =
         Buffer.add_subbytes d.line buf pos content;
         let s = Buffer.contents d.line in
         Buffer.clear d.line;
-        `Line (s, j + 1))
+        `Line (s, j + 1))))
 ;;
 
 let hex_value c =

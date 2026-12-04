@@ -115,6 +115,13 @@ let mk_handler e =
   }
 ;;
 
+let mark_evict e =
+  if not e.evict
+  then (
+    e.evict <- true;
+    e.evict_at <- Unix.gettimeofday ())
+;;
+
 let rec drive r e k v =
   match Effect.Shallow.continue_with k v (mk_handler e) with
   | Suspended -> sync_mask r e
@@ -123,7 +130,7 @@ let rec drive r e k v =
     sync_mask r e
   | Crashed _ ->
     e.finished <- true;
-    e.evict <- true;
+    mark_evict e;
     sync_mask r e
 ;;
 
@@ -159,18 +166,18 @@ let tr_close e () = e.closing <- true
 let rec read_fd fd buf off len =
   try Ok (Unix.read fd buf off len) with
   | Unix.Unix_error (Unix.EINTR, _, _) -> read_fd fd buf off len
-  | Unix.Unix_error (Unix.EAGAIN, _, _)
-  | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
+  | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
     Error `Again
   | _ -> Error `Dead
+;;
 
 let rec write_fd fd s off len =
   try Ok (Unix.write fd (Bytes.unsafe_of_string s) off len) with
   | Unix.Unix_error (Unix.EINTR, _, _) -> write_fd fd s off len
-  | Unix.Unix_error (Unix.EAGAIN, _, _)
-  | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
+  | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
     Error `Again
   | _ -> Error `Dead
+;;
 
 let evict r e =
   if not e.evict
@@ -198,6 +205,7 @@ let dead r e =
   evict r e;
   Queue.clear e.outq;
   e.out_len <- 0
+;;
 
 (* Drains the output queue with non-blocking writes; on a dead socket the
    entry is evicted and its queue dropped. Stops silently on EAGAIN. *)
@@ -246,10 +254,7 @@ let maybe_finalize r e =
       (* Bound the output drain: a peer that never reads must not pin
          the entry — [sweep] hard-closes evicted entries once
          [pong_timeout] elapses. *)
-      if not e.evict
-      then (
-        e.evict <- true;
-        e.evict_at <- Unix.gettimeofday ());
+      mark_evict e;
       sync_mask r e)
 ;;
 
@@ -349,7 +354,7 @@ let register r ~fd ~leftover fn ~release =
    | Finished -> e.finished <- true
    | Crashed _ ->
      e.finished <- true;
-     e.evict <- true);
+     mark_evict e);
   sync_mask r e;
   (* Upgrades completing after [begin_close] still get the orderly
      [-1] / 1001 signal instead of lingering until the drain deadline. *)
@@ -395,17 +400,25 @@ let sweep r now =
            then (
              let due = e.last_rx +. r.ping_interval in
              dl := min !dl due;
-             if now >= due && not e.closing
-             then (
-               let ping = Ax_ws.Frame.encode_ping () in
-               let n = String.length ping in
-               if e.out_len + n <= r.max_outq
+             if now >= due
+             then
+               if not e.closing
                then (
-                 Queue.add { s = ping; off = 0; len = n } e.outq;
-                 e.out_len <- e.out_len + n;
+                 let ping = Ax_ws.Frame.encode_ping () in
+                 let n = String.length ping in
+                 if e.out_len + n <= r.max_outq
+                 then (
+                   Queue.add { s = ping; off = 0; len = n } e.outq;
+                   e.out_len <- e.out_len + n;
+                   e.awaiting_pong <- true;
+                   e.ping_sent <- now;
+                   sync_mask r e)
+                 else (
+                   e.awaiting_pong <- true;
+                   e.ping_sent <- now))
+               else (
                  e.awaiting_pong <- true;
-                 e.ping_sent <- now;
-                 sync_mask r e))))
+                 e.ping_sent <- now)))
       r.conns;
     List.iter (evict r) !evicting;
     List.iter (maybe_finalize r) !evicting;

@@ -976,9 +976,7 @@ let%expect_test "stream drain round-trips arbitrary chunked payloads" =
 
 let%expect_test "parse_headers_only: empty header block and request-line limit" =
   let b0 = Bytes.of_string "GET / HTTP/1.0\r\n\r\n" in
-  (match
-     Request_parser.parse_headers_only b0 ~off:0 ~len:(Bytes.length b0)
-   with
+  (match Request_parser.parse_headers_only b0 ~off:0 ~len:(Bytes.length b0) with
    | `Headers (req, fr, off) ->
      Printf.printf
        "empty-head method=%s ver=%s fr=%s off=%d\n"
@@ -992,9 +990,7 @@ let%expect_test "parse_headers_only: empty header block and request-line limit" 
        off
    | `Need_more -> print_endline "empty-head=need-more"
    | `Error e -> Printf.printf "empty-head=err %s\n" (Error.to_debug_string e));
-  let long =
-    Bytes.of_string ("GET /" ^ String.make 9000 'a' ^ " HTTP/1.1\r\n\r\n")
-  in
+  let long = Bytes.of_string ("GET /" ^ String.make 9000 'a' ^ " HTTP/1.1\r\n\r\n") in
   (match
      Request_parser.parse_headers_only
        ~limits:{ Limits.default with max_request_line_bytes = 8192 }
@@ -1015,32 +1011,26 @@ let%expect_test "parse_headers_only: empty header block and request-line limit" 
 (* Feeds [wire] to a chunked decoder in [step]-byte slices so CRLF pairs
    split across feeds exercise the pending-CR path. *)
 let decode_chunked_sliced wire ~step =
-  let head =
-    "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
-  in
+  let head = "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" in
   let buf = Bytes.of_string (head ^ wire) in
-  match
-    Request_parser.parse_headers_only buf ~off:0 ~len:(Bytes.length buf)
-  with
+  match Request_parser.parse_headers_only buf ~off:0 ~len:(Bytes.length buf) with
   | `Headers (_req, fr, off) ->
     let dec = Request_parser.create_body_decoder ~max_bytes:65536 fr in
     let rec go pos acc =
       if pos >= Bytes.length buf
       then acc
-      else
+      else (
         let n = min step (Bytes.length buf - pos) in
-        match
-          Request_parser.feed_body dec ~buf ~off:pos ~len:n
-        with
+        match Request_parser.feed_body dec ~buf ~off:pos ~len:n with
         | `Chunk (s, c) -> go (pos + c) (acc ^ s)
-        | `Need_more c ->
-          if c = 0 then acc ^ "<stuck>" else go (pos + c) acc
+        | `Need_more c -> if c = 0 then acc ^ "<stuck>" else go (pos + c) acc
         | `Done _ -> acc ^ "<done>"
         | `Too_large -> acc ^ "<too-large>"
-        | `Error m -> acc ^ "<err:" ^ m ^ ">"
+        | `Error m -> acc ^ "<err:" ^ m ^ ">")
     in
     go off ""
   | _ -> "no-headers"
+;;
 
 let%expect_test "feed_body: CRLF split across feeds and line caps" =
   let body = "5\r\nhello\r\n0\r\nX-A: b\r\n\r\n" in
@@ -1048,9 +1038,7 @@ let%expect_test "feed_body: CRLF split across feeds and line caps" =
   Printf.printf "step3=%S\n" (decode_chunked_sliced body ~step:3);
   Printf.printf "step7=%S\n" (decode_chunked_sliced body ~step:7);
   (* Bare LF in a chunk-size line is still rejected. *)
-  Printf.printf
-    "bare-lf=%S\n"
-    (decode_chunked_sliced "5\nhello\r\n0\r\n\r\n" ~step:64);
+  Printf.printf "bare-lf=%S\n" (decode_chunked_sliced "5\nhello\r\n0\r\n\r\n" ~step:64);
   (* Chunk-size/extension line over 4096 bytes is rejected. *)
   Printf.printf
     "big-size=%S\n"
@@ -1058,9 +1046,10 @@ let%expect_test "feed_body: CRLF split across feeds and line caps" =
   (* Cumulative trailer over 16384 bytes is rejected. *)
   let trailer =
     "0\r\n"
-    ^ String.concat ""
-         (List.init 9 (fun i ->
-            "X-T" ^ string_of_int i ^ ": " ^ String.make 2000 'v' ^ "\r\n"))
+    ^ String.concat
+        ""
+        (List.init 9 (fun i ->
+           "X-T" ^ string_of_int i ^ ": " ^ String.make 2000 'v' ^ "\r\n"))
     ^ "\r\n"
   in
   Printf.printf "big-trailer=%S\n" (decode_chunked_sliced trailer ~step:65536);
