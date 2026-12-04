@@ -45,11 +45,11 @@ type error =
 
 let status_of_error err =
   match err.code with
-  | `Bad_request -> Ax.Status.bad_request
-  | `Unauthorized -> Ax.Status.unauthorized
-  | `Forbidden -> Ax.Status.forbidden
-  | `Not_found -> Ax.Status.not_found
-  | `Internal -> Ax.Status.internal_error
+  | `Bad_request -> Ax_types.Status.bad_request
+  | `Unauthorized -> Ax_types.Status.unauthorized
+  | `Forbidden -> Ax_types.Status.forbidden
+  | `Not_found -> Ax_types.Status.not_found
+  | `Internal -> Ax_types.Status.internal_error
 ;;
 
 type kind =
@@ -64,13 +64,13 @@ type ('req, 'res) proc =
   ; out_codec : 'res codec
   ; (* Erased wire dispatcher: raw codec string in, raw codec string out.
      Type safety is recovered at the boundary by the per-procedure codecs. *)
-    dispatch : Ax.Context.t -> string -> (string, error) result
-  ; invoke : Ax.Context.t -> 'req -> ('res, error) result
+    dispatch : Ax_core.Context.t -> string -> (string, error) result
+  ; invoke : Ax_core.Context.t -> 'req -> ('res, error) result
   }
 
 type entry =
   { kind : kind
-  ; dispatch : Ax.Context.t -> string -> (string, error) result
+  ; dispatch : Ax_core.Context.t -> string -> (string, error) result
   }
 
 type router = { procs : entry StringMap.t }
@@ -181,14 +181,14 @@ let route_name prefix path =
 ;;
 
 let fallback_ctx () =
-  Ax.Context.create
-    (Ax.Request.make
-       Ax.Method.Get
-       (Ax.Request.Target.make "/rpc")
-       Ax.Version.Http11
-       Ax.Headers.empty
-       Ax.Body.empty)
-    Ax.Router.Params.empty
+  Ax_core.Context.create
+    (Ax_types.Request.make
+       Ax_types.Method.Get
+       (Ax_types.Request.Target.make "/rpc")
+       Ax_types.Version.Http11
+       Ax_types.Headers.empty
+       Ax_types.Body.empty)
+    Ax_router.Params.empty
 ;;
 
 let mount
@@ -201,11 +201,11 @@ let mount
   =
   let prefix = normalize_prefix prefix in
   let json_respond version status body =
-    Ax.Response.make
+    Ax_types.Response.make
       ~version
       status
-      (Ax.Headers.of_list_exn [ "content-type", content_type ])
-      (Ax.Body.of_string body)
+      (Ax_types.Headers.of_list_exn [ "content-type", content_type ])
+      (Ax_types.Body.of_string body)
   in
   let err_respond version err =
     json_respond version (status_of_error err) (encode_error err)
@@ -214,18 +214,18 @@ let mount
     err_respond version { code = `Bad_request; message = msg }
   in
   let method_not_allowed version allow =
-    Ax.Response.make
+    Ax_types.Response.make
       ~version
-      Ax.Status.method_not_allowed
-      (Ax.Headers.of_list_exn [ "content-type", content_type; "allow", allow ])
-      (Ax.Body.of_string
+      Ax_types.Status.method_not_allowed
+      (Ax_types.Headers.of_list_exn [ "content-type", content_type; "allow", allow ])
+      (Ax_types.Body.of_string
          (encode_error
             { code = `Bad_request; message = "method not allowed for this procedure" }))
   in
   let run_query version ctx e =
-    match Ax.Extract.Query.string_opt "input" ctx with
+    match Ax_extract.Query.string_opt "input" ctx with
     | Error ex ->
-      bad_request version ("invalid query string: " ^ Ax.Extract.Extractor.to_string ex)
+      bad_request version ("invalid query string: " ^ Ax_extract.Extractor.to_string ex)
     | Ok raw ->
       let raw =
         match raw with
@@ -233,16 +233,16 @@ let mount
         | None -> ""
       in
       (match e.dispatch ctx raw with
-       | Ok out -> json_respond version Ax.Status.ok out
+       | Ok out -> json_respond version Ax_types.Status.ok out
        | Error err -> err_respond version err)
   in
   let run_mutation version ctx e =
-    match Ax.Extract.Body.raw_bounded ~max_bytes:max_body_bytes ctx with
-    | Error (Ax.Extract.Extractor.Body_too_large { max_bytes = maxb; actual_bytes = act })
+    match Ax_extract.Body.raw_bounded ~max_bytes:max_body_bytes ctx with
+    | Error (Ax_extract.Extractor.Body_too_large { max_bytes = maxb; actual_bytes = act })
       ->
       json_respond
         version
-        Ax.Status.payload_too_large
+        Ax_types.Status.payload_too_large
         (encode_error
            { code = `Bad_request
            ; message =
@@ -252,16 +252,16 @@ let mount
                  maxb
            })
     | Error ex ->
-      bad_request version ("invalid request body: " ^ Ax.Extract.Extractor.to_string ex)
+      bad_request version ("invalid request body: " ^ Ax_extract.Extractor.to_string ex)
     | Ok raw ->
       (match e.dispatch ctx raw with
-       | Ok out -> json_respond version Ax.Status.ok out
+       | Ok out -> json_respond version Ax_types.Status.ok out
        | Error err -> err_respond version err)
   in
   let dispatch ctx =
-    let req = Ax.Context.request ctx in
-    let version = Ax.Request.version req in
-    let path = Ax.Request.Target.path (Ax.Request.target req) in
+    let req = Ax_core.Context.request ctx in
+    let version = Ax_types.Request.version req in
+    let path = Ax_types.Request.Target.path (Ax_types.Request.target req) in
     match route_name prefix path with
     | None -> Ax_core.Error_handling.not_found ()
     | Some name ->
@@ -269,9 +269,9 @@ let mount
        | None ->
          err_respond version { code = `Not_found; message = "unknown procedure: " ^ name }
        | Some e ->
-         (match e.kind, Ax.Request.method_ req with
-          | `Query, Ax.Method.Get -> run_query version ctx e
-          | `Mutation, Ax.Method.Post -> run_mutation version ctx e
+         (match e.kind, Ax_types.Request.method_ req with
+          | `Query, Ax_types.Method.Get -> run_query version ctx e
+          | `Mutation, Ax_types.Method.Post -> run_mutation version ctx e
           | `Query, _ -> method_not_allowed version "GET"
           | `Mutation, _ -> method_not_allowed version "POST"))
   in
@@ -282,18 +282,21 @@ let mount
      sub-apps merge. [prefix ^ "/*"] also covers [prefix] itself, so
      prefix-root and nested unknown paths keep their JSON 404s. *)
   let methods =
-    [ Ax.Method.Get
-    ; Ax.Method.Post
-    ; Ax.Method.Put
-    ; Ax.Method.Delete
-    ; Ax.Method.Patch
-    ; Ax.Method.Head
-    ; Ax.Method.Options
-    ; Ax.Method.Connect
-    ; Ax.Method.Trace
+    [ Ax_types.Method.Get
+    ; Ax_types.Method.Post
+    ; Ax_types.Method.Put
+    ; Ax_types.Method.Delete
+    ; Ax_types.Method.Patch
+    ; Ax_types.Method.Head
+    ; Ax_types.Method.Options
+    ; Ax_types.Method.Connect
+    ; Ax_types.Method.Trace
     ]
   in
-  List.fold_left (fun app m -> Ax.App.route m (prefix ^ "/*") dispatch app) app methods
+  List.fold_left
+    (fun app m -> Ax_core.App.route m (prefix ^ "/*") dispatch app)
+    app
+    methods
 ;;
 
 let call router ?ctx proc input =

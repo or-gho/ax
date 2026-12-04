@@ -3,7 +3,11 @@ module Target : sig
 
   (** [make path] builds a target; [path] is the origin-form path beginning
       with ["/"] passed positionally, [query] excludes the leading ["?"]
-      and defaults to [""].
+      and defaults to [""]. When [?query] is absent and [path] contains a
+      literal [?], the string is split on the first [?]: the prefix becomes
+      the path and the remainder becomes the query (so
+      [make "/items?q=rice"] yields path ["/items"] and query
+      ["q=rice"]). An explicit [?query] always wins and disables splitting.
       Precondition: [String.length path > 0 && path.[0] = '/']. *)
   val make : ?query:string -> string -> t
 

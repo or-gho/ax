@@ -1,4 +1,4 @@
-(** Typed, codec-agnostic RPC procedures mounted onto [Ax.App.t].
+(** Typed, codec-agnostic RPC procedures mounted onto [Ax_core.App.t].
 
     Define procedures with {!query} (HTTP [GET], input passed via [?input=...]
     query parameter) and {!mutation} (HTTP [POST], input passed via request
@@ -33,7 +33,7 @@ type error =
   }
 
 (** Map an RPC {!error} to its corresponding HTTP status. *)
-val status_of_error : error -> Ax.Status.t
+val status_of_error : error -> Ax_types.Status.t
 
 (** {1 Procedures & Router} *)
 
@@ -46,7 +46,7 @@ val query
   :  string
   -> input:'req codec
   -> output:'res codec
-  -> (Ax.Context.t -> 'req -> ('res, error) result)
+  -> (Ax_core.Context.t -> 'req -> ('res, error) result)
   -> ('req, 'res) proc
 
 (** Define a side-effecting mutation procedure dispatched over HTTP [POST].
@@ -55,7 +55,7 @@ val mutation
   :  string
   -> input:'req codec
   -> output:'res codec
-  -> (Ax.Context.t -> 'req -> ('res, error) result)
+  -> (Ax_core.Context.t -> 'req -> ('res, error) result)
   -> ('req, 'res) proc
 
 (** Procedure name. *)
@@ -171,14 +171,14 @@ val mount
   -> ?content_type:string
   -> ?encode_error:(error -> string)
   -> router
-  -> Ax.App.t
-  -> Ax.App.t
+  -> Ax_core.App.t
+  -> Ax_core.App.t
 
 (** In-process typed invocation against a [router] without HTTP serialization
     overhead (useful for unit tests and server-side calls). *)
 val call
   :  router
-  -> ?ctx:Ax.Context.t
+  -> ?ctx:Ax_core.Context.t
   -> ('req, 'res) proc
   -> 'req
   -> ('res, error) result

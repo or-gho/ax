@@ -832,3 +832,62 @@ let%expect_test "Sse.Parser format->feed round-trips arbitrary events" =
        check_sse_parse_roundtrip);
   [%expect {| |}]
 ;;
+
+(* ---------- Request target query splitting (F25) ---------- *)
+
+let%expect_test "Request.get splits inline ?query into target path+query" =
+  let req = Request.get "/items?q=rice&limit=10" in
+  let t = Request.target req in
+  Printf.printf "path=%S query=%S\n" (Request.Target.path t) (Request.Target.query t);
+  let req2 = Request.get "/items" ~query:"q=rice&limit=10" in
+  let t2 = Request.target req2 in
+  Printf.printf
+    "explicit path=%S query=%S\n"
+    (Request.Target.path t2)
+    (Request.Target.query t2);
+  let req3 = Request.post ~body:(Body.of_string "x") "/receipt/INV-1?format=a4" in
+  let t3 = Request.target req3 in
+  Printf.printf
+    "post path=%S query=%S\n"
+    (Request.Target.path t3)
+    (Request.Target.query t3);
+  [%expect
+    {|
+    path="/items" query="q=rice&limit=10"
+    explicit path="/items" query="q=rice&limit=10"
+    post path="/receipt/INV-1" query="format=a4"
+    |}]
+;;
+
+let gen_target_input =
+  QCheck.pair (QCheck.map (fun s -> "/" ^ s) QCheck.string) (QCheck.option QCheck.string)
+;;
+
+let check_target_split (path, query) =
+  let t =
+    match query with
+    | Some q -> Request.Target.make ~query:q path
+    | None -> Request.Target.make path
+  in
+  let p = Request.Target.path t
+  and q = Request.Target.query t in
+  (match query with
+   | Some expected -> p = path && q = expected
+   | None ->
+     (match String.index_opt path (Char.chr 63) with
+      | Some i ->
+        p = String.sub path 0 i && q = String.sub path (i + 1) (String.length path - i - 1)
+      | None -> p = path && q = ""))
+  && String.length p > 0
+  && p.[0] = Char.chr 47
+;;
+
+let%expect_test "Request.Target query split round-trips arbitrary inputs" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"request target split"
+       ~count:500
+       gen_target_input
+       check_target_split);
+  [%expect {||}]
+;;

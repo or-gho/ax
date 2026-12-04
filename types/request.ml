@@ -6,7 +6,15 @@ module Target = struct
 
   let make ?query path =
     assert (String.length path > 0 && path.[0] = '/');
-    { path; query = Option.value query ~default:"" }
+    match query with
+    | Some q -> { path; query = q }
+    | None ->
+      (match String.index_opt path '?' with
+       | Some i ->
+         let p = String.sub path 0 i in
+         let q = String.sub path (i + 1) (String.length path - i - 1) in
+         { path = p; query = q }
+       | None -> { path; query = "" })
   ;;
 
   let path t = t.path
