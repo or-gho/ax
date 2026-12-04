@@ -66,6 +66,19 @@ let bench_router () =
           ])
        probes)
   |> List.concat
+  |> fun rows ->
+  rows
+  @ [ Bench_harness.measure
+        "router.radix_hit"
+        ~warmup:10_000
+        ~iters:micro_iters
+        (fun () -> ignore (Ax_router.Radix.lookup radix Method.Get "/api/v1/users/12345"))
+    ; Bench_harness.measure
+        "router.radix_miss"
+        ~warmup:10_000
+        ~iters:micro_iters
+        (fun () -> ignore (Ax_router.Radix.lookup radix Method.Get "/no/such/route/here"))
+    ]
 ;;
 
 (* ---------- 2. HTTP/1.1 request parsing ---------- *)
@@ -460,13 +473,47 @@ let bench_poller () =
   Io.Poller.close p;
   Unix.close a;
   Unix.close b;
-  [ { Bench_harness.name = "poller.wait.readiness"
+  [ { Bench_harness.name = "poller.wait"
     ; iterations = iters
     ; seconds = secs
     ; ops_per_sec = float_of_int iters /. secs
     ; ns_per_op = secs *. 1e9 /. float_of_int iters
     ; words_per_op = words
     }
+  ]
+;;
+
+(* ---------- 5d. WebSocket frame decoder ---------- *)
+
+let bench_ws_decoder () =
+  let payload = String.make 256 'x' in
+  let frame =
+    Bytes.of_string
+      (Ws.Frame.encode_masked_client_frame ~opcode:0x1 ~fin:true ~payload ())
+  in
+  let flen = Bytes.length frame in
+  let d = Ws.Decoder.create ~require_mask:true () in
+  [ Bench_harness.measure "ws.decoder_feed" ~warmup:10_000 ~iters:micro_iters (fun () ->
+      match Ws.Decoder.feed d frame ~off:0 ~len:flen with
+      | Ok _ -> ()
+      | Error _ -> assert false)
+  ]
+;;
+
+(* ---------- 5e. RPC typed response decoding ---------- *)
+
+let bench_rpc_decode () =
+  let proc =
+    Ax_rpc.query "bench_ping" ~input:Ax_rpc.unit ~output:Ax_rpc.int (fun _ () -> Ok 42)
+  in
+  [ Bench_harness.measure
+      "rpc.decode_response"
+      ~warmup:10_000
+      ~iters:micro_iters
+      (fun () ->
+         match Ax_rpc.Client.decode_response proc ~status:200 ~body:"42" with
+         | Ok _ -> ()
+         | Error _ -> assert false)
   ]
 ;;
 
@@ -478,7 +525,7 @@ let bench_groups () =
   [ "router", bench_router
   ; ( "http1.parse"
     , fun () ->
-        [ bench_parse "http1.parse.get" get_req; bench_parse "http1.parse.post" post_req ]
+        [ bench_parse "http1.parse_get" get_req; bench_parse "http1.parse_post" post_req ]
     )
   ; "http1.serialize", bench_serialize
   ; ("pipeline", fun () -> [ bench_pipeline () ])
@@ -486,6 +533,8 @@ let bench_groups () =
   ; "tcp.loopback", bench_tcp
   ; "tcp.concurrent", bench_tcp_concurrent
   ; "poller", bench_poller
+  ; "ws.decoder", bench_ws_decoder
+  ; "rpc.decode", bench_rpc_decode
   ]
 ;;
 
@@ -523,5 +572,6 @@ let () =
       List.for_all (fun s -> contains_sub r.Bench_harness.name s) !substrs)
   in
   Bench_harness.print_table results;
-  List.iter print_endline !extra_lines
+  if List.exists (fun r -> contains_sub r.Bench_harness.name "poller.wait") results
+  then List.iter print_endline !extra_lines
 ;;

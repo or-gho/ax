@@ -6,7 +6,7 @@ description:
   "tRPC-style typed query/mutation procedures with pluggable codecs, mountable onto any Ax.App.t. Zero dependencies beyond ax."
 maintainer: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
 authors: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
-license: "LICENSE"
+license: "Apache-2.0"
 tags: ["web" "framework" "rpc"]
 homepage: "https://github.com/or-gho/ax"
 doc: "https://github.com/or-gho/ax#readme"

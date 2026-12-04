@@ -31,3 +31,7 @@ compile_commands.json
 
 # Jujutsu merge-conflict scratch dirs
 .jjconflict-*/
+
+# bench/compare build artifacts
+bench/compare/.build/
+bench/compare/rust_axum/target/

@@ -44,59 +44,94 @@
   + `Gc.quick_stat`): 10k-iteration warmup, calibrated `N` iterations, reports
   ops/sec, ns/op, and heap words/op (empty-loop baseline subtracted). Prints a
   Markdown table.
-- `bench_ax.ml` — six scenarios: router lookup (Simple vs Radix, 51 routes,
-  early/middle/late/param/404 probes), HTTP/1.1 request parsing (small GET,
-  ~420 B POST), response serialization (`serialize` vs `serialize_into`),
-  in-memory `App.handle` pipeline (Radix + Logger + Cors + Extract),
-  single-stream loopback TCP keep-alive (`Ax_io.Listener` port 0 +
-  `Ax_io.Connection`), and `tcp.concurrent_4w` — 8 concurrent keep-alive client
-  domains × 1,000 requests through `Ax_io.Server.serve ~workers:4`
-  (SO_REUSEPORT + `poll(2)` worker pool), 8,000 requests total.
+- `bench_ax.ml` — scenarios: router lookup (Simple vs Radix, 51 routes,
+  early/middle/late/param/404 probes plus canonical `router.radix_hit` /
+  `router.radix_miss` rows), HTTP/1.1 request parsing (`http1.parse_get`,
+  `http1.parse_post`), response serialization (`http1.serialize.alloc`,
+  `http1.serialize_into`), in-memory `App.handle` pipeline
+  (`pipeline.app_handle`), `io.connection_feed` (feed + drain on the worker
+  write slab), `poller.wait` (socketpair readiness latency, epoll/poll via
+  `AX_POLLER`), `ws.decoder_feed` (masked client frame decode),
+  `rpc.decode_response` (typed RPC output decode), single-stream loopback
+  TCP keep-alive (`tcp.loopback`), and `tcp.concurrent_4w` — 8 concurrent
+  keep-alive client threads × 1,000 requests through
+  `Ax_io.Server.serve ~workers:4` (SO_REUSEPORT + `poll(2)` worker pool),
+  8,000 requests total.
+- `compare/` — ephemeral cross-framework HTTP benchmark harness (Nix flake
+  + `oha`); see [Cross-framework comparison](#cross-framework-comparison)
+  below. Excluded from the dune build via `(data_only_dirs compare)`.
 
-Run with `dune build @bench` (or `dune exec bench/bench_ax.exe`).
+Run with `dune build @bench` (or `dune exec bench/bench_ax.exe`). Filter by
+substring, e.g. `bench_ax.exe --micro` (skip TCP) or
+`bench_ax.exe tcp.concurrent_4w`.
 
-## Baseline Results (stock OCaml 5.4, this machine)
+## Baseline Results (`main`, OCaml 5.5.0, this machine)
 
-| Benchmark | Iterations | ops/sec | ns/op | words/op |
-|---|---:|---:|---:|---:|
-| router.simple.early | 100000 | 399453 | 2503.4 | 537.39 |
-| router.radix.early | 100000 | 10004064 | 100.0 | 57.67 |
-| router.simple.middle | 100000 | 204339 | 4893.8 | 1315.96 |
-| router.radix.middle | 100000 | 3997735 | 250.1 | 125.83 |
-| router.simple.late | 100000 | 195253 | 5121.6 | 1315.96 |
-| router.radix.late | 100000 | 3062229 | 326.6 | 125.83 |
-| router.simple.param | 100000 | 192769 | 5187.6 | 1384.11 |
-| router.radix.param | 100000 | 3647221 | 274.2 | 138.94 |
-| router.simple.404 | 100000 | 227894 | 4388.0 | 1281.88 |
-| router.radix.404 | 100000 | 8200809 | 121.9 | 41.94 |
-| http1.parse.get | 100000 | 941592 | 1062.0 | 319.81 |
-| http1.parse.post | 100000 | 313586 | 3188.9 | 884.72 |
-| http1.serialize.alloc | 100000 | 1436573 | 696.1 | 157.27 |
-| http1.serialize_into | 100000 | 1379805 | 724.7 | 159.90 |
-| pipeline.app_handle | 100000 | 473750 | 2110.8 | 508.56 |
-| tcp.loopback | 5000 | 8005 | 124927.0 | 1098.47 |
-| tcp.concurrent_4w | 8000 | 869 | 1150933.6 | 800.99 |
+| Benchmark | Iterations | ops/sec (main) | ns/op (main) | words/op (main) | ops/sec (oxcaml 5.4.0-ox9) | words/op (oxcaml) |
+|---|---:|---:|---:|---:|---:|---:|
+| router.simple.early | 100000 | 297196 | 3364.8 | 741.86 | 421541 | 740.00 |
+| router.radix.early | 100000 | 12569086 | 79.6 | 15.73 | 12279126 | 16.00 |
+| router.simple.middle | 100000 | 149248 | 6700.2 | 1979.18 | 186144 | 1976.00 |
+| router.radix.middle | 100000 | 3671324 | 272.4 | 41.94 | 4633720 | 42.00 |
+| router.simple.late | 100000 | 152500 | 6557.4 | 1979.17 | 188366 | 1976.00 |
+| router.radix.late | 100000 | 2567726 | 389.4 | 41.94 | 2856338 | 42.00 |
+| router.simple.param | 100000 | 144159 | 6936.8 | 2047.34 | 175365 | 2040.00 |
+| router.radix.param | 100000 | 5735643 | 174.3 | 52.43 | 6821227 | 54.00 |
+| router.simple.404 | 100000 | 158637 | 6303.7 | 1945.10 | 206522 | 1947.00 |
+| router.radix.404 | 100000 | 47100550 | 21.2 | 0.00 | 49240479 | 0.00 |
+| router.radix_hit | 100000 | 5663463 | 176.6 | 52.43 | 6870502 | 54.00 |
+| router.radix_miss | 100000 | 47505992 | 21.0 | 0.00 | 50914105 | 0.00 |
+| http1.parse_get | 100000 | 1513113 | 660.9 | 191.36 | 2237392 | 106.00 |
+| http1.parse_post | 100000 | 493510 | 2026.3 | 542.63 | 787116 | 257.00 |
+| http1.serialize.alloc | 100000 | 3686620 | 271.3 | 62.91 | 3820575 | 50.00 |
+| http1.serialize_into | 100000 | 3648553 | 274.1 | 44.56 | 3918336 | 29.00 |
+| pipeline.app_handle | 100000 | 831664 | 1202.4 | 188.74 | 1085435 | 160.00 |
+| io.connection_feed | 100000 | 625473 | 1598.8 | 225.44 | 753568 | 143.00 |
+| poller.wait | 20000 | 281471 | 3552.8 | 0.00 | 238806 | 0.00 |
+| ws.decoder_feed | 100000 | 1063297 | 940.5 | 57.67 | 2162904 | 50.00 |
+| rpc.decode_response | 100000 | 65566734 | 15.3 | 5.24 | 66481281 | 2.00 |
+| tcp.loopback | 5000 | 9260 | 107991.8 | 871.45 | 10363 | 774.00 |
+| tcp.concurrent_4w | 8000 | 13355 | 74881.0 | 895.39 | 38759 | 795.85 |
+
+Reproduce:
+
+```sh
+just bench-micro                                        # all non-TCP rows
+dune build @bench && ./_build/default/bench/bench_ax.exe tcp.concurrent_4w
+dune build @bench && ./_build/default/bench/bench_ax.exe tcp.loopback
+```
 
 Notes:
 
 - `Ax_router.Radix` is 17–41× faster than `Ax_router.Simple` across all probe
   categories; `Simple` cost grows linearly with route count (early→late),
   `Radix` stays flat.
-- `http1.parse.*` measures a fresh parser per request (alloc included);
+- `http1.parse_*` measures a fresh parser per request (alloc included);
   `serialize.alloc` rebuilds the `Response.t` per iteration because
   `Body.take` consumes bodies (single-use by contract).
+- `io.connection_feed` mirrors the worker steady-state keep-alive loop:
+  one reusable 32 KiB slab per "worker", `feed` + `read_out` drain per
+  request.
+- `poller.wait` is socketpair ping-pong readiness latency; run under
+  `AX_POLLER=epoll` or `AX_POLLER=poll` to compare backends (selected
+  backend is printed after the table).
+- `ws.decoder_feed` decodes one masked 256-byte client text frame per
+  iteration; `rpc.decode_response` decodes a typed `int` RPC output.
 - `tcp.loopback` is a sequential ping-pong (one outstanding request), so
   ns/op reflects syscall + context-switch latency, not pipelined throughput.
-- `tcp.concurrent_4w` measures aggregate throughput of the N-domain worker
-  pool. On stock OCaml 5.4 it is *slower* per-request than the single stream
-  (more domains → more GC safepoint/scheduling overhead on 4 cores); a
-  `workers=1` control run measured ~4.4K ops/sec vs ~0.9K at `workers=4`.
-  This is precisely the multicore overhead the OxCaml branch should attack —
-  the numbers are the baseline to beat, not a target.
+- `tcp.concurrent_4w` measures aggregate throughput of the 4-domain worker
+  pool (8 keep-alive clients × 1,000 requests). On OCaml 5.5 it now beats
+  the single stream (~13.4K vs ~9.3K ops/sec) — the multicore overhead seen
+  on OCaml 5.4 is gone; `words/op` remains the oxcaml comparison metric.
 - `words/op` is the OxCaml comparison metric: the zero-allocation branch
   should drive parser/serializer/router numbers toward ~0.
 
 ## OxCaml branch results (`5.4.0-ox9`, this machine)
+
+> Historical: measured on stock OCaml **5.4** vs an earlier oxcaml
+> snapshot. Current numbers for both tracks live in the
+> [Baseline Results](#baseline-results-main-ocaml-550-this-machine)
+> table above (`main` = OCaml 5.5, `oxcaml` = 5.4.0-ox9).
 
 Batch 9A landed the zero-allocation hot path: span-backed
 `Request`/`Headers` fields (`int16#` offset+length into the caller's
@@ -130,3 +165,52 @@ Zero-allocation is enforced, not just measured: `types/dune` and
 `serialize_into`, `Target.path`, and `Connection.{feed,read_out}`
 snapshot their exact residual allocations so any regression fails the
 suite.
+
+## Cross-framework comparison (`bench/compare/`)
+
+`bench/compare/` contains a self-contained, Nix-flake benchmark harness
+comparing ax against Axum (Rust), Gin (Go), and Hono (Bun) on three
+TechEmpower-style endpoints (`GET /plaintext`, `GET /json`,
+`GET /users/:id`). It is excluded from the dune build
+(`(data_only_dirs compare)` in `bench/dune`), so `dune build`/`@runtest`
+never see it.
+
+Targets (all minimal, identical responses, 4 workers each):
+
+- `ax_server.ml` — ax + ax-yojson, `workers = 4`, SO_REUSEPORT; built with
+  the opam-installed `ax`/`ax-yojson` via `ocamlfind` (the nix shell only
+  provides the *other* toolchains).
+- `rust_axum/` — axum 0.8 + tokio multi-thread (4 worker threads).
+- `go_gin/` — gin ReleaseMode, `GOMAXPROCS=4`.
+- `ts_hono/` — hono on Bun.
+
+Reproduce (requires Nix with flakes enabled):
+
+```sh
+nix develop ./bench/compare -c ./bench/compare/run_compare.sh --duration 10s --connections 64 --threads 4
+# subset: --targets ax,rust,go,ts   faster smoke: --duration 2s --connections 8
+```
+
+The script builds each server once (cargo/go/bun install are cached by the
+toolchains), then for every target: picks an ephemeral port, waits for a
+`/plaintext` healthcheck, runs a 2s `oha` warmup, and measures 10s `oha`
+runs per endpoint. Output is a Markdown table with req/sec, p50, p99, and
+main-process RSS (MB). `--skip-build` reuses previous binaries.
+
+### OxCaml (`5.4.0-ox9`) ax numbers
+
+With the OxCaml opam switch (`~/.opam/5.4.0-ox9`) prepended to `PATH`
+inside `nix develop`, the same harness measures ax on OxCaml
+(`ocamlfind ocamlopt -version` = `5.4.0+ox`; the script's target label
+still prints the hardcoded `ax (OCaml 5.5, 4 workers)` string — the
+binary is OxCaml):
+
+| Endpoint | req/sec (oxcaml) | p50 (ms) | p99 (ms) | RSS (MB) |
+|---|---:|---:|---:|---:|
+| `/plaintext` | 140757.7 | 0.210 | 3.157 | 44.9 |
+| `/json` | 141441.5 | 0.211 | 2.944 | 44.9 |
+| `/users/42` | 140537.2 | 0.238 | 2.798 | 44.9 |
+
+The same harness on stock OCaml 5.5 measured ~122–144K req/sec across
+the three endpoints (run-to-run variance ~±8%); OxCaml is in the same
+throughput band with higher RSS.

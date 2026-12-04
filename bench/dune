@@ -1,6 +1,8 @@
+(data_only_dirs compare)
+
 (executable
  (name bench_ax)
- (libraries ax ax_http1 unix threads.posix))
+ (libraries ax ax_http1 ax_rpc unix threads.posix))
 
 (rule
  (alias bench)

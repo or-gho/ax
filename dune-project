@@ -12,7 +12,7 @@
 
 (maintainers "or-gho <135854002+or-gho@users.noreply.github.com>")
 
-(license LICENSE)
+(license Apache-2.0)
 
 (documentation https://github.com/or-gho/ax#readme)
 

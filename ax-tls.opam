@@ -6,7 +6,7 @@ description:
   "TLS listener and certificate helpers for ax backed by the tls and x509 libraries."
 maintainer: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
 authors: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
-license: "LICENSE"
+license: "Apache-2.0"
 homepage: "https://github.com/or-gho/ax"
 doc: "https://github.com/or-gho/ax#readme"
 bug-reports: "https://github.com/or-gho/ax/issues"
