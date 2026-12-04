@@ -6,7 +6,7 @@ description:
   "Deflate response-compression middleware for ax, isolated so the core ax package has zero third-party runtime dependencies."
 maintainer: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
 authors: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
-license: "LICENSE"
+license: "Apache-2.0"
 tags: ["web" "framework" "middleware"]
 homepage: "https://github.com/or-gho/ax"
 doc: "https://github.com/or-gho/ax#readme"

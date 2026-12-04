@@ -5,7 +5,7 @@ synopsis: "Yojson body codec for ax"
 description: "JSON request/response body codec for ax backed by yojson."
 maintainer: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
 authors: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
-license: "LICENSE"
+license: "Apache-2.0"
 tags: ["web" "framework"]
 homepage: "https://github.com/or-gho/ax"
 doc: "https://github.com/or-gho/ax#readme"

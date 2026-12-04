@@ -6,7 +6,7 @@ description:
   "HMAC-SHA256 session cookies and constant-time crypto helpers for ax, built on digestif and mirage-crypto-rng."
 maintainer: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
 authors: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
-license: "LICENSE"
+license: "Apache-2.0"
 tags: ["web" "framework" "crypto"]
 homepage: "https://github.com/or-gho/ax"
 doc: "https://github.com/or-gho/ax#readme"

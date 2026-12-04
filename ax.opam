@@ -7,7 +7,7 @@ description:
   "ax is an OCaml 5.5 web framework providing a typed router, an HTTP/1.1 engine with streaming bodies, a Poller-based socket reactor with graceful shutdown, WebSocket support, and composable middleware (CORS, sessions, compression, static files)."
 maintainer: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
 authors: ["or-gho <135854002+or-gho@users.noreply.github.com>"]
-license: "LICENSE"
+license: "Apache-2.0"
 tags: ["web" "framework"]
 homepage: "https://github.com/or-gho/ax"
 doc: "https://github.com/or-gho/ax#readme"
