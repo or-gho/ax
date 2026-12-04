@@ -439,7 +439,9 @@ static void backend_remove (ax_poller *p, int fd)
       if (epoll_ctl (p->kq, EPOLL_CTL_DEL, fd, NULL) < 0)
         {
           int e = errno;
-          if (e != ENOENT && e != EBADF)
+          /* ESRCH: transient teardown/race cleanup — the fd is already
+             gone from the set, which is the desired end state. */
+          if (e != ENOENT && e != EBADF && e != ESRCH)
             caml_unix_error (e, "epoll_ctl", Nothing);
         }
       return;

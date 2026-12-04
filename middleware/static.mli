@@ -24,11 +24,15 @@ val default_config : prefix:string -> root:string -> config
     - Directory paths resolve to [index] (default ["index.html"]).
     - Files larger than [max_file_bytes] return
       [413 Payload Too Large].
-    - Responses carry [Content-Type] (built-in MIME table), a strong
-      [ETag] derived from (mtime, size), and [Accept-Ranges: bytes].
-      [If-None-Match] yields [304 Not Modified]; a single
-      [Range: bytes=start-end] yields [206 Partial Content] or
-      [416 Range Not Satisfiable]. [HEAD] returns headers only. *)
+    - Responses carry [Content-Type] (built-in MIME table), a weak
+      [W/"..."] [ETag] derived from (size, mtime), and
+      [Accept-Ranges: bytes]. [If-None-Match] yields
+      [304 Not Modified]. [HEAD] always returns headers only (never a
+      partial entity). For [GET], a single [Range: bytes=start-end]
+      yields [206 Partial Content] or [416 Range Not Satisfiable];
+      [If-Range] disables range processing when its validator does not
+      strongly match the current entity (weak validators never match per
+      RFC 9110 §13.1.5). *)
 val layer : config -> Ax_core.Middleware.t
 
 (** Convenience shorthand for [layer (default_config ~prefix ~root)]. *)

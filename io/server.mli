@@ -28,6 +28,18 @@ val stream_bodies : config -> bool
 (** Returns [config] with pull-based request body streaming set to [b]. *)
 val with_stream_bodies : bool -> config -> config
 
+(** Maximum time in milliseconds the server drains in-flight requests and
+    upgraded (WebSocket) connections after [shutdown] flips before
+    force-closing stragglers. Default [max_int] (unbounded) so the
+    deprecated [shutdown_grace_ms] alias controls the budget unless this
+    field is set explicitly; [0] force-closes immediately. The effective
+    drain budget is [min shutdown_grace_ms shutdown_timeout_ms]. *)
+val shutdown_timeout_ms : config -> int
+
+(** Returns [config] with the shutdown drain budget set to [ms]. *)
+val with_shutdown_timeout_ms : int -> config -> config
+
+
 (** Cooperative WebSocket heartbeat: idle upgraded connections receive a
     Ping frame every [ws_ping_interval_ms] (default 30_000; [0] disables
     pings). A connection that sends no bytes within [ws_pong_timeout_ms]
@@ -62,18 +74,6 @@ val max_upgraded_connections : config -> int
 
 (** Returns [config] with the deprecated upgrade cap alias set to [n]. *)
 val with_max_upgraded_connections : int -> config -> config
-
-(** Maximum time workers spend draining in-flight requests and upgraded
-    sockets during shutdown, in milliseconds (default [5_000], [>= 0]).
-    The effective drain bound is [min shutdown_grace_ms
-    shutdown_timeout_ms]; [shutdown_grace_ms] is deprecated — prefer
-    [with_shutdown_timeout_ms], which keeps both fields consistent. *)
-val shutdown_timeout_ms : config -> int
-
-(** Returns [config] with the shutdown drain timeout set to [n]
-    milliseconds; also raises [shutdown_grace_ms] to at least [n] so the
-    effective bound is exactly [n]. *)
-val with_shutdown_timeout_ms : int -> config -> config
 
 (** Alias for [default]; the production-safe preset (16 KiB headers,
     10 MiB bodies, 5 s read/write, 60 s keep-alive idle, 10 s shutdown

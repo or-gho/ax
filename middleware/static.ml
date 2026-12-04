@@ -119,11 +119,12 @@ let mime_of_path path =
   | _ -> "application/octet-stream"
 ;;
 
-(* Strong entity-tag from (size, mtime): changes to either invalidate
-   caches without leaking inode or path information. *)
+(* Strong entity-tag would pin clients to inode-ish metadata; a weak
+   validator derived from (size, mtime) is sufficient for If-None-Match
+   and keeps the tag honest about its strength. *)
 let etag_of_stat (st : Unix.stats) =
   let mt = Int64.to_int (Int64.of_float (st.st_mtime *. 1e9)) in
-  Printf.sprintf "\"%x-%x\"" st.st_size mt
+  Printf.sprintf "W/\"%x-%x\"" st.st_size mt
 ;;
 
 let tag_match etag if_none_match =
@@ -204,43 +205,51 @@ let resolve version canonical_root candidate index =
    [Some (Some (start, len))] satisfiable, [Some None] unsatisfiable
    (416), [None] absent or malformed (serve the full entity). *)
 let parse_range headers size =
-  match Ax_types.Headers.get headers "range" with
-  | None -> None
-  | Some v ->
-    let v = String.trim v in
-    let unit = "bytes=" in
-    if
-      String.length v <= String.length unit
-      || String.sub v 0 (String.length unit) <> unit
-      || String.contains v ','
-    then None
-    else (
-      let spec =
-        String.sub v (String.length unit) (String.length v - String.length unit)
-      in
-      let dash = String.index_opt spec '-' in
-      match dash with
-      | None -> None
-      | Some d ->
-        let a = String.sub spec 0 d in
-        let b = String.sub spec (d + 1) (String.length spec - d - 1) in
-        let parse s =
-          try Some (int_of_string (String.trim s)) with
-          | _ -> None
+  if size = 0
+  then None
+  else (
+    match Ax_types.Headers.get headers "range" with
+    | None -> None
+    | Some v ->
+      let v = String.trim v in
+      let unit = "bytes=" in
+      if
+        String.length v <= String.length unit
+        || String.sub v 0 (String.length unit) <> unit
+        || String.contains v ','
+      then None
+      else (
+        let spec =
+          String.sub v (String.length unit) (String.length v - String.length unit)
         in
-        (match parse a, parse b with
-         | Some lo, Some hi when a <> "" && b <> "" ->
-           if lo < 0 || hi < lo || lo >= size
-           then Some None
-           else (
-             let en = min hi (size - 1) in
-             Some (Some (lo, en - lo + 1)))
-         | Some lo, None when a <> "" && b = "" ->
-           if lo < 0 || lo >= size then Some None else Some (Some (lo, size - lo))
-         | None, Some hi when a = "" && b <> "" && hi > 0 ->
-           let len = min hi size in
-           Some (Some (size - len, len))
-         | _ -> None))
+        let dash = String.index_opt spec '-' in
+        match dash with
+        | None -> None
+        | Some d ->
+          let a = String.sub spec 0 d in
+          let b = String.sub spec (d + 1) (String.length spec - d - 1) in
+          let parse s =
+            let s = String.trim s in
+            if
+              String.length s > 0
+              && String.length s <= 18
+              && String.for_all (fun c -> c >= '0' && c <= '9') s
+            then Some (int_of_string s)
+            else None
+          in
+          (match parse a, parse b with
+           | Some lo, Some hi when a <> "" && b <> "" ->
+             if lo < 0 || hi < lo || lo >= size
+             then Some None
+             else (
+               let en = min hi (size - 1) in
+               Some (Some (lo, en - lo + 1)))
+           | Some lo, None when a <> "" && b = "" ->
+             if lo < 0 || lo >= size then Some None else Some (Some (lo, size - lo))
+           | None, Some hi when a = "" && b <> "" && hi > 0 ->
+             let len = min hi size in
+             Some (Some (size - len, len))
+           | _ -> None)))
 ;;
 
 let with_cache_control cache_control h =
@@ -266,16 +275,20 @@ let base_headers path (st : Unix.stats) etag cache_control =
     cache_control
 ;;
 
-let read_slice path (st : Unix.stats) off len =
+(* Reads [len] bytes at [off]; [Error ()] when the file vanished, became
+   unreadable, or shrank between [stat] and read — callers must not emit
+   entity headers for a body that cannot be produced. *)
+let read_slice path off len =
   try
-    In_channel.with_open_bin path (fun ic ->
-      In_channel.seek ic (Int64.of_int off);
-      really_input_string ic len)
+    Ok
+      (In_channel.with_open_bin path (fun ic ->
+         In_channel.seek ic (Int64.of_int off);
+         really_input_string ic len))
   with
-  | _ -> ""
+  | Unix.Unix_error _ | Sys_error _ | End_of_file -> Error ()
 ;;
 
-let read_file path st = read_slice path st 0 st.st_size
+let read_file path (st : Unix.stats) = read_slice path 0 st.st_size
 
 (* Emits the entity response: 304 on [If-None-Match], 206 on a satisfiable
    single range, 416 on an unsatisfiable one, else 200 (or a headers-only
@@ -319,10 +332,15 @@ let partial_response
   in
   let body =
     if http_method = Ax_types.Method.Head
-    then Ax_types.Body.empty
-    else Ax_types.Body.of_string (read_slice path st start len)
+    then Ok Ax_types.Body.empty
+    else (
+      match read_slice path start len with
+      | Ok s -> Ok (Ax_types.Body.of_string s)
+      | Error () -> Error ())
   in
-  Ax_types.Response.make ~version (status 206 "Partial Content") h body
+  match body with
+  | Error () -> text_response version Ax_types.Status.not_found "404 Not Found"
+  | Ok b -> Ax_types.Response.make ~version (status 206 "Partial Content") h b
 ;;
 
 let full_response version http_method path (st : Unix.stats) etag cache_control =
@@ -330,12 +348,25 @@ let full_response version http_method path (st : Unix.stats) etag cache_control 
   if http_method = Ax_types.Method.Head
   then Ax_types.Response.make ~version Ax_types.Status.ok h Ax_types.Body.empty
   else (
-    let contents = read_file path st in
-    Ax_types.Response.make
-      ~version
-      Ax_types.Status.ok
-      h
-      (Ax_types.Body.of_string contents))
+    match read_file path st with
+    | Error () -> text_response version Ax_types.Status.not_found "404 Not Found"
+    | Ok contents ->
+      Ax_types.Response.make
+        ~version
+        Ax_types.Status.ok
+        h
+        (Ax_types.Body.of_string contents))
+;;
+
+(* RFC 9110 §13.1.5: [If-Range] uses strong comparison — a weak validator
+   ([W/"..."]) on either side can never match, so Range processing is
+   skipped and the full representation is served. *)
+let if_range_matches if_range etag =
+  let weak s =
+    let s = String.trim s in
+    String.length s >= 2 && String.sub s 0 2 = "W/"
+  in
+  (not (weak if_range)) && (not (weak etag)) && String.trim if_range = etag
 ;;
 
 let entity_response
@@ -358,12 +389,24 @@ let entity_response
     in
     if not_modified
     then not_modified_response version etag cache_control
+    else if http_method = Ax_types.Method.Head
+    then full_response version http_method path st etag cache_control
     else (
-      match parse_range req_headers st.st_size with
-      | Some None -> unsatisfiable_response version st
-      | Some (Some range) ->
-        partial_response version http_method path st etag cache_control range
-      | None -> full_response version http_method path st etag cache_control))
+      (* [If-Range]: a present validator that does not strongly match the
+         current entity disables Range processing (RFC 9110 §13.1.5). *)
+      let range_allowed =
+        match Ax_types.Headers.get req_headers "if-range" with
+        | Some v -> if_range_matches v etag
+        | None -> true
+      in
+      if not range_allowed
+      then full_response version http_method path st etag cache_control
+      else (
+        match parse_range req_headers st.st_size with
+        | Some None -> unsatisfiable_response version st
+        | Some (Some range) ->
+          partial_response version http_method path st etag cache_control range
+        | None -> full_response version http_method path st etag cache_control)))
 ;;
 
 let method_not_allowed version =

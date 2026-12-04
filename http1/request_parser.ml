@@ -366,6 +366,11 @@ type cstate =
   | C_trailer
   | C_done
 
+(* Finite caps for chunked framing lines: a single chunk-size/extension
+   line and the cumulative trailer block. *)
+let max_chunk_line_bytes = 4096
+let max_trailer_bytes = 16384
+
 type body_decoder =
   { framing : body_framing
   ; max_bytes : int
@@ -375,6 +380,8 @@ type body_decoder =
   ; mutable eol : int
   ; mutable chunk_left : int
   ; line : Buffer.t
+  ; mutable pending_cr : bool
+  ; mutable trailer_bytes : int
   ; mutable done_ : bool
   }
 
@@ -409,31 +416,36 @@ let parse_headers_only ?(limits = Limits.default) buf ~off ~len =
   then `Need_more
   else (
     let q = find_lf_from buf off stop in
-    if q <= off || q >= h || Bytes.unsafe_get buf (q - 1) <> '\r'
+    (* [q = h + 1] is the empty-header-block case ("GET / HTTP/1.0\r\n\r\n"):
+       the request line's LF is the first byte of the head terminator. *)
+    if q <= off || q > h + 1 || Bytes.unsafe_get buf (q - 1) <> '\r'
     then `Error (Ax_types.Error.Malformed_request { message = "malformed request line" })
     else (
       let line = Bytes.sub buf off (q - 1 - off) in
-      match parse_request_line line 0 (Bytes.length line) with
-      | Stdlib.Error e -> `Error e
-      | Stdlib.Ok (m, t, v) ->
-        let hp = Header_parser.create ~limits () in
-        let hres, _hc = Header_parser.feed hp ~buf ~off:(q + 1) ~len:(h + 4 - q - 1) in
-        (match hres with
-         | Header_parser.Error e -> `Error e
-         | Header_parser.Need_more_bytes _ ->
-           `Error (Ax_types.Error.Malformed_request { message = "incomplete headers" })
-         | Header_parser.Headers (hdrs, _hstate) ->
-           (match framing_of hdrs with
-            | Stdlib.Error e -> `Error e
-            | Stdlib.Ok fr ->
-              let req = Ax_types.Request.make m t v hdrs Ax_types.Body.empty in
-              let framing =
-                match fr with
-                | Body_reader.None -> No_body
-                | Body_reader.Content_length n -> Fixed_length n
-                | Body_reader.Chunked -> Chunked
-              in
-              `Headers (req, framing, h + 4 - off)))))
+      match Limits.check_request_line limits (q - 1 - off) with
+      | Some e -> `Error e
+      | None ->
+        (match parse_request_line line 0 (Bytes.length line) with
+         | Stdlib.Error e -> `Error e
+         | Stdlib.Ok (m, t, v) ->
+           let hp = Header_parser.create ~limits () in
+           let hres, _hc = Header_parser.feed hp ~buf ~off:(q + 1) ~len:(h + 4 - q - 1) in
+           (match hres with
+            | Header_parser.Error e -> `Error e
+            | Header_parser.Need_more_bytes _ ->
+              `Error (Ax_types.Error.Malformed_request { message = "incomplete headers" })
+            | Header_parser.Headers (hdrs, _hstate) ->
+              (match framing_of hdrs with
+               | Stdlib.Error e -> `Error e
+               | Stdlib.Ok fr ->
+                 let req = Ax_types.Request.make m t v hdrs Ax_types.Body.empty in
+                 let framing =
+                   match fr with
+                   | Body_reader.None -> No_body
+                   | Body_reader.Content_length n -> Fixed_length n
+                   | Body_reader.Chunked -> Chunked
+                 in
+                 `Headers (req, framing, h + 4 - off))))))
 ;;
 
 let create_body_decoder ~max_bytes framing =
@@ -449,6 +461,8 @@ let create_body_decoder ~max_bytes framing =
   ; eol = 0
   ; chunk_left = 0
   ; line = Buffer.create 64
+  ; pending_cr = false
+  ; trailer_bytes = 0
   ; done_ =
       (match framing with
        | No_body -> true
@@ -456,23 +470,49 @@ let create_body_decoder ~max_bytes framing =
   }
 ;;
 
-(* Reads one CRLF-terminated line into [d.line] starting at [pos].
+(* Reads one CRLF-terminated line into [d.line] starting at [pos], never
+   letting the buffered line exceed [limit] bytes. [d.pending_cr] carries a
+   '\\r' seen at the end of the previous feed so a "\\r" | "\\n" split across
+   feeds still terminates the line while bare '\\n' stays rejected.
    Returns [`Line content newpos] when a full line was consumed,
-   [`Partial newpos] when the slice ended mid-line, or [`Bad] on a
-   missing CR before LF. *)
-let read_line d buf pos stop =
-  let j = find_lf_from buf pos stop in
-  if j < 0
-  then (
-    Buffer.add_subbytes d.line buf pos (stop - pos);
-    `Partial stop)
-  else if j = pos || Bytes.unsafe_get buf (j - 1) <> '\r'
-  then `Bad
+   [`Partial newpos] when the slice ended mid-line, [`Bad] on a missing CR
+   before LF, or [`Too_large] when [limit] would be exceeded. *)
+let read_line d buf pos stop ~limit =
+  if d.pending_cr
+  then
+    if pos >= stop
+    then `Partial pos
+    else if Bytes.unsafe_get buf pos <> '\n'
+    then `Bad
+    else (
+      d.pending_cr <- false;
+      let s = Buffer.contents d.line in
+      Buffer.clear d.line;
+      `Line (s, pos + 1))
   else (
-    Buffer.add_subbytes d.line buf pos (j - 1 - pos);
-    let s = Buffer.contents d.line in
-    Buffer.clear d.line;
-    `Line (s, j + 1))
+    let j = find_lf_from buf pos stop in
+    if j < 0
+    then (
+      let n = stop - pos in
+      let trailing_cr = n > 0 && Bytes.unsafe_get buf (stop - 1) = '\r' in
+      let content = if trailing_cr then n - 1 else n in
+      if Buffer.length d.line + content > limit
+      then `Too_large
+      else (
+        Buffer.add_subbytes d.line buf pos content;
+        d.pending_cr <- trailing_cr;
+        `Partial stop))
+    else if j = pos || Bytes.unsafe_get buf (j - 1) <> '\r'
+    then `Bad
+    else (
+      let content = j - 1 - pos in
+      if Buffer.length d.line + content > limit
+      then `Too_large
+      else (
+        Buffer.add_subbytes d.line buf pos content;
+        let s = Buffer.contents d.line in
+        Buffer.clear d.line;
+        `Line (s, j + 1))))
 ;;
 
 let hex_value c =
@@ -519,9 +559,15 @@ let rec chunked_step d buf pos stop =
     match d.cstate with
     | C_done -> `Done pos, pos
     | C_size | C_trailer ->
-      (match read_line d buf pos stop with
+      let limit =
+        if d.cstate = C_trailer
+        then max 0 (max_trailer_bytes - d.trailer_bytes)
+        else max_chunk_line_bytes
+      in
+      (match read_line d buf pos stop ~limit with
        | `Partial p -> `Need_more p, p
        | `Bad -> `Error "malformed chunk framing", pos
+       | `Too_large -> `Error "chunk framing line too large", pos
        | `Line (s, p) ->
          if d.cstate = C_trailer
          then
@@ -530,7 +576,9 @@ let rec chunked_step d buf pos stop =
              d.done_ <- true;
              d.cstate <- C_done;
              `Done p, p)
-           else chunked_step d buf p stop
+           else (
+             d.trailer_bytes <- d.trailer_bytes + String.length s;
+             chunked_step d buf p stop)
          else (
            match parse_chunk_size s with
            | None -> `Error "invalid chunk size", pos

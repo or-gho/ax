@@ -12,6 +12,12 @@ let create cap =
 ;;
 
 let length b = b.wpos - b.rpos
+
+let get b i =
+  if i < 0 || i >= length b then invalid_arg "Buffers.get: offset outside readable region";
+  Bytes.unsafe_get b.data (b.rpos + i)
+;;
+
 let writable b = capacity b - length b
 
 let check_slice buf off len =

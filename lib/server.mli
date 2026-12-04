@@ -3,8 +3,9 @@
     Postcondition: configuration errors return [Error _] before any socket is
     bound; runtime failures are mapped to strings without exposing internals.
     [shutdown] is polled by the worker loops: once it returns [true] no new
-    connections are accepted, in-flight requests drain for up to
-    [Config.shutdown_grace_ms], and idle keep-alive connections close. *)
+    connections are accepted, in-flight requests drain for up to the
+    minimum of the [shutdown_grace_ms] and [shutdown_timeout_ms]
+    configuration fields, and idle keep-alive connections close. *)
 val run_with_config
   :  ?shutdown:(unit -> bool)
   -> ?config:Config.t

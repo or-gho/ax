@@ -11,6 +11,9 @@ val capacity : t -> int
 (** Readable (unconsumed) byte count. *)
 val length : t -> int
 
+(** Returns a readable byte by offset [i], without copying. *)
+val get : t -> int -> char
+
 (** Free byte count: [capacity t - length t]. Invariant:
     [length t + writable t = capacity t] at every observation point. *)
 val writable : t -> int

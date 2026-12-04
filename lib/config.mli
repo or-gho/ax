@@ -29,6 +29,17 @@ val default : t
     server startup. *)
 val validate : t -> (t, string) result
 
+(** Maximum drain budget in milliseconds after shutdown begins
+    (default [max_int] — unbounded — so [shutdown_grace_ms] controls the
+    budget unless this is set explicitly; 0 force-closes immediately).
+    The effective budget is the minimum of this and
+    [shutdown_grace_ms]. See [Ax_io.Server]. *)
+val shutdown_timeout_ms : t -> int
+
+(** Returns [t] with the shutdown drain budget set to [ms]. *)
+val with_shutdown_timeout_ms : int -> t -> t
+
+
 (** [true] when pull-based request body streaming is enabled
     ([Ax_io.Server.stream_bodies]); default [false]. *)
 val stream_bodies : t -> bool
@@ -66,9 +77,3 @@ val max_upgraded_connections : t -> int
 (** Returns [t] with the deprecated upgrade cap alias set to [n]. *)
 val with_max_upgraded_connections : int -> t -> t
 
-(** Maximum drain time during shutdown in milliseconds (default [5_000],
-    [>= 0]); see [Ax_io.Server.shutdown_timeout_ms]. *)
-val shutdown_timeout_ms : t -> int
-
-(** Returns [t] with the shutdown drain timeout set to [n] ms. *)
-val with_shutdown_timeout_ms : int -> t -> t

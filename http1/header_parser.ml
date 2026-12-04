@@ -9,7 +9,16 @@ type result =
   | Headers of Ax_types.Headers.t * t
   | Error of Ax_types.Error.t
 
-type fend = Need_more | Bad of string | Found of int
+(* [Found2]/[Found4] carry the index where the header fields end; the
+   constructor tag encodes the terminator width — 2 for the empty-line
+   terminator of an empty header block (a lone CRLF), 4 for CRLFCRLF.
+   Two 1-field constructors keep the same single-word block as the former
+   [Found of int] on the hot path. *)
+type fend =
+  | Need_more
+  | Bad of string
+  | Found2 of int
+  | Found4 of int
 
 (* Top-level byte scanners: a [let rec] inside a function body would allocate
    a fresh closure on every call, so all hot-path recursion lives here. *)
@@ -32,7 +41,7 @@ let rec find_end_scan b i stop =
         && Bytes.unsafe_get b (i + 1) = '\n'
         && Bytes.unsafe_get b (i + 2) = '\r'
         && Bytes.unsafe_get b (i + 3) = '\n'
-      then Found i
+      then Found4 i
       else if i + 1 < stop then
         if Bytes.unsafe_get b (i + 1) = '\n' then find_end_scan b (i + 2) stop
         else Bad "bare CR in header block"
@@ -42,8 +51,15 @@ let rec find_end_scan b i stop =
 
 (* Scans [b[start..stop)] for the header-block terminator, mirroring the
    original whole-buffer [find_end] exactly: bare CR/LF are errors, a
-   truncated tail is [Need_more]. *)
-let find_end b start stop = find_end_scan b start stop
+   truncated tail is [Need_more]. A header section opening with CRLF is the
+   empty-line terminator of an empty header block: [Found2 start]. *)
+let find_end b start stop =
+  if
+    start + 1 < stop
+    && Bytes.unsafe_get b start = '\r'
+    && Bytes.unsafe_get b (start + 1) = '\n'
+  then Found2 start
+  else find_end_scan b start stop
 
 let[@inline] [@zero_alloc] is_space_code c = c = 32 || c = 9 || c = 10 || c = 11 || c = 12 || c = 13
 
@@ -178,12 +194,23 @@ let buffered_feed st ~buf ~off ~len =
      | Some e -> (Error e, len)
      | None -> (Need_more_bytes st, len))
   | Bad message -> (Error (Ax_types.Error.Malformed_request { message }), len)
-  | Found endpos ->
+  | Found2 endpos ->
+    (match Limits.check_header_bytes st.limits (endpos + 2) with
+     | Some e -> (Error e, len)
+     | None ->
+       let block = Bytes.sub bytes 0 endpos in
+       match parse_headers st.limits block endpos with
+       | Error e -> (Error e, len)
+       | Ok headers ->
+         st.finished <- true;
+         let consumed = max 0 (endpos + 2 - prev) in
+         (Headers (headers, st), consumed))
+  | Found4 endpos ->
     (match Limits.check_header_bytes st.limits (endpos + 4) with
      | Some e -> (Error e, len)
      | None ->
        let block = Bytes.sub bytes 0 endpos in
-       match parse_headers st.limits block (Bytes.length block) with
+       match parse_headers st.limits block endpos with
        | Error e -> (Error e, len)
        | Ok headers ->
          st.finished <- true;
@@ -208,7 +235,18 @@ let feed st ~buf ~off ~len =
         ignore (ensure_buf st);
         buffered_feed st ~buf ~off ~len
       | Bad message -> (Error (Ax_types.Error.Malformed_request { message }), len)
-      | Found e ->
+      | Found2 e ->
+        let hlen = e - off in
+        (match Limits.check_header_bytes st.limits (hlen + 2) with
+         | Some err -> (Error err, len)
+         | None ->
+           let block = Bytes.sub buf off hlen in
+           match parse_headers st.limits block hlen with
+           | Error err -> (Error err, len)
+           | Ok headers ->
+             st.finished <- true;
+             (Headers (headers, st), hlen + 2))
+      | Found4 e ->
         let hlen = e - off in
         (match Limits.check_header_bytes st.limits (hlen + 4) with
          | Some err -> (Error err, len)

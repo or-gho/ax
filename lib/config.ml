@@ -26,7 +26,7 @@ let default =
   ; write_timeout_ms = 5000
   ; idle_timeout_ms = 60000
   ; shutdown_grace_ms = 10000
-  ; shutdown_timeout_ms = 5000
+  ; shutdown_timeout_ms = max_int
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
   ; ws_ping_interval_ms = 30000
@@ -78,5 +78,4 @@ let with_ws_pong_timeout_ms ms config = { config with ws_pong_timeout_ms = ms }
 let with_max_ws_connections n config = { config with max_ws_connections = n }
 let with_max_upgraded_connections n config = { config with max_upgraded_connections = n }
 let shutdown_timeout_ms config = config.shutdown_timeout_ms
-let with_shutdown_timeout_ms n config =
-  { config with shutdown_timeout_ms = n; shutdown_grace_ms = max config.shutdown_grace_ms n }
+let with_shutdown_timeout_ms ms config = { config with shutdown_timeout_ms = ms }

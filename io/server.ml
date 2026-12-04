@@ -26,7 +26,7 @@ let default =
   ; write_timeout_ms = 5000
   ; idle_timeout_ms = 60000
   ; shutdown_grace_ms = 10000
-  ; shutdown_timeout_ms = 5000
+  ; shutdown_timeout_ms = max_int
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
   ; ws_ping_interval_ms = 30000
@@ -49,8 +49,7 @@ let with_ws_pong_timeout_ms ms config = { config with ws_pong_timeout_ms = ms }
 let with_max_ws_connections n config = { config with max_ws_connections = n }
 let with_max_upgraded_connections n config = { config with max_upgraded_connections = n }
 let shutdown_timeout_ms config = config.shutdown_timeout_ms
-let with_shutdown_timeout_ms n config =
-  { config with shutdown_timeout_ms = n; shutdown_grace_ms = max config.shutdown_grace_ms n }
+let with_shutdown_timeout_ms ms config = { config with shutdown_timeout_ms = ms }
 
 let validate config =
   if config.port < 0 || config.port > 65535
@@ -242,30 +241,35 @@ let write_slab_size = 32 * 1024
    appends to the connection's input buffer. Non-blocking reads that hit
    EAGAIN wait on [Unix.select] up to [timeout_ms]; a silent peer past the
    deadline surfaces as [`Timeout] so the body pull fails cleanly. *)
-let body_source fd timeout_ms rbuf c =
+let body_source fd timeout_ms rbuf c touch =
   fun () ->
+  let rec read_retry () =
+    try Ok (Unix.read fd rbuf 0 (Bytes.length rbuf)) with
+    | Unix.Unix_error (Unix.EINTR, _, _) -> read_retry ()
+    | e -> Error e
+  in
   let rec attempt () =
-    match
-      try Ok (Unix.read fd rbuf 0 (Bytes.length rbuf)) with
-      | e when is_would_block e -> Error `Again
-      | _ -> Error `Closed
-    with
+    match read_retry () with
     | Ok 0 -> `Eof
     | Ok n ->
       (* [feed] during [Handling] only buffers: the pull loop drains
            [inbuf] itself, so no re-entrant pump runs here. *)
+      touch ();
       Connection.feed c rbuf ~off:0 ~len:n;
       `Ok
-    | Error `Again ->
-      (match
-         try Ok (Unix.select [ fd ] [] [] (float_of_int timeout_ms /. 1000.)) with
-         | Unix.Unix_error (Unix.EINTR, _, _) -> Error `Intr
-         | _ -> Error `Intr
-       with
-       | Ok ([], _, _) -> `Timeout
-       | Ok _ -> attempt ()
-       | Error `Intr -> attempt ())
-    | Error `Closed -> `Eof
+    | Error e when is_would_block e -> wait ()
+    | Error _ -> `Eof
+  and wait () =
+    match
+      try Ok (Unix.select [ fd ] [] [] (float_of_int timeout_ms /. 1000.)) with
+      | Unix.Unix_error (Unix.EINTR, _, _) -> Error `Intr
+      | Unix.Unix_error _ -> Error `Select
+      | _ -> Error `Select
+    with
+    | Ok ([], _, _) -> `Timeout
+    | Ok _ -> attempt ()
+    | Error `Intr -> attempt ()
+    | Error `Select -> `Error "socket wait failed"
   in
   attempt ()
 ;;
@@ -296,12 +300,14 @@ let rec accept_all poller listen_fd cfg app conns pool slab =
         app
     in
     let rbuf = Bytes.create 65536 in
+    let kfd = { fd; c; rbuf; last_read = now; last_write = now; reg_wr = false } in
     if cfg.stream_bodies
-    then Connection.set_body_source c (body_source fd cfg.read_timeout_ms rbuf c);
-    Hashtbl.replace
-      conns
-      (Poller.descr_of_fd fd)
-      { fd; c; rbuf; last_read = now; last_write = now; reg_wr = false };
+    then
+      Connection.set_body_source
+        c
+        (body_source fd cfg.read_timeout_ms rbuf c (fun () ->
+           kfd.last_read <- Unix.gettimeofday ()));
+    Hashtbl.replace conns (Poller.descr_of_fd fd) kfd;
     Poller.add poller fd ~id:(Poller.descr_of_fd fd) ~read:true ~write:false;
     accept_all poller listen_fd cfg app conns pool slab
 ;;

@@ -2243,12 +2243,36 @@ let%expect_test "stream_bodies: pull-based request body over real socket" =
         Unix.sleepf 0.02;
         try_connect (retry - 1))
   in
-  let send_recv req =
+  (* Fragmented writes exercise the incremental body decoder: small
+     pieces force the parser to resume mid-line across feeds. *)
+  let send_frag ?(frag = true) fd s =
+    Unix.setsockopt fd Unix.TCP_NODELAY true;
+    let n = String.length s in
+    let rec write_all off len =
+      if len > 0
+      then (
+        let k = Unix.write_substring fd s off len in
+        write_all (off + k) (len - k))
+    in
+    let rec go off =
+      if off < n
+      then
+        if frag
+        then (
+          let k = min 7 (n - off) in
+          write_all off k;
+          Unix.sleepf 0.002;
+          go (off + k))
+        else write_all off (n - off)
+    in
+    go 0
+  in
+  let send_recv ?frag req =
     match try_connect 250 with
     | None -> "CONNECT-FAIL"
     | Some fd ->
       (try
-         ignore (Unix.write_substring fd req 0 (String.length req));
+         send_frag ?frag fd req;
          let resp = read_response fd in
          Unix.close fd;
          resp
@@ -2258,6 +2282,10 @@ let%expect_test "stream_bodies: pull-based request body over real socket" =
           | _ -> ());
          "IO-FAIL")
   in
+  let body_of resp =
+    let he = find_sub resp "\r\n\r\n" in
+    if he >= 0 then String.sub resp (he + 4) (String.length resp - he - 4) else resp
+  in
   (* Fixed-length body, then a second keep-alive request proving the
      drained stream leaves the socket reusable. *)
   let fd =
@@ -2266,10 +2294,10 @@ let%expect_test "stream_bodies: pull-based request body over real socket" =
     | None -> failwith "connect failed"
   in
   let req1 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world" in
-  ignore (Unix.write_substring fd req1 0 (String.length req1));
+  send_frag fd req1;
   let r1 = read_response fd in
   let req2 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nchunk" in
-  ignore (Unix.write_substring fd req2 0 (String.length req2));
+  send_frag fd req2;
   let r2 = read_response fd in
   Unix.close fd;
   (* Chunked body with extension + trailer over a fresh connection. *)
@@ -2278,25 +2306,27 @@ let%expect_test "stream_bodies: pull-based request body over real socket" =
       ("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
        ^ "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: v\r\n\r\n")
   in
-  (* Oversized declared body is rejected by the decoder mid-pull. *)
+  (* Oversized declared body is rejected by the decoder mid-pull; sent
+     unfragmented so the 413 cannot race a still-open upload. *)
   let r4 =
     send_recv
+      ~frag:false
       ("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"
        ^ String.make 100 'x')
   in
   Printf.printf
-    "r1=%S\nr2=%S\nr3=%S\nr4-status=%S\n"
-    (String.sub r1 0 (min 40 (String.length r1)))
-    (String.sub r2 0 (min 40 (String.length r2)))
-    (String.sub r3 0 (min 60 (String.length r3)))
+    "r1-body=%S\nr2-body=%S\nr3-body=%S\nr4-status=%S\n"
+    (body_of r1)
+    (body_of r2)
+    (body_of r3)
     (String.sub r4 0 (min 30 (String.length r4)));
   Atomic.set stop true;
   Thread.join server;
   [%expect
     {|
-    r1="HTTP/1.1 200 OK\r\ncontent-type: text/plai"
-    r2="HTTP/1.1 200 OK\r\ncontent-type: text/plai"
-    r3="HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nco"
+    r1-body="hello world"
+    r2-body="chunk"
+    r3-body="hello world"
     r4-status="HTTP/1.1 413 Payload Too Large"
     |}]
 ;;
@@ -2318,7 +2348,7 @@ let ws_read_head fd =
   let rec go () =
     let c = Bytes.create 1 in
     (match Unix.read fd c 0 1 with
-     | 0 -> ()
+     | 0 -> raise End_of_file
      | _ -> Buffer.add_char b (Bytes.get c 0));
     if
       Buffer.length b < 4
@@ -2685,7 +2715,8 @@ let%expect_test "graceful shutdown drains ws 1001 and idle http via run_until" =
       let s = ws_read_exact http 1 in
       if String.length s = 0 then "eof" else "data"
     with
-    | _ -> "eof"
+    | Unix.Unix_error _ -> "timeout"
+    | _ -> "error"
   in
   Thread.join server;
   Printf.printf

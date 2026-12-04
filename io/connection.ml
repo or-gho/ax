@@ -120,6 +120,8 @@ type t =
   ; mutable req_fill : (unit -> body_source_result) option
   ; mutable req_done : bool
   ; mutable req_stream : bool
+  ; mutable head_scan : int
+  ; mutable head_line_scan : int
   }
 
 let scratch_size = 16384
@@ -147,7 +149,9 @@ let create ?limits ?upgrade_gate ?write_slab ?(stream_bodies = false) app =
      header-only parse, so size it for the configured header limit plus
      pipelined-body slack instead of the fixed 64 KiB. *)
   let inbuf_cap =
-    if stream_bodies then max 65536 (lim.max_header_bytes + 8192) else 65536
+    if stream_bodies
+    then max 65536 (lim.max_request_line_bytes + lim.max_header_bytes + 8192)
+    else 65536
   in
   { app
   ; limits = lim
@@ -174,6 +178,8 @@ let create ?limits ?upgrade_gate ?write_slab ?(stream_bodies = false) app =
   ; req_fill = None
   ; req_done = false
   ; req_stream = false
+  ; head_scan = 0
+  ; head_line_scan = 0
   }
 ;;
 
@@ -604,47 +610,89 @@ let fail_with c e =
    attaches either [Body.empty] or a pull-based [Body.of_stream] decoder
    before dispatching. *)
 let pump_head_stream c =
-  let hb = Buffers.to_bytes c.inbuf in
-  match
-    Ax_http1.Request_parser.parse_headers_only
-      ~limits:c.limits
-      hb
-      ~off:0
-      ~len:(Bytes.length hb)
-  with
-  | `Need_more -> ()
-  | `Error e -> fail_with c e
-  | `Headers (req0, framing, body_off) ->
-    Buffers.consume c.inbuf body_off;
-    c.req_stream <- false;
-    c.req_done <- false;
-    let body =
-      match framing with
-      | Ax_http1.Request_parser.No_body | Ax_http1.Request_parser.Fixed_length 0 ->
-        Ax_types.Body.empty
-      | fr ->
-        c.req_stream <- true;
-        let dec =
-          Ax_http1.Request_parser.create_body_decoder
-            ~max_bytes:c.limits.max_body_bytes
-            fr
-        in
-        let cl =
-          match fr with
-          | Ax_http1.Request_parser.Fixed_length n -> Some n
-          | _ -> None
-        in
-        Ax_types.Body.of_stream ?content_length:cl (fun () -> req_pull c dec)
-    in
-    let req =
-      Ax_types.Request.make
-        (Ax_types.Request.method_ req0)
-        (Ax_types.Request.target req0)
-        (Ax_types.Request.version req0)
-        (Ax_types.Request.headers req0)
-        body
-    in
-    dispatch c req
+  let n = Buffers.length c.inbuf in
+  let max_head = c.limits.max_request_line_bytes + c.limits.max_header_bytes + 4 in
+  let rec scan_line i =
+    if i >= n
+    then (
+      c.head_line_scan <- i;
+      if n > c.limits.max_request_line_bytes + 1
+      then
+        fail_with
+          c
+          (Ax_types.Error.Malformed_request { message = "request line too long" }))
+    else if Buffers.get c.inbuf i = '\n'
+    then (
+      c.head_line_scan <- i + 1;
+      if i > c.limits.max_request_line_bytes + 1
+      then
+        fail_with
+          c
+          (Ax_types.Error.Malformed_request { message = "request line too long" }))
+    else scan_line (i + 1)
+  in
+  if n > max_head
+  then
+    fail_with c (Ax_types.Error.Malformed_request { message = "request head too large" })
+  else (
+    if c.head_line_scan < n then scan_line c.head_line_scan;
+    if c.st = Reading_head
+    then (
+      let rec scan_terminator i =
+        if i + 3 >= n
+        then c.head_scan <- max 0 (n - 3)
+        else if
+          Buffers.get c.inbuf i = '\r'
+          && Buffers.get c.inbuf (i + 1) = '\n'
+          && Buffers.get c.inbuf (i + 2) = '\r'
+          && Buffers.get c.inbuf (i + 3) = '\n'
+        then (
+          let hb = Buffers.to_bytes c.inbuf in
+          match
+            Ax_http1.Request_parser.parse_headers_only
+              ~limits:c.limits
+              hb
+              ~off:0
+              ~len:(Bytes.length hb)
+          with
+          | `Need_more -> c.head_scan <- max 0 (n - 3)
+          | `Error e -> fail_with c e
+          | `Headers (req0, framing, body_off) ->
+            Buffers.consume c.inbuf body_off;
+            c.head_scan <- 0;
+            c.head_line_scan <- 0;
+            c.req_stream <- false;
+            c.req_done <- false;
+            let body =
+              match framing with
+              | Ax_http1.Request_parser.No_body | Ax_http1.Request_parser.Fixed_length 0
+                -> Ax_types.Body.empty
+              | fr ->
+                c.req_stream <- true;
+                let dec =
+                  Ax_http1.Request_parser.create_body_decoder
+                    ~max_bytes:c.limits.max_body_bytes
+                    fr
+                in
+                let cl =
+                  match fr with
+                  | Ax_http1.Request_parser.Fixed_length n -> Some n
+                  | _ -> None
+                in
+                Ax_types.Body.of_stream ?content_length:cl (fun () -> req_pull c dec)
+            in
+            let req =
+              Ax_types.Request.make
+                (Ax_types.Request.method_ req0)
+                (Ax_types.Request.target req0)
+                (Ax_types.Request.version req0)
+                (Ax_types.Request.headers req0)
+                body
+            in
+            dispatch c req)
+        else scan_terminator (i + 1)
+      in
+      if c.st = Reading_head then scan_terminator c.head_scan))
 ;;
 
 let rec pump c =
