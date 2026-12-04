@@ -35,3 +35,5 @@ compile_commands.json
 # bench/compare build artifacts
 bench/compare/.build/
 bench/compare/rust_axum/target/
+bench/compare/*.cm[iox]
+bench/compare/*.o
