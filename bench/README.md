@@ -69,29 +69,29 @@ substring, e.g. `bench_ax.exe --micro` (skip TCP) or
 
 | Benchmark | Iterations | ops/sec (main) | ns/op (main) | words/op (main) | ops/sec (oxcaml 5.4.0-ox9) | words/op (oxcaml) |
 |---|---:|---:|---:|---:|---:|---:|
-| router.simple.early | 100000 | 297196 | 3364.8 | 741.86 | — | — |
-| router.radix.early | 100000 | 12569086 | 79.6 | 15.73 | — | — |
-| router.simple.middle | 100000 | 149248 | 6700.2 | 1979.18 | — | — |
-| router.radix.middle | 100000 | 3671324 | 272.4 | 41.94 | — | — |
-| router.simple.late | 100000 | 152500 | 6557.4 | 1979.17 | — | — |
-| router.radix.late | 100000 | 2567726 | 389.4 | 41.94 | — | — |
-| router.simple.param | 100000 | 144159 | 6936.8 | 2047.34 | — | — |
-| router.radix.param | 100000 | 5735643 | 174.3 | 52.43 | — | — |
-| router.simple.404 | 100000 | 158637 | 6303.7 | 1945.10 | — | — |
-| router.radix.404 | 100000 | 47100550 | 21.2 | 0.00 | — | — |
-| router.radix_hit | 100000 | 5663463 | 176.6 | 52.43 | — | — |
-| router.radix_miss | 100000 | 47505992 | 21.0 | 0.00 | — | — |
-| http1.parse_get | 100000 | 1513113 | 660.9 | 191.36 | — | — |
-| http1.parse_post | 100000 | 493510 | 2026.3 | 542.63 | — | — |
-| http1.serialize.alloc | 100000 | 3686620 | 271.3 | 62.91 | — | — |
-| http1.serialize_into | 100000 | 3648553 | 274.1 | 44.56 | — | — |
-| pipeline.app_handle | 100000 | 831664 | 1202.4 | 188.74 | — | — |
-| io.connection_feed | 100000 | 625473 | 1598.8 | 225.44 | — | — |
-| poller.wait | 20000 | 281471 | 3552.8 | 0.00 | — | — |
-| ws.decoder_feed | 100000 | 1063297 | 940.5 | 57.67 | — | — |
-| rpc.decode_response | 100000 | 65566734 | 15.3 | 5.24 | — | — |
-| tcp.loopback | 5000 | 9260 | 107991.8 | 871.45 | — | — |
-| tcp.concurrent_4w | 8000 | 13355 | 74881.0 | 895.39 | — | — |
+| router.simple.early | 100000 | 297196 | 3364.8 | 741.86 | 421541 | 740.00 |
+| router.radix.early | 100000 | 12569086 | 79.6 | 15.73 | 12279126 | 16.00 |
+| router.simple.middle | 100000 | 149248 | 6700.2 | 1979.18 | 186144 | 1976.00 |
+| router.radix.middle | 100000 | 3671324 | 272.4 | 41.94 | 4633720 | 42.00 |
+| router.simple.late | 100000 | 152500 | 6557.4 | 1979.17 | 188366 | 1976.00 |
+| router.radix.late | 100000 | 2567726 | 389.4 | 41.94 | 2856338 | 42.00 |
+| router.simple.param | 100000 | 144159 | 6936.8 | 2047.34 | 175365 | 2040.00 |
+| router.radix.param | 100000 | 5735643 | 174.3 | 52.43 | 6821227 | 54.00 |
+| router.simple.404 | 100000 | 158637 | 6303.7 | 1945.10 | 206522 | 1947.00 |
+| router.radix.404 | 100000 | 47100550 | 21.2 | 0.00 | 49240479 | 0.00 |
+| router.radix_hit | 100000 | 5663463 | 176.6 | 52.43 | 6870502 | 54.00 |
+| router.radix_miss | 100000 | 47505992 | 21.0 | 0.00 | 50914105 | 0.00 |
+| http1.parse_get | 100000 | 1513113 | 660.9 | 191.36 | 2237392 | 106.00 |
+| http1.parse_post | 100000 | 493510 | 2026.3 | 542.63 | 787116 | 257.00 |
+| http1.serialize.alloc | 100000 | 3686620 | 271.3 | 62.91 | 3820575 | 50.00 |
+| http1.serialize_into | 100000 | 3648553 | 274.1 | 44.56 | 3918336 | 29.00 |
+| pipeline.app_handle | 100000 | 831664 | 1202.4 | 188.74 | 1085435 | 160.00 |
+| io.connection_feed | 100000 | 625473 | 1598.8 | 225.44 | 753568 | 143.00 |
+| poller.wait | 20000 | 281471 | 3552.8 | 0.00 | 238806 | 0.00 |
+| ws.decoder_feed | 100000 | 1063297 | 940.5 | 57.67 | 2162904 | 50.00 |
+| rpc.decode_response | 100000 | 65566734 | 15.3 | 5.24 | 66481281 | 2.00 |
+| tcp.loopback | 5000 | 9260 | 107991.8 | 871.45 | 10363 | 774.00 |
+| tcp.concurrent_4w | 8000 | 13355 | 74881.0 | 895.39 | 38759 | 795.85 |
 
 Reproduce:
 
@@ -128,9 +128,10 @@ Notes:
 
 ## OxCaml branch results (`5.4.0-ox9`, this machine)
 
-> Historical: the `main` column below was measured on stock OCaml **5.4**.
-> The current `main` baseline (OCaml 5.5) is the table above — re-run both
-> sides after forward-merging `bench/` into `~/ax-oxcaml` to refresh.
+> Historical: measured on stock OCaml **5.4** vs an earlier oxcaml
+> snapshot. Current numbers for both tracks live in the
+> [Baseline Results](#baseline-results-main-ocaml-550-this-machine)
+> table above (`main` = OCaml 5.5, `oxcaml` = 5.4.0-ox9).
 
 Batch 9A landed the zero-allocation hot path: span-backed
 `Request`/`Headers` fields (`int16#` offset+length into the caller's
@@ -195,3 +196,21 @@ toolchains), then for every target: picks an ephemeral port, waits for a
 `/plaintext` healthcheck, runs a 2s `oha` warmup, and measures 10s `oha`
 runs per endpoint. Output is a Markdown table with req/sec, p50, p99, and
 main-process RSS (MB). `--skip-build` reuses previous binaries.
+
+### OxCaml (`5.4.0-ox9`) ax numbers
+
+With the OxCaml opam switch (`~/.opam/5.4.0-ox9`) prepended to `PATH`
+inside `nix develop`, the same harness measures ax on OxCaml
+(`ocamlfind ocamlopt -version` = `5.4.0+ox`; the script's target label
+still prints the hardcoded `ax (OCaml 5.5, 4 workers)` string — the
+binary is OxCaml):
+
+| Endpoint | req/sec (oxcaml) | p50 (ms) | p99 (ms) | RSS (MB) |
+|---|---:|---:|---:|---:|
+| `/plaintext` | 140757.7 | 0.210 | 3.157 | 44.9 |
+| `/json` | 141441.5 | 0.211 | 2.944 | 44.9 |
+| `/users/42` | 140537.2 | 0.238 | 2.798 | 44.9 |
+
+The same harness on stock OCaml 5.5 measured ~122–144K req/sec across
+the three endpoints (run-to-run variance ~±8%); OxCaml is in the same
+throughput band with higher RSS.
