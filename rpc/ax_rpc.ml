@@ -118,23 +118,35 @@ let add p router =
 
 let proc p router = add p router
 
+let[@inline] [@zero_alloc] needs_json_escape c =
+  c = '"' || c = '\\' || Char.code c < 0x20
+;;
+
 let escape_json s =
-  let b = Buffer.create (String.length s + 16) in
-  for i = 0 to String.length s - 1 do
-    let c = s.[i] in
-    match c with
-    | '"' -> Buffer.add_string b "\\\""
-    | '\\' -> Buffer.add_string b "\\\\"
-    | '\n' -> Buffer.add_string b "\\n"
-    | '\r' -> Buffer.add_string b "\\r"
-    | '\t' -> Buffer.add_string b "\\t"
-    | '\b' -> Buffer.add_string b "\\b"
-    | '\x0C' -> Buffer.add_string b "\\f"
-    | _ when Char.code c < 0x20 ->
-      Buffer.add_string b (Printf.sprintf "\\u%04x" (Char.code c))
-    | _ -> Buffer.add_char b c
-  done;
-  Buffer.contents b
+  let n = String.length s in
+  (* Fast path: a string with no escapes needed is returned as-is —
+     zero allocation for the common case. *)
+  let rec dirty i = i < n && (needs_json_escape s.[i] || dirty (i + 1)) in
+  if not (dirty 0)
+  then s
+  else
+    let b = Buffer.create (n + 16) in
+    for i = 0 to n - 1 do
+      let c = s.[i] in
+      if needs_json_escape c
+      then
+        match c with
+        | '"' -> Buffer.add_string b "\\\""
+        | '\\' -> Buffer.add_string b "\\\\"
+        | '\n' -> Buffer.add_string b "\\n"
+        | '\r' -> Buffer.add_string b "\\r"
+        | '\t' -> Buffer.add_string b "\\t"
+        | '\b' -> Buffer.add_string b "\\b"
+        | '\x0C' -> Buffer.add_string b "\\f"
+        | _ -> Buffer.add_string b (Printf.sprintf "\\u%04x" (Char.code c))
+      else Buffer.add_char b c
+    done;
+    Buffer.contents b
 ;;
 
 let code_str = function
@@ -163,6 +175,16 @@ let normalize_prefix p =
   if String.length p > 0 && p.[0] <> '/' then "/" ^ p else p
 ;;
 
+(* Zero-allocation prefix check: [String.sub path 0 plen = prefix] used
+   to allocate a substring on every mounted request. *)
+let[@inline] str_starts_with s p =
+  let n = String.length p in
+  String.length s >= n
+  &&
+  let rec go i = i >= n || (s.[i] = p.[i] && go (i + 1)) in
+  go 0
+;;
+
 (* [Some name] when [path] is [prefix] itself or [prefix/name]; the name
    may still contain '/' which simply fails the procedure lookup. *)
 let route_name prefix path =
@@ -170,7 +192,7 @@ let route_name prefix path =
   and hlen = String.length path in
   if plen = 0
   then if hlen > 0 && path.[0] = '/' then Some (String.sub path 1 (hlen - 1)) else None
-  else if hlen >= plen && String.sub path 0 plen = prefix
+  else if hlen >= plen && str_starts_with path prefix
   then
     if hlen = plen
     then Some ""
@@ -315,18 +337,24 @@ module Client = struct
   let hex_digits = "0123456789ABCDEF"
 
   let pct_encode s =
-    let b = Buffer.create (String.length s) in
-    String.iter
-      (fun c ->
-         if is_unreserved c
-         then Buffer.add_char b c
-         else (
-           let v = Char.code c in
-           Buffer.add_char b '%';
-           Buffer.add_char b hex_digits.[v lsr 4];
-           Buffer.add_char b hex_digits.[v land 0xF]))
-      s;
-    Buffer.contents b
+    let n = String.length s in
+    (* Fast path: a fully-unreserved string needs no Buffer at all. *)
+    let rec clean i = i >= n || (is_unreserved s.[i] && clean (i + 1)) in
+    if clean 0
+    then s
+    else
+      let b = Buffer.create n in
+      String.iter
+        (fun c ->
+           if is_unreserved c
+           then Buffer.add_char b c
+           else (
+             let v = Char.code c in
+             Buffer.add_char b '%';
+             Buffer.add_char b hex_digits.[v lsr 4];
+             Buffer.add_char b hex_digits.[v land 0xF]))
+        s;
+      Buffer.contents b
   ;;
 
   let request_uri req =
@@ -387,11 +415,31 @@ module Client = struct
 
   (* Decode a JSON string starting at [i] (s.[i] = '"'); returns
      [(decoded, next_pos)] or [None] on malformed input. *)
-  let parse_json_string s i =
+  let rec parse_json_string s i =
     let n = String.length s in
     if i >= n || s.[i] <> '"'
     then None
     else (
+      (* Fast path: no backslash before the closing quote means the
+         decoded string is a plain slice — one [String.sub] instead of a
+         [Buffer.t] plus its growth copies. Returns the quote index, or
+         [-1] on unterminated input / [-2] when an escape is present. *)
+      let rec scan j =
+        if j >= n
+        then -1
+        else
+          let c = s.[j] in
+          if c = '"'
+          then j
+          else if c = '\\'
+          then -2
+          else scan (j + 1)
+      in
+      match scan (i + 1) with
+      | j when j >= 0 -> Some (String.sub s (i + 1) (j - i - 1), j + 1)
+      | -2 -> parse_json_string_escaped s i n
+      | _ -> None)
+  and parse_json_string_escaped s i n =
       let b = Buffer.create 16 in
       let rec loop j =
         if j >= n
@@ -477,12 +525,22 @@ module Client = struct
             Buffer.add_char b c;
             loop (j + 1))
       in
-      loop (i + 1))
+      loop (i + 1)
+  ;;
+
+  (* Zero-allocation literal match: [String.sub s i l = lit] used to
+     allocate a fresh substring on every envelope probe. *)
+  let region_eq s i lit =
+    let l = String.length lit in
+    let n = String.length s in
+    i + l <= n
+    &&
+    let rec go k = k >= l || (s.[i + k] = lit.[k] && go (k + 1)) in
+    go 0
   ;;
 
   let expect_lit s i lit =
-    let l = String.length lit in
-    if i + l <= String.length s && String.sub s i l = lit then Some (i + l) else None
+    if region_eq s i lit then Some (i + String.length lit) else None
   ;;
 
   let only_ws s i =

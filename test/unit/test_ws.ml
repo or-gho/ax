@@ -580,3 +580,58 @@ let%expect_test "e2e websocket over real TCP with pipelined first frame" =
     fin=true
     |}]
 ;;
+
+(* ---------- allocation budget (OxCaml) ---------- *)
+
+(* Same phantom-offset correction as test_http1's [alloc_delta]: bracket
+   [f] with a second null measurement and subtract it. *)
+let alloc_delta f =
+  let a = (Gc.quick_stat ()).Gc.minor_words in
+  f ();
+  let b = (Gc.quick_stat ()).Gc.minor_words in
+  let c = (Gc.quick_stat ()).Gc.minor_words in
+  let d = (Gc.quick_stat ()).Gc.minor_words in
+  int_of_float (b -. a) - int_of_float (d -. c)
+
+let%expect_test "frame codec + decoder allocation budget" =
+  (* Warmup: decoder first-call state and frame paths. *)
+  let dw = Ws.Decoder.create () in
+  let w0 =
+    Ws.Frame.encode_masked_client_frame ~opcode:opcode_text ~fin:true ~payload:"hi" ()
+  in
+  ignore (Ws.Decoder.feed dw (Bytes.of_string w0) ~off:0 ~len:(String.length w0));
+  ignore (Ws.Frame.encode_text "hello");
+  ignore (Ws.Frame.encode_close ~code:Ws.Going_away ~reason:"bye" ());
+  let enc_text =
+    let s = ref "" in
+    let w = alloc_delta (fun () -> s := Ws.Frame.encode_text "hello") in
+    ignore !s;
+    w
+  in
+  let enc_close =
+    let s = ref "" in
+    let w =
+      alloc_delta (fun () -> s := Ws.Frame.encode_close ~code:Ws.Going_away ~reason:"bye" ())
+    in
+    ignore !s;
+    w
+  in
+  let d = Ws.Decoder.create () in
+  let wire =
+    Bytes.of_string
+      (Ws.Frame.encode_masked_client_frame ~opcode:opcode_text ~fin:true ~payload:"hi" ())
+  in
+  let feed_words, evs =
+    let r = ref (Error (Ws.Internal_error, "unrun")) in
+    let w =
+      alloc_delta (fun () -> r := Ws.Decoder.feed d wire ~off:0 ~len:(Bytes.length wire))
+    in
+    (w, !r)
+  in
+  (match evs with
+   | Ok [ Ws.Message (Ws.Text "hi") ] -> ()
+   | _ -> failwith "unexpected decode result");
+  Printf.printf "enc_text.words=%d enc_close.words=%d feed.words=%d\n"
+    enc_text enc_close feed_words;
+  [%expect {| enc_text.words=2 enc_close.words=2 feed.words=18 |}]
+;;

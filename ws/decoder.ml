@@ -12,20 +12,21 @@ type t =
   ; mutable pcap : int
   ; mutable frag : frag option
   ; mutable failed : (Types.close_code * string) option
+  (* Parsed header fields of the frame at the head of [pending]; written
+     by [parse_header] so a successful parse allocates nothing. *)
+  ; mutable h_fin : bool
+  ; mutable h_opcode : int
+  ; mutable h_plen : int
+  ; mutable h_poff : int
+  ; mutable h_total : int
   }
 
-type header =
-  { fin : bool
-  ; opcode : int
-  ; payload_len : int
-  ; payload_off : int
-  ; total : int
-  }
-
+(* [HOkt] is a constant constructor: header fields live in [t.h_*] so a
+   successfully parsed frame header costs zero heap words. *)
 type hres =
   | HNeed
   | HBad of Types.close_code * string
-  | HOk of header
+  | HOk
 
 let fin_mask = 0x80
 let rsv_mask = 0x70
@@ -118,26 +119,45 @@ let parse_header t =
               let total = payload_off + payload_len in
               if t.plen < total
               then HNeed
-              else HOk { fin; opcode; payload_len; payload_off; total }))))))
+              else (
+                t.h_fin <- fin;
+                t.h_opcode <- opcode;
+                t.h_plen <- payload_len;
+                t.h_poff <- payload_off;
+                t.h_total <- total;
+                HOk)))))))
 ;;
 
-(* Copies the payload out of [t.pending], unmasking when required. *)
-let take_payload t h =
-  let off = h.payload_off in
+(* Copies the payload out of [t.pending], unmasking when required. The
+   masked path XORs four payload bytes per step against the 32-bit mask
+   key (mask index [j land 3] repeats every group of four). *)
+let take_payload t =
+  let off = t.h_poff in
+  let len = t.h_plen in
   if not t.require_mask
-  then Bytes.sub_string t.pending off h.payload_len
+  then Bytes.sub_string t.pending off len
   else (
-    let out = Bytes.create h.payload_len in
-    for i = 0 to h.payload_len - 1 do
-      let m = byte t (off - 4 + (i land 3)) in
-      Bytes.unsafe_set out i (Char.chr (byte t (off + i) lxor m))
+    let out = Bytes.create len in
+    (* The 4-byte mask key always sits at [off-4..off-1] (mlen = 4 was
+       required to reach this point). *)
+    let mask = Bytes.get_int32_ne t.pending (off - 4) in
+    let n4 = len land lnot 3 in
+    let i = ref 0 in
+    while !i < n4 do
+      Bytes.set_int32_ne out !i (Int32.logxor (Bytes.get_int32_ne t.pending (off + !i)) mask);
+      i := !i + 4
+    done;
+    while !i < len do
+      let m = byte t (off - 4 + (!i land 3)) in
+      Bytes.unsafe_set out !i (Char.chr (byte t (off + !i) lxor m));
+      incr i
     done;
     Bytes.unsafe_to_string out)
 ;;
 
-let consume t h =
-  let rest = t.plen - h.total in
-  if rest > 0 then Bytes.blit t.pending h.total t.pending 0 rest;
+let consume t =
+  let rest = t.plen - t.h_total in
+  if rest > 0 then Bytes.blit t.pending t.h_total t.pending 0 rest;
   t.plen <- rest
 ;;
 
@@ -220,10 +240,10 @@ let rec feed_loop t acc =
   | HBad (code, reason) ->
     t.failed <- Some (code, reason);
     Error (code, reason)
-  | HOk h ->
-    let payload = take_payload t h in
-    consume t h;
-    (match dispatch t h.opcode h.fin payload with
+  | HOk ->
+    let payload = take_payload t in
+    consume t;
+    (match dispatch t t.h_opcode t.h_fin payload with
      | Step (Some ev) -> feed_loop t (ev :: acc)
      | Step None -> feed_loop t acc
      | Bad (code, reason) ->
@@ -255,6 +275,11 @@ let create ?limits ?require_mask () =
   ; pcap = 16384
   ; frag = None
   ; failed = None
+  ; h_fin = false
+  ; h_opcode = 0
+  ; h_plen = 0
+  ; h_poff = 0
+  ; h_total = 0
   }
 ;;
 

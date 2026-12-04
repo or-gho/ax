@@ -561,3 +561,46 @@ let%expect_test "client string round-trips query and mutation over HTTP" =
        true));
   [%expect {| |}]
 ;;
+
+(* ---------- allocation budget (OxCaml) ---------- *)
+
+let alloc_delta f =
+  let a = (Gc.quick_stat ()).Gc.minor_words in
+  f ();
+  let b = (Gc.quick_stat ()).Gc.minor_words in
+  let c = (Gc.quick_stat ()).Gc.minor_words in
+  let d = (Gc.quick_stat ()).Gc.minor_words in
+  int_of_float (b -. a) - int_of_float (d -. c)
+
+let%expect_test "client decode_response allocation budget" =
+  (* Warmup. *)
+  ignore (RPC.Client.decode_response echo ~status:200 ~body:"warmup");
+  ignore
+    (RPC.Client.decode_response echo ~status:404
+       ~body:"{\"error\":{\"code\":\"not_found\",\"message\":\"missing\"}}");
+  let ok_words, ok_res =
+    let r = ref (Error { RPC.code = `Internal; message = "unrun" }) in
+    let w =
+      alloc_delta (fun () -> r := RPC.Client.decode_response echo ~status:200 ~body:"hi")
+    in
+    (w, !r)
+  in
+  (match ok_res with
+   | Ok "hi" -> ()
+   | _ -> failwith "unexpected 200 decode");
+  let err_words, err_res =
+    let r = ref (Ok "unrun") in
+    let w =
+      alloc_delta (fun () ->
+          r :=
+            RPC.Client.decode_response echo ~status:404
+              ~body:"{\"error\":{\"code\":\"not_found\",\"message\":\"missing proc\"}}")
+    in
+    (w, !r)
+  in
+  (match err_res with
+   | Error { RPC.code = `Not_found; message = "missing proc" } -> ()
+   | _ -> failwith "unexpected 404 decode");
+  Printf.printf "decode200.words=%d decode404.words=%d\n" ok_words err_words;
+  [%expect {| decode200.words=2 decode404.words=54 |}]
+;;

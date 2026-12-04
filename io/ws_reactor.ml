@@ -382,6 +382,10 @@ let sweep r now =
     let dl = ref infinity in
     let evicting = ref [] in
     let hard = ref [] in
+    (* One shared Ping frame per sweep: identical bytes for every idle
+       entry, so encode once instead of per connection. *)
+    let ping = Ax_ws.Frame.encode_ping () in
+    let ping_len = String.length ping in
     Hashtbl.iter
       (fun _ e ->
          if e.evict && not e.closed
@@ -404,12 +408,10 @@ let sweep r now =
              then
                if not e.closing
                then (
-                 let ping = Ax_ws.Frame.encode_ping () in
-                 let n = String.length ping in
-                 if e.out_len + n <= r.max_outq
+                 if e.out_len + ping_len <= r.max_outq
                  then (
-                   Queue.add { s = ping; off = 0; len = n } e.outq;
-                   e.out_len <- e.out_len + n;
+                   Queue.add { s = ping; off = 0; len = ping_len } e.outq;
+                   e.out_len <- e.out_len + ping_len;
                    e.awaiting_pong <- true;
                    e.ping_sent <- now;
                    sync_mask r e)

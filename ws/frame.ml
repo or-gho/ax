@@ -8,8 +8,9 @@ let fin_mask = 0x80
 let rsv_mask = 0x70
 let opcode_mask = 0x0F
 let mask_bit = 0x80
-let payload_len_len len = if len <= 125 then 0 else if len <= 0xFFFF then 2 else 8
-let header_len len = 2 + payload_len_len len
+let[@inline] [@zero_alloc] payload_len_len len =
+  if len <= 125 then 0 else if len <= 0xFFFF then 2 else 8
+let[@inline] [@zero_alloc] header_len len = 2 + payload_len_len len
 
 (* Writes the extended payload-length field at [pos] (already past the two
    base header bytes); returns the offset just past it. *)
@@ -61,25 +62,50 @@ let encode_binary payload = encode ~opcode:opcode_binary ~fin:true ~payload
 let encode_ping ?(payload = "") () = encode ~opcode:opcode_ping ~fin:true ~payload
 let encode_pong ?(payload = "") () = encode ~opcode:opcode_pong ~fin:true ~payload
 
-let close_payload code reason =
-  let r =
-    match reason with
-    | Some r -> r
-    | None -> ""
-  in
-  match code with
-  | None -> r
-  | Some c ->
-    let n = Types.code_to_int c in
-    let pre = Bytes.create (2 + String.length r) in
-    Bytes.unsafe_set pre 0 (Char.chr ((n lsr 8) land 0xFF));
-    Bytes.unsafe_set pre 1 (Char.chr (n land 0xFF));
-    Bytes.blit_string r 0 pre 2 (String.length r);
-    Bytes.unsafe_to_string pre
+(* [close_wire_len]: total payload bytes of a Close frame — 0/2-byte
+   status prefix plus the UTF-8 reason. *)
+let[@inline] [@zero_alloc] close_wire_len ?code reason =
+  (match code with
+   | None -> 0
+   | Some _ -> 2)
+  + String.length (Option.value reason ~default:"")
 ;;
 
+(* Writes the Close payload (status code then reason) at [pos]; returns
+   the offset just past it. *)
+let write_close_payload buf pos ?code reason =
+  let pos =
+    match code with
+    | None -> pos
+    | Some c ->
+      let n = Types.code_to_int c in
+      Bytes.unsafe_set buf pos (Char.chr ((n lsr 8) land 0xFF));
+      Bytes.unsafe_set buf (pos + 1) (Char.chr (n land 0xFF));
+      pos + 2
+  in
+  match reason with
+  | None -> pos
+  | Some r ->
+    Bytes.blit_string r 0 buf pos (String.length r);
+    pos + String.length r
+;;
+
+(* Single-allocation Close frame: header and payload land in one buffer,
+   avoiding the intermediate payload string [close_payload] used to build. *)
 let encode_close ?code ?reason () =
-  encode ~opcode:opcode_close ~fin:true ~payload:(close_payload code reason)
+  let plen = close_wire_len ?code reason in
+  let buf = Bytes.create (header_len plen + plen) in
+  Bytes.unsafe_set buf 0 (Char.chr (fin_mask lor opcode_close));
+  let pos =
+    if plen <= 125
+    then (
+      Bytes.unsafe_set buf 1 (Char.chr plen);
+      2)
+    else write_ext_len buf 1 plen
+  in
+  let pos = write_close_payload buf pos ?code reason in
+  assert (pos = Bytes.length buf);
+  Bytes.unsafe_to_string buf
 ;;
 
 (* Client-side helper for tests: emits a MASKed frame with a deterministic
