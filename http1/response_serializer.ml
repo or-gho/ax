@@ -21,12 +21,15 @@ let chunked_te headers =
       (String.split_on_char ',' v)
 ;;
 
-(* Top-level tail-recursive header emitter: no per-call closure
-   allocation on the serialization hot path. *)
+(* Top-level tail-recursive header emitter: no per-call closure or
+   intermediate [name ^ ": " ^ value ^ "\r\n"] allocation. *)
 let rec add_header_lines buf = function
   | [] -> ()
   | (name, value) :: rest ->
-    Buffer.add_string buf (name ^ ": " ^ value ^ "\r\n");
+    Buffer.add_string buf name;
+    Buffer.add_string buf ": ";
+    Buffer.add_string buf value;
+    Buffer.add_string buf "\r\n";
     add_header_lines buf rest
 ;;
 
@@ -37,8 +40,13 @@ let head_string resp headers =
   let buf = Buffer.create 256 in
   let version = Ax_types.Version.to_string (Ax_types.Response.version resp) in
   let reason = Ax_types.Status.reason status in
-  Buffer.add_string buf (version ^ " " ^ string_of_int code);
-  if reason <> "" then Buffer.add_string buf (" " ^ reason);
+  Buffer.add_string buf version;
+  Buffer.add_char buf ' ';
+  Buffer.add_string buf (string_of_int code);
+  if reason <> ""
+  then (
+    Buffer.add_char buf ' ';
+    Buffer.add_string buf reason);
   Buffer.add_string buf "\r\n";
   add_header_lines buf (Ax_types.Headers.to_list headers);
   Buffer.add_string buf "\r\n";
@@ -78,6 +86,20 @@ let rec write_uint buf pos n =
   else (
     let p = write_uint buf pos (n / 10) in
     Bytes.unsafe_set buf p (Char.unsafe_chr (48 + (n mod 10)));
+    p + 1)
+;;
+
+(* Lowercase hexadecimal digits; used by the chunked framing writer. *)
+let hex_digit n = if n < 10 then Char.unsafe_chr (48 + n) else Char.unsafe_chr (87 + n)
+
+let rec write_hex buf pos n =
+  if n < 16
+  then (
+    Bytes.unsafe_set buf pos (hex_digit n);
+    pos + 1)
+  else (
+    let p = write_hex buf pos (n lsr 4) in
+    Bytes.unsafe_set buf p (hex_digit (n land 15));
     p + 1)
 ;;
 
@@ -197,12 +219,32 @@ let plan resp =
 ;;
 
 (* Consuming half of [plan]: takes the single-use body, builds [wire],
-   and asserts its length matches the precomputed [wire_len]. *)
+   and asserts its length matches the precomputed [wire_len]. Chunked
+   framing is written directly into a sized [Bytes.t] instead of
+   allocating an intermediate [encode_chunk] string and concatenating it
+   with [final_chunk]. *)
 let finish_plan resp p =
   match Ax_types.Body.take (Ax_types.Response.body resp) with
   | None -> Error (Ax_types.Error.Internal { message = "response body already consumed" })
   | Some body ->
-    let wire = if p.chunked then encode_chunk body ^ final_chunk else body in
+    let wire =
+      if not p.chunked
+      then body
+      else (
+        let out = Bytes.create (p.total - p.head_len) in
+        let pos =
+          if p.body_len = 0
+          then 0
+          else (
+            let pos = write_hex out 0 p.body_len in
+            let pos = set2 out pos '\r' '\n' in
+            let pos = blit_str out pos body in
+            set2 out pos '\r' '\n')
+        in
+        let pos = blit_str out pos final_chunk in
+        assert (pos = Bytes.length out);
+        Bytes.unsafe_to_string out)
+    in
     (* [total - head_len] is the precomputed wire length. *)
     assert (String.length wire = p.total - p.head_len);
     p.wire <- wire;

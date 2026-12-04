@@ -32,8 +32,6 @@ let validate_value s =
   if valid_value s then Ok () else Error (Printf.sprintf "invalid header value %S" s)
 ;;
 
-let lower = String.lowercase_ascii
-
 let of_list fields =
   let rec go acc = function
     | [] -> Ok { fields = List.rev acc }
@@ -65,18 +63,35 @@ let append t1 t2 =
   { fields }
 ;;
 
+(* ASCII case-insensitive field-name equality. Allocation-free replacement
+   for [lower n = lower name]: names are validated tokens, so folding only
+   [A-Z] is exact. *)
+let ci_equal a b =
+  let n = String.length a in
+  n = String.length b
+  &&
+  let rec go i =
+    i >= n
+    ||
+    let ca = Char.code (String.unsafe_get a i) in
+    let ca = if ca >= 65 && ca <= 90 then ca + 32 else ca in
+    let cb = Char.code (String.unsafe_get b i) in
+    let cb = if cb >= 65 && cb <= 90 then cb + 32 else cb in
+    ca = cb && go (i + 1)
+  in
+  go 0
+;;
+
 let get t name =
-  let lname = lower name in
   let rec find = function
     | [] -> None
-    | (n, v) :: rest -> if lower n = lname then Some v else find rest
+    | (n, v) :: rest -> if ci_equal n name then Some v else find rest
   in
   find t.fields
 ;;
 
 let get_all t name =
-  let lname = lower name in
-  List.filter_map (fun (n, v) -> if lower n = lname then Some v else None) t.fields
+  List.filter_map (fun (n, v) -> if ci_equal n name then Some v else None) t.fields
 ;;
 
 let mem t name = Option.is_some (get t name)

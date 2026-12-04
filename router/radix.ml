@@ -16,6 +16,7 @@ type 'h t =
   { root : 'h node
   ; next_seq : int
   ; registered : (Ax_types.Method.t * string) list
+  ; has_dynamic : bool
   }
 
 type 'h outcome =
@@ -24,7 +25,12 @@ type 'h outcome =
   | Method_not_allowed of Ax_types.Method.t list
 
 let new_node () = { statics = []; params = []; exact = []; wild = [] }
-let create () = { root = new_node (); next_seq = 0; registered = [] }
+let create () = { root = new_node (); next_seq = 0; registered = []; has_dynamic = false }
+
+let segment_is_dynamic = function
+  | Path_pattern.Static _ -> false
+  | Path_pattern.Param _ | Path_pattern.Wildcard -> true
+;;
 
 let param_names segs =
   List.filter_map
@@ -97,6 +103,7 @@ let add router method_ source value =
         { root
         ; next_seq = router.next_seq + 1
         ; registered = (method_, source) :: router.registered
+        ; has_dynamic = router.has_dynamic || List.exists segment_is_dynamic segs
         })
 ;;
 
@@ -193,33 +200,85 @@ let rec pick_best method_ best cands =
     pick_best method_ best rest
 ;;
 
+(* Fast path for routers whose entire route table is static. It walks only
+   [statics] and returns the winning terminal directly, so a zero-parameter
+   route never builds a candidate list or an empty [Params.t]. *)
+let rec pick_exact method_ best = function
+  | [] -> best
+  | t :: rest ->
+    let best =
+      if t.method_ <> method_
+      then best
+      else (
+        match best with
+        | Some bt when bt.seq < t.seq -> best
+        | _ -> Some t)
+    in
+    pick_exact method_ best rest
+;;
+
+let rec static_walk node path n pos =
+  if pos > n
+  then Some node
+  else (
+    let j =
+      try String.index_from path pos '/' with
+      | Not_found -> n
+    in
+    match find_static node.statics path pos (j - pos) with
+    | Some child -> static_walk child path n (j + 1)
+    | None -> None)
+;;
+
+let terminal_methods terminals =
+  List.sort_uniq compare (List.map (fun t -> t.method_) terminals)
+;;
+
+let lookup_static router method_ path n =
+  match static_walk router.root path n 1 with
+  | None -> No_match
+  | Some node ->
+    (match pick_exact method_ None node.exact with
+     | Some t ->
+       (* Static routes carry no captures by construction. *)
+       assert (t.param_count = 0);
+       Match (t.value, Params.empty)
+     | None ->
+       if node.exact = []
+       then No_match
+       else Method_not_allowed (terminal_methods node.exact))
+;;
+
 let lookup router method_ path =
   if String.length path = 0 || path.[0] <> '/'
   then No_match
   else (
     let n = String.length path in
-    let cands = collect router.root path n 1 [] [] in
-    let best = pick_best method_ None cands in
-    match best with
-    | Some (t, caps) ->
-      let params =
-        match caps with
-        | [] -> Params.empty
-        | _ ->
-          (match Params.of_list (materialize path caps []) with
-           | Ok params -> params
-           (* Unreachable: [Path_pattern.compile] rejects duplicate parameter
-             names, so the captured (name, value) pairs are unique. *)
-           | Error _ -> assert false)
-      in
-      assert (Params.length params = t.param_count);
-      Match (t.value, params)
-    | None ->
-      (match cands with
-       | [] -> No_match
-       | _ ->
-         let allowed =
-           cands |> List.map (fun (t, _) -> t.method_) |> List.sort_uniq compare
-         in
-         Method_not_allowed allowed))
+    if not router.has_dynamic
+    then lookup_static router method_ path n
+    else (
+      let cands = collect router.root path n 1 [] [] in
+      let best = pick_best method_ None cands in
+      match best with
+      | Some (t, caps) ->
+        let params =
+          match caps with
+          | [] -> Params.empty
+          | _ ->
+            (match Params.of_list (materialize path caps []) with
+             | Ok params -> params
+             (* Unreachable: [Path_pattern.compile] rejects duplicate parameter
+                names, so the captured (name, value) pairs are unique. *)
+             | Error _ -> assert false)
+        in
+        assert (Params.length params = t.param_count);
+        Match (t.value, params)
+      | None ->
+        (match cands with
+         | [] -> No_match
+         | _ ->
+           let allowed =
+             cands |> List.map (fun (t, _) -> t.method_) |> List.sort_uniq compare
+           in
+           Method_not_allowed allowed)))
 ;;

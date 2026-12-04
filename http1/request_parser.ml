@@ -367,7 +367,10 @@ let feed st ~buf ~off ~len =
              st.body <- Some bstate;
              finish_request st body !pos off))
     in
-    loop ())
+    let pair = loop () in
+    let _, consumed = pair in
+    assert (consumed >= 0 && consumed <= len);
+    pair)
 ;;
 
 (* ================= streaming request bodies ================= *)
@@ -466,7 +469,9 @@ let parse_headers_only ?(limits = Limits.default) buf ~off ~len =
                    | Body_reader.Content_length n -> Fixed_length n
                    | Body_reader.Chunked -> Chunked
                  in
-                 `Headers (req, framing, h + 4 - off))))))
+                 let body_off = h + 4 - off in
+                 assert (body_off >= 0 && body_off <= len);
+                 `Headers (req, framing, body_off))))))
 ;;
 
 let create_body_decoder ~max_bytes framing =

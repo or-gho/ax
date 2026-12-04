@@ -707,6 +707,7 @@ let rec pump c =
       let res, consumed =
         Ax_http1.Request_parser.feed c.parser ~buf:c.scratch ~off:0 ~len:n
       in
+      assert (consumed >= 0 && consumed <= n);
       Buffers.consume c.inbuf consumed;
       match res with
       | Ax_http1.Request_parser.Need_more_bytes p ->

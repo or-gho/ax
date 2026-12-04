@@ -205,7 +205,12 @@ let feed st ~buf ~off ~len =
   if st.finished
   then Error (Ax_types.Error.Internal { message = "header parser already complete" }), 0
   else (
-    match st.buf with
-    | Some b -> feed_buffered st b ~buf ~off ~len
-    | None -> feed_fresh st ~buf ~off ~len)
+    let pair =
+      match st.buf with
+      | Some b -> feed_buffered st b ~buf ~off ~len
+      | None -> feed_fresh st ~buf ~off ~len
+    in
+    let _, consumed = pair in
+    assert (consumed >= 0 && consumed <= len);
+    pair)
 ;;

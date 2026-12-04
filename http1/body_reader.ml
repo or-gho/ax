@@ -111,38 +111,44 @@ let feed st ~buf ~off ~len =
   then Error (Ax_types.Error.Internal { message = "body reader already complete" }), 0
   else (
     let prev = Buffer.length st.raw in
-    match st.framing with
-    | None ->
-      st.finished <- true;
-      Body (Ax_types.Body.empty, st), 0
-    | Content_length n ->
-      Buffer.add_subbytes st.raw buf off len;
-      let have = Buffer.length st.raw in
-      let have_body = min have n in
-      (match Limits.check_body st.limits have_body (Some n) with
-       | Some e -> Error e, len
-       | None ->
-         if have_body = n
-         then (
-           let bytes = Buffer.to_bytes st.raw in
-           let s = Bytes.to_string (Bytes.sub bytes 0 n) in
-           st.finished <- true;
-           Body (Ax_types.Body.of_string s, st), max 0 (n - prev))
-         else Need_more_bytes st, len)
-    | Chunked ->
-      Buffer.add_subbytes st.raw buf off len;
-      let bytes = Buffer.to_bytes st.raw in
-      (match parse_chunked bytes with
-       | CNeed -> Need_more_bytes st, len
-       | CErr message -> Error (malformed message), len
-       | CDone (endpos, body_len, spans) ->
-         (match Limits.check_body st.limits body_len None with
-          | Some e -> Error e, len
-          | None ->
-            let out = Buffer.create (max 16 body_len) in
-            List.iter
-              (fun (start, size) -> Buffer.add_subbytes out bytes start size)
-              spans;
-            st.finished <- true;
-            Body (Ax_types.Body.of_string (Buffer.contents out), st), max 0 (endpos - prev))))
+    let pair =
+      match st.framing with
+      | None ->
+        st.finished <- true;
+        Body (Ax_types.Body.empty, st), 0
+      | Content_length n ->
+        Buffer.add_subbytes st.raw buf off len;
+        let have = Buffer.length st.raw in
+        let have_body = min have n in
+        (match Limits.check_body st.limits have_body (Some n) with
+         | Some e -> Error e, len
+         | None ->
+           if have_body = n
+           then (
+             let bytes = Buffer.to_bytes st.raw in
+             let s = Bytes.to_string (Bytes.sub bytes 0 n) in
+             st.finished <- true;
+             Body (Ax_types.Body.of_string s, st), max 0 (n - prev))
+           else Need_more_bytes st, len)
+      | Chunked ->
+        Buffer.add_subbytes st.raw buf off len;
+        let bytes = Buffer.to_bytes st.raw in
+        (match parse_chunked bytes with
+         | CNeed -> Need_more_bytes st, len
+         | CErr message -> Error (malformed message), len
+         | CDone (endpos, body_len, spans) ->
+           (match Limits.check_body st.limits body_len None with
+            | Some e -> Error e, len
+            | None ->
+              let out = Buffer.create (max 16 body_len) in
+              List.iter
+                (fun (start, size) -> Buffer.add_subbytes out bytes start size)
+                spans;
+              st.finished <- true;
+              ( Body (Ax_types.Body.of_string (Buffer.contents out), st)
+              , max 0 (endpos - prev) )))
+    in
+    let _, consumed = pair in
+    assert (consumed >= 0 && consumed <= len);
+    pair)
 ;;

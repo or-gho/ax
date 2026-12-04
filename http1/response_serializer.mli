@@ -1,3 +1,7 @@
+(** [serialize resp] allocates a fresh [Bytes.t] containing the complete
+    wire response (head plus framed body) and consumes [resp]'s single-use
+    body. Prefer [serialize_into] when a reusable destination buffer is
+    available. *)
 val serialize : Ax_types.Response.t -> (Bytes.t, Ax_types.Error.t) result
 
 (** [serialize_into] writes into the slice [buf[off..off+len)] and returns the

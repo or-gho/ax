@@ -696,7 +696,7 @@ let%expect_test "minor_words hot path — App.handle" =
   Gc.minor ();
   let w1 = (Gc.quick_stat ()).Gc.minor_words in
   Printf.printf "minor_words_delta=%d\n" (int_of_float (w1 -. w0));
-  [%expect {| minor_words_delta=7825 |}]
+  [%expect {| minor_words_delta=7525 |}]
 ;;
 
 let%expect_test "automatic HEAD on streaming GET route strips body, keeps headers" =
