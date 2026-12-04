@@ -227,6 +227,59 @@ big status=413
 late status=504
 ```
 
+`Logger.structured` emits a typed `entry` per request for custom telemetry
+backends; `Logger.format_entry` renders it as a single-line logfmt string
+with log-injection escaping:
+
+```ocaml
+open Ax_types
+
+let headers l =
+  match Headers.of_list l with Ok h -> h | Error e -> failwith e
+
+let params l =
+  match Ax_router.Params.of_list l with Ok p -> p | Error e -> failwith e
+
+let () =
+  let entries = ref [] in
+  let logged =
+    Ax_middleware.Logger.structured ~on_entry:(fun e -> entries := e :: !entries)
+  in
+  let app = Ax_core.Middleware.chain [ logged ] (fun _ -> Response.text "hi") in
+  let req =
+    Request.make Method.Get (Request.Target.make "/users/42") Version.Http11
+      (headers [ ("x-request-id", "req-1") ])
+      Body.empty
+  in
+  let ctx = Ax_core.Context.create req (params []) in
+  ignore (app ctx);
+  (match List.hd !entries with
+   | e ->
+     Printf.printf "status=%d bytes=%s dur_ok=%b\n"
+       e.Ax_middleware.Logger.status
+       (match e.Ax_middleware.Logger.response_bytes with
+        | Some n -> string_of_int n
+        | None -> "-")
+       (e.Ax_middleware.Logger.duration_us >= 0);
+     Printf.printf "%s\n"
+       (Ax_middleware.Logger.format_entry
+          { Ax_middleware.Logger.method_ = Method.Get
+          ; path = "/users/42\r\nforged: yes"
+          ; status = 200
+          ; duration_us = 184
+          ; request_id = Some "req-1"
+          ; response_bytes = Some 2
+          })
+   | exception _ -> print_endline "no-entry")
+```
+
+Expected output:
+
+```text
+status=200 bytes=2 dur_ok=true
+method=GET path="/users/42\r\nforged: yes" status=200 duration_us=184 request_id=req-1 bytes=2
+```
+
 **Decisions:**
 - Each child is an independent `handler -> handler` wrapper; shared composition lives in `core/middleware/`.
 - Middleware may read and update `Ax_core.Context.t` typed state, but may not construct routing decisions or socket state.

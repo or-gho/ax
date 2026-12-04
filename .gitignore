@@ -16,12 +16,18 @@ pnpm-debug.log*
 .env.*
 !.env.example
 
-# Local toolchain symlink and dune-generated install manifest
+# Local toolchain symlink and dune-generated install manifests
 _opam
-ax.install
+*.install
 
 # Dune-generated compilation database
 compile_commands.json
+
+# ppx_expect snapshot leftovers that were never promoted
+*.corrected
+
+# Agent scratch message files
+.*msg.txt
 
 # Jujutsu merge-conflict scratch dirs
 .jjconflict-*/
