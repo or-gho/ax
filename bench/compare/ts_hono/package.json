@@ -1,0 +1,8 @@
+{
+  "name": "ax-bench-hono",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "hono": "^4.9.0"
+  }
+}
