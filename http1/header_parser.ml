@@ -11,67 +11,80 @@ type result =
   | Headers of Ax_types.Headers.t * t
   | Error of Ax_types.Error.t
 
+(* [Found (endpos, term_len)]: [endpos] is the index where the header
+   fields end and [term_len] the terminator width — 4 for the usual
+   CRLFCRLF, 2 when the block is empty (a lone CRLF empty line). *)
 type fend =
   | Need_more
   | Bad of string
-  | Found of int
+  | Found of int * int
 
+(* A header section opening with CRLF is the empty-line terminator of an
+   empty header block; position 0 (buffered) / [off] (fresh) is always
+   the section start because the buffer only accumulates header bytes. *)
 let find_end b =
   let len = Buffer.length b in
-  let rec go i =
-    if i >= len
-    then Need_more
-    else (
-      let c = Buffer.nth b i in
-      if c = '\r'
-      then
-        if
-          i + 3 < len
-          && Buffer.nth b (i + 1) = '\n'
-          && Buffer.nth b (i + 2) = '\r'
-          && Buffer.nth b (i + 3) = '\n'
-        then Found i
-        else if i + 1 < len
+  if len >= 2 && Buffer.nth b 0 = '\r' && Buffer.nth b 1 = '\n'
+  then Found (0, 2)
+  else (
+    let rec go i =
+      if i >= len
+      then Need_more
+      else (
+        let c = Buffer.nth b i in
+        if c = '\r'
         then
-          if Buffer.nth b (i + 1) = '\n'
-          then go (i + 2)
-          else Bad "bare CR in header block"
-        else Need_more
-      else if c = '\n'
-      then Bad "bare LF in header block"
-      else go (i + 1))
-  in
-  go 0
+          if
+            i + 3 < len
+            && Buffer.nth b (i + 1) = '\n'
+            && Buffer.nth b (i + 2) = '\r'
+            && Buffer.nth b (i + 3) = '\n'
+          then Found (i, 4)
+          else if i + 1 < len
+          then
+            if Buffer.nth b (i + 1) = '\n'
+            then go (i + 2)
+            else Bad "bare CR in header block"
+          else Need_more
+        else if c = '\n'
+        then Bad "bare LF in header block"
+        else go (i + 1))
+    in
+    go 0)
 ;;
 
 (* Same scan as [find_end] but over the incoming slice [off,stop) of a
    bytes buffer; used on the unbuffered fast path where the whole header
    block seen so far lies inside the slice. *)
 let find_end_slice b off stop =
-  let rec go i =
-    if i >= stop
-    then Need_more
-    else (
-      let c = Bytes.unsafe_get b i in
-      if c = '\r'
-      then
-        if
-          i + 3 < stop
-          && Bytes.unsafe_get b (i + 1) = '\n'
-          && Bytes.unsafe_get b (i + 2) = '\r'
-          && Bytes.unsafe_get b (i + 3) = '\n'
-        then Found i
-        else if i + 1 < stop
+  if
+    off + 1 < stop && Bytes.unsafe_get b off = '\r' && Bytes.unsafe_get b (off + 1) = '\n'
+  then Found (off, 2)
+  else (
+    let rec go i =
+      if i >= stop
+      then Need_more
+      else (
+        let c = Bytes.unsafe_get b i in
+        if c = '\r'
         then
-          if Bytes.unsafe_get b (i + 1) = '\n'
-          then go (i + 2)
-          else Bad "bare CR in header block"
-        else Need_more
-      else if c = '\n'
-      then Bad "bare LF in header block"
-      else go (i + 1))
-  in
-  go off
+          if
+            i + 3 < stop
+            && Bytes.unsafe_get b (i + 1) = '\n'
+            && Bytes.unsafe_get b (i + 2) = '\r'
+            && Bytes.unsafe_get b (i + 3) = '\n'
+          then Found (i, 4)
+          else if i + 1 < stop
+          then
+            if Bytes.unsafe_get b (i + 1) = '\n'
+            then go (i + 2)
+            else Bad "bare CR in header block"
+          else Need_more
+        else if c = '\n'
+        then Bad "bare LF in header block"
+        else go (i + 1))
+    in
+    go off)
 ;;
 
 (* Index of the first [c] in [s[i..endpos)], or [endpos] when absent.
@@ -145,8 +158,8 @@ let feed_buffered st b ~buf ~off ~len =
      | Some e -> Error e, len
      | None -> Need_more_bytes st, len)
   | Bad message -> Error (Ax_types.Error.Malformed_request { message }), len
-  | Found endpos ->
-    (match Limits.check_header_bytes st.limits (endpos + 4) with
+  | Found (endpos, term) ->
+    (match Limits.check_header_bytes st.limits (endpos + term) with
      | Some e -> Error e, len
      | None ->
        (* [Buffer.to_bytes] returns a fresh, never-mutated bytes; the
@@ -157,7 +170,7 @@ let feed_buffered st b ~buf ~off ~len =
         | Error e -> Error e, len
         | Ok headers ->
           st.finished <- true;
-          let consumed = max 0 (endpos + 4 - prev) in
+          let consumed = max 0 (endpos + term - prev) in
           Headers (headers, st), consumed))
 ;;
 
@@ -174,9 +187,9 @@ let feed_fresh st ~buf ~off ~len =
      | Some e -> Error e, len
      | None -> Need_more_bytes st, len)
   | Bad message -> Error (Ax_types.Error.Malformed_request { message }), len
-  | Found i ->
+  | Found (i, term) ->
     let block_len = i - off in
-    (match Limits.check_header_bytes st.limits (block_len + 4) with
+    (match Limits.check_header_bytes st.limits (block_len + term) with
      | Some e -> Error e, len
      | None ->
        let s = Bytes.unsafe_to_string (Bytes.sub buf off block_len) in
@@ -184,7 +197,7 @@ let feed_fresh st ~buf ~off ~len =
         | Error e -> Error e, len
         | Ok headers ->
           st.finished <- true;
-          Headers (headers, st), block_len + 4))
+          Headers (headers, st), block_len + term))
 ;;
 
 let feed st ~buf ~off ~len =

@@ -3,9 +3,13 @@ type fixed =
   ; mutable taken : bool
   }
 
+and pull = unit -> (string option, string) result
+
 and stream =
-  { pull : unit -> string option
+  { pull : pull
+  ; content_length : int option
   ; taken : bool Atomic.t
+  ; mutable done_ : bool
   }
 
 type t =
@@ -15,21 +19,25 @@ type t =
 let empty = Fixed { data = ""; taken = false }
 let of_string s = Fixed { data = s; taken = false }
 let of_bytes b = of_string (Bytes.to_string b)
-let of_stream pull = Stream { pull; taken = Atomic.make false }
+
+let of_stream : ?content_length:int -> (unit -> (string option, string) result) -> t =
+  fun ?content_length pull ->
+  Stream { pull; content_length; taken = Atomic.make false; done_ = false }
+;;
 
 let of_seq s =
   let cur = ref (Some s) in
   of_stream (fun () ->
     match !cur with
-    | None -> None
+    | None -> Ok None
     | Some seq ->
       (match seq () with
        | Seq.Nil ->
          cur := None;
-         None
+         Ok None
        | Seq.Cons (h, t) ->
          cur := Some t;
-         Some h))
+         Ok (Some h)))
 ;;
 
 let is_stream = function
@@ -44,7 +52,7 @@ let take_stream = function
 
 let length = function
   | Fixed f -> String.length f.data
-  | Stream _ -> 0
+  | Stream s -> Option.value s.content_length ~default:0
 ;;
 
 let is_empty = function
@@ -71,9 +79,68 @@ let take = function
   | Stream _ -> None
 ;;
 
+(* Pull the next non-empty chunk. [done_] caches the terminal state so
+   repeated calls after EOF or an error keep returning [Ok None]. *)
+let rec read_chunk = function
+  | Fixed f ->
+    if f.data = "" || f.taken
+    then Ok None
+    else (
+      f.taken <- true;
+      Ok (Some f.data))
+  | Stream s ->
+    if s.done_ || Atomic.get s.taken
+    then Ok None
+    else (
+      match s.pull () with
+      | Ok (Some "") -> read_chunk (Stream s)
+      | Ok (Some chunk) -> Ok (Some chunk)
+      | Ok None ->
+        s.done_ <- true;
+        Ok None
+      | Error e ->
+        s.done_ <- true;
+        Error e)
+;;
+
+let iter_chunks f t =
+  let rec loop () =
+    match read_chunk t with
+    | Ok (Some chunk) ->
+      f chunk;
+      loop ()
+    | Ok None -> Ok ()
+    | Error e -> Error e
+  in
+  loop ()
+;;
+
+let drain_to_string ~max_bytes t =
+  if max_bytes < 0 then invalid_arg "Body.drain_to_string: max_bytes must be >= 0";
+  let buf = Buffer.create (min max_bytes 4096) in
+  let rec loop total =
+    match read_chunk t with
+    | Ok (Some chunk) ->
+      let n = String.length chunk in
+      if total + n > max_bytes
+      then Error `Too_large
+      else (
+        Buffer.add_string buf chunk;
+        loop (total + n))
+    | Ok None -> Ok (Buffer.contents buf)
+    | Error e -> Error (`Stream_error e)
+  in
+  loop 0
+;;
+
 let to_debug_string = function
   | Fixed f -> Printf.sprintf "Body.of_string (len=%d)" (String.length f.data)
-  | Stream _ -> "Body.stream"
+  | Stream s ->
+    Printf.sprintf
+      "Body.stream%S"
+      (match s.content_length with
+       | Some n -> " (len=" ^ string_of_int n ^ ")"
+       | None -> "")
 ;;
 
 let pp ppf t = Format.pp_print_string ppf (to_debug_string t)

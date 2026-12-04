@@ -7,12 +7,72 @@ type config =
   ; write_timeout_ms : int
   ; idle_timeout_ms : int
   ; shutdown_grace_ms : int
+  ; shutdown_timeout_ms : int
   ; tls : Tls.config option
   ; workers : int
+  ; ws_ping_interval_ms : int
+  ; ws_pong_timeout_ms : int
+  ; max_ws_connections : int
   ; max_upgraded_connections : int
+  ; stream_bodies : bool
   }
 
 val default : config
+
+(** [true] when pull-based request body streaming is enabled: handlers
+    consume bodies incrementally via [Ax_types.Body.read_chunk] /
+    [iter_chunks] / [drain_to_string] instead of receiving a fully
+    buffered payload. Default [false] keeps the buffered fast path. *)
+val stream_bodies : config -> bool
+
+(** Returns [config] with pull-based request body streaming set to [b]. *)
+val with_stream_bodies : bool -> config -> config
+
+(** Maximum time in milliseconds the server drains in-flight requests and
+    upgraded (WebSocket) connections after [shutdown] flips before
+    force-closing stragglers. Default [max_int] (unbounded) so the
+    deprecated [shutdown_grace_ms] alias controls the budget unless this
+    field is set explicitly; [0] force-closes immediately. The effective
+    drain budget is [min shutdown_grace_ms shutdown_timeout_ms]. *)
+val shutdown_timeout_ms : config -> int
+
+(** Returns [config] with the shutdown drain budget set to [ms]. *)
+val with_shutdown_timeout_ms : int -> config -> config
+
+(** Cooperative WebSocket heartbeat: idle upgraded connections receive a
+    Ping frame every [ws_ping_interval_ms] (default 30_000; [0] disables
+    pings). A connection that sends no bytes within [ws_pong_timeout_ms]
+    (default 10_000) of its last Ping is evicted with a 1001 Going Away
+    close. *)
+val ws_ping_interval_ms : config -> int
+
+(** See [ws_ping_interval_ms]. *)
+val ws_pong_timeout_ms : config -> int
+
+(** Returns [config] with the heartbeat ping interval set to [ms]. *)
+val with_ws_ping_interval_ms : int -> config -> config
+
+(** Returns [config] with the pong timeout set to [ms]. *)
+val with_ws_pong_timeout_ms : int -> config -> config
+
+(** Maximum concurrent upgraded (WebSocket) connections across all
+    workers (default 10_000); excess upgrades are refused with
+    503 Service Unavailable. Upgraded sockets are multiplexed on each
+    worker's [Poller] — no per-socket Domain is spawned. *)
+val max_ws_connections : config -> int
+
+(** Returns [config] with the upgraded-connection cap set to [n]. *)
+val with_max_ws_connections : int -> config -> config
+
+(** Deprecated alias for [max_ws_connections], kept for source
+    compatibility. The effective upgrade cap is
+    [min max_ws_connections max_upgraded_connections]; the default is
+    [max_int] so [max_ws_connections] alone applies unless this field is
+    set. *)
+val max_upgraded_connections : config -> int
+
+(** Returns [config] with the deprecated upgrade cap alias set to [n]. *)
+val with_max_upgraded_connections : int -> config -> config
 
 (** Alias for [default]; the production-safe preset (16 KiB headers,
     10 MiB bodies, 5 s read/write, 60 s keep-alive idle, 10 s shutdown
@@ -23,12 +83,16 @@ val default_config : config
     Postcondition: [0 <= port <= 65535] ([0] requests an ephemeral
     OS-assigned port), positive byte limits, positive timeouts,
     [idle_timeout_ms >= 0] (0 disables the keep-alive idle timeout),
-    [shutdown_grace_ms >= 0], [workers >= 1], and
-    [max_upgraded_connections >= 0] (0 disables protocol upgrades —
-    every [101] response is refused with 503). Responses carrying an
-    upgrade handler are flushed, then the fd leaves the Poller and runs
-    in a dedicated Domain bounded by this cap; excess upgrades receive
-    503 instead of 101. *)
+    [shutdown_grace_ms >= 0], [shutdown_timeout_ms >= 0], [workers >= 1],
+    [ws_ping_interval_ms >= 0] (0 disables pings),
+    [ws_pong_timeout_ms > 0], [max_ws_connections >= 0], and
+    [max_upgraded_connections >= 0] (both 0 disables protocol upgrades —
+    every [101] response is refused with 503; the effective cap is the
+    minimum of the two). Responses carrying an upgrade handler are
+    flushed, then
+    the fd is multiplexed on the worker's [Poller] by the upgrade
+    reactor (effect-suspended handler continuations — zero extra
+    Domains); excess upgrades receive 503 instead of 101. *)
 val validate : config -> (config, string) result
 
 (** Spawns [n] worker domains that each run [f], joins them all, and
@@ -50,9 +114,12 @@ val configure_client_socket : Unix.file_descr -> unit
     per-connection read/write deadlines.
     [shutdown] is polled each iteration; once it returns [true] the worker
     stops accepting (listener receive-shutdown + pending accepts discarded),
-    immediately closes idle connections, keeps servicing in-flight requests
-    until they finish or [shutdown_grace_ms] elapses, then closes the rest
-    and returns — no fd leaks, no unhandled exceptions.
+    immediately closes idle connections, signals the upgrade reactor to send
+    WebSocket [1001 Going Away] close frames, keeps servicing in-flight
+    requests and draining upgraded sockets until they finish or the drain
+    budget ([min shutdown_grace_ms shutdown_timeout_ms]) elapses, then
+    force-closes the rest and returns — no fd leaks, no unhandled
+    exceptions.
     [idle_timeout_ms] bounds how long a keep-alive connection may sit
     between requests (0 disables); [read_timeout_ms] still guards
     partial-request stalls (Slowloris).
@@ -64,6 +131,16 @@ val configure_client_socket : Unix.file_descr -> unit
     before calling [serve]. *)
 val serve
   :  ?shutdown:(unit -> bool)
+  -> config
+  -> Ax_core.App.t
+  -> (unit, Ax_types.Error.t) result
+
+(** Cooperative shutdown variant of [serve]: runs until [stop] is set,
+    then performs the same graceful drain (no new accepts, idle HTTP
+    connections closed, WebSocket [1001] close frames flushed, in-flight
+    work drained up to the configured budget). *)
+val run_until
+  :  stop:bool Atomic.t
   -> config
   -> Ax_core.App.t
   -> (unit, Ax_types.Error.t) result

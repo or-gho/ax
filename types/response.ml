@@ -106,7 +106,7 @@ let stream ?status ?headers ?content_type pull =
     | Some c -> c
     | None -> "application/octet-stream"
   in
-  make s (with_content_type h ct) (Body.of_stream pull)
+  make s (with_content_type h ct) (Body.of_stream (fun () -> Ok (pull ())))
 ;;
 
 let sse ?status ?headers events =

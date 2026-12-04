@@ -80,16 +80,17 @@ A box has "descended" once its Children section is filled in. Each child then ge
 | `http1/` | ✅ Complete | Incremental request parser, header parser, `Content-Length` + chunked body reader, response serializer, parsing limits |
 | `core/` | ✅ Complete | `Handler.t`/`Context.t`, `handler -> handler` middleware chain, route registration, dispatch, error-to-response mapping |
 | `extract/` | ✅ Complete | `Params`, `Query`, `Headers`, `Cookies` (incl. `int`/`int_opt`), `Form` (`application/x-www-form-urlencoded`), bounded `Body`, injected-decoder `Json`; `let*` / `let+` / `and+` combinators |
-| `middleware/` | ✅ Complete | `Cors` (preflight 204), `Logger`, `Auth.bearer`, `Recover`, `Request_id`, `Security_headers`, hardened `Static` |
-| `io/` | ✅ Complete | Listener, per-connection state machine, buffers, timeouts, keep-alive; fixed N-domain worker pool — `SO_REUSEPORT` listeners + `poll(2)` multiplexer per worker (`poll_stub.c`), `?shutdown` drains and joins all domains |
+| `middleware/` | ✅ Complete | `Cors` (preflight 204), `Logger`, `Auth.bearer`, `Recover`, `Request_id`, `Security_headers`, hardened `Static` (`serve`/`dir`: percent-decoding, traversal + symlink airlocks, MIME, strong `ETag`/`304`, single-range `206`/`416`, `max_file_bytes` guard) |
+| `io/` | ✅ Complete | Listener, per-connection state machine, buffers, timeouts, keep-alive; fixed N-domain worker pool — `SO_REUSEPORT` listeners + `Ax_io.Poller` readiness multiplexer per worker (epoll on Linux, kqueue on macOS/BSD, `poll(2)` fallback), pull-based `Body.stream` request bodies, `Io.Poller`-multiplexed WebSocket reactor (effect-suspended handlers, cooperative Ping/Pong, zero per-socket domains), cooperative `?shutdown`/`run_until` drain |
 | `lib/` (`ax`) | ✅ Complete | Typed `Config.t` validated before bind, `Server.run` wiring `io` → `core`, public API surface |
 | `lib/ax` | ✅ Complete | `Ax` facade re-exporting the whole public API; sub-libraries namespaced as `ax.types`, `ax.router`, `ax.http1`, `ax.core`, `ax.extract`, `ax.middleware`, `ax.io` (modules `Ax_types`, `Ax_router`, …) and re-exported from `ax` via `(re_export …)` |
 | `ax-compress` (optional) | ✅ Complete | Deflate response compression (`camlzip`); isolated so core `ax` stays dependency-free |
 | `ax-yojson` (optional) | ✅ Complete | `Yojson` body extractor + `Response.json`; `Yojson.Safe.t` never appears in core `ax` |
 | `ax-crypto` (optional) | ✅ Complete | HMAC-SHA256 signed cookies, `Ax_crypto.Session` stateless signed-cookie sessions, double-submit CSRF middleware |
-| `ws/` | ✅ Complete | RFC 6455 WebSocket: pure-OCaml SHA-1/Base64 handshake, incremental masked-frame decoder with fragmentation + UTF-8 validation, `Ax.Ws.upgrade` route helper, `101` upgrade handoff through `Io.Server` (Poller→dedicated domain, capped by `max_upgraded_connections`) |
+| `ws/` | ✅ Complete | RFC 6455 WebSocket: pure-OCaml SHA-1/Base64 handshake, incremental masked-frame decoder with fragmentation + UTF-8 validation, `Ax.Ws.upgrade` route helper; upgraded sockets are multiplexed on each worker's `Poller` by `Ax_io.Ws_reactor` (OCaml 5 effect continuations — no extra domains), with `ws_ping_interval_ms`/`ws_pong_timeout_ms` heartbeats and `max_ws_connections` admission cap |
 | `ax-tls` (optional) | ✅ Complete | TLS termination (`tls`/`x509`/`tls.unix`) outside the core dependency cone |
 | `bench/` | ✅ Complete | Dependency-free harness (`Unix.gettimeofday` + `Gc.quick_stat`): router/http1/pipeline/TCP benchmarks with ops/sec, ns/op, and words/op for OxCaml comparison — `dune build @bench` |
+| `ax-rpc` (optional) | ✅ Complete | Typed, codec-agnostic RPC: `Ax_rpc.query`/`mutation` procedures with pluggable codecs, `mount` onto any `App.t` under a prefix, and an isomorphic `Ax_rpc.Client` wire encoder/decoder — no JSON dependency in core |
 | `TLA+` spec | ✅ Complete | `spec/connection.tla` models `Ax_io.Connection` states, keep-alive pipelining, buffer bounds, timeouts, and shutdown; TLC-verified invariants + `EventuallyCloses` liveness — 203 distinct states, 0 errors (`spec/connection.cfg`) |
 | OxCaml branch | ✅ Complete | Zero-allocation HTTP/1.1 path on `5.4.0-ox9`: `int16#` span-backed `Request`/`Headers` fields over the caller's buffer, `while`-loop byte scanners, `[@zero_alloc]` + `-zero-alloc-check default` in `types/`/`http1/`, direct-to-buffer serializer. words/op: parse.get 319.81→131.00, parse.post 884.72→279.00, serialize_into 159.90→42.00 (see `bench/README.md`) |
 
@@ -116,12 +117,39 @@ A box has "descended" once its Children section is filled in. Each child then ge
 - A fixed N-domain `SO_REUSEPORT` + `poll(2)` worker pool (no per-connection `Domain.spawn`, no `select` FD ceiling) with a reproducible benchmark suite (`dune build @bench`) recording ops/sec, ns/op, and words/op — Radix routing 25–80× over `Simple`, ~940K parses/sec, and recorded multicore baselines for the OxCaml branch to beat.
 - A verification story none of the compared frameworks ship: paired `assert` airlocks, executable `mdx` docs, and property-based tests.
 
-**What remains:**
+**Shipped since the last milestone:**
 
-- Chunked HTTP/1.1 streaming response bodies (`Body.of_stream`, `Body.of_seq`, `Response.stream`) and Server-Sent Events (`Sse.event`, `Response.sse`) with incremental pull-pumping — shipped in Batch E4.
+- Pull-based request body streaming: `Body.of_stream` + `Body.read_chunk` / `iter_chunks` / `drain_to_string`, enabled per-server with `Config.with_stream_bodies true` — handlers consume uploads incrementally instead of buffering them whole.
 - `Ax.Test`: a stateful in-memory cookie-jar client that runs requests directly through `App.handle` — no sockets required for handler tests.
 - `Ax_crypto.Session`: HMAC-signed stateless session cookies with a dirty-checked `Atomic.t` middleware (`Set-Cookie` only when the session changed).
-- HTTP/2 and full request pipelining (HTTP/1.1 keep-alive, sequential requests, chunked streaming, and SSE are shipped).
+- The `Io.Poller`-multiplexed WebSocket reactor: `Ax.Ws.upgrade` handlers (`Conn.t -> unit`) run unchanged on each worker domain via OCaml 5 effect continuations — 10,000+ concurrent sockets per worker pool with cooperative Ping/Pong heartbeats and zero extra OS domains.
+- `Ax.Static.dir`: a terminal static-file handler with strict traversal/symlink airlocks, MIME detection, strong ETags (`304`), byte ranges (`206`/`416`), and a `max_file_bytes` guard.
+- Graceful shutdown drain: `Server.run_until ~stop` (and `?shutdown` on `serve`) stops accepts immediately, closes idle keep-alives, sends WebSocket `1001 Going Away` close frames, and drains in-flight work up to `shutdown_timeout_ms`.
+
+**What remains:**
+
+- HTTP/2 and full request pipelining (HTTP/1.1 keep-alive, sequential requests, chunked streaming, pull-based bodies, SSE, and the WebSocket reactor are shipped).
+
+## Packages
+
+| Opam package | Provides | Core deps |
+|---|---|---|
+| `ax` | The facade: `Ax.App`, `Ax.Response`, `Ax.Extract`, `Ax.Middleware` helpers, `Ax.Ws`, `Ax.Config`, `Ax.Server`, `Ax.Test` | none (stdlib only) |
+| `ax-rpc` | `Ax_rpc` typed RPC procedures + `mount`/`Client` | `ax` |
+| `ax-yojson` | `Yojson` body extractor + `Response.json` helpers | `ax`, `yojson` |
+| `ax-compress` | Deflate response compression middleware | `ax`, `camlzip` |
+| `ax-crypto` | HMAC-SHA256 cookies, signed sessions, CSRF | `ax` |
+| `ax-tls` | TLS termination boundary | `ax`, `tls`/`x509` |
+
+The namespaced sub-libraries (`ax.types`, `ax.router`, `ax.http1`, `ax.core`, `ax.extract`, `ax.middleware`, `ax.io`, `ax.ws`) are also published for surgical `(libraries …)` dependency lists.
+
+## Build & Test
+
+`dune build @check` typechecks every box; `dune build @all @runtest` runs
+the full suite (unit + `ppx_expect` + `QCheck` + `mdx` + examples).
+`just gate` runs fmt + check + runtest, `just pkg <dir>` builds and tests a
+single box, and `just bench` prints ops/sec, ns/op, and words/op
+benchmarks.
 
 ## Quick Start
 
@@ -180,4 +208,25 @@ let () =
   assert
     (Ax.Test.get client "/me" |> Response.status |> Status.code = 200);
   assert (List.length (Ax.Test.cookies client) = 1)
+```
+
+### Serving, Static Files, and Graceful Shutdown
+
+`Ax.Server.run_until` takes a cooperative `Atomic.t` stop flag: flipping it
+stops new accepts, closes idle keep-alives, sends WebSocket `1001` close
+frames, and drains in-flight work up to `shutdown_timeout_ms`.
+
+```ocaml
+open Ax
+
+let () =
+  let stop = Atomic.make false in
+  (* Terminal static handler: GET/HEAD only, traversal-safe, ETag + ranges.
+     [dir] validates [root] eagerly — [Invalid_argument] if it is missing
+     or not a directory. *)
+  let _assets = Static.dir ~prefix:"/assets" "/" in
+  (* Cooperative shutdown: flip [stop] to drain and return. *)
+  let _run = Server.run_until ~stop in
+  let config = Config.default |> Config.with_shutdown_timeout_ms 5_000 in
+  assert (Config.validate config |> Result.is_ok)
 ```

@@ -7,9 +7,14 @@ type config =
   ; write_timeout_ms : int
   ; idle_timeout_ms : int
   ; shutdown_grace_ms : int
+  ; shutdown_timeout_ms : int
   ; tls : Tls.config option
   ; workers : int
+  ; ws_ping_interval_ms : int
+  ; ws_pong_timeout_ms : int
+  ; max_ws_connections : int
   ; max_upgraded_connections : int
+  ; stream_bodies : bool
   }
 
 let default =
@@ -21,13 +26,30 @@ let default =
   ; write_timeout_ms = 5000
   ; idle_timeout_ms = 60000
   ; shutdown_grace_ms = 10000
+  ; shutdown_timeout_ms = max_int
   ; tls = None
   ; workers = max 1 (Domain.recommended_domain_count ())
-  ; max_upgraded_connections = 256
+  ; ws_ping_interval_ms = 30000
+  ; ws_pong_timeout_ms = 10000
+  ; max_ws_connections = 10000
+  ; max_upgraded_connections = max_int
+  ; stream_bodies = false
   }
 ;;
 
 let default_config = default
+let stream_bodies config = config.stream_bodies
+let with_stream_bodies b config = { config with stream_bodies = b }
+let shutdown_timeout_ms config = config.shutdown_timeout_ms
+let with_shutdown_timeout_ms ms config = { config with shutdown_timeout_ms = ms }
+let ws_ping_interval_ms config = config.ws_ping_interval_ms
+let ws_pong_timeout_ms config = config.ws_pong_timeout_ms
+let max_ws_connections config = config.max_ws_connections
+let max_upgraded_connections config = config.max_upgraded_connections
+let with_ws_ping_interval_ms ms config = { config with ws_ping_interval_ms = ms }
+let with_ws_pong_timeout_ms ms config = { config with ws_pong_timeout_ms = ms }
+let with_max_ws_connections n config = { config with max_ws_connections = n }
+let with_max_upgraded_connections n config = { config with max_upgraded_connections = n }
 
 let validate config =
   if config.port < 0 || config.port > 65535
@@ -44,10 +66,18 @@ let validate config =
   then Error "idle_timeout_ms must be >= 0 (0 disables)"
   else if config.shutdown_grace_ms < 0
   then Error "shutdown_grace_ms must be >= 0"
+  else if config.shutdown_timeout_ms < 0
+  then Error "shutdown_timeout_ms must be >= 0"
   else if config.workers < 1
   then Error "workers must be >= 1"
+  else if config.ws_ping_interval_ms < 0
+  then Error "ws_ping_interval_ms must be >= 0 (0 disables pings)"
+  else if config.ws_pong_timeout_ms <= 0
+  then Error "ws_pong_timeout_ms must be positive"
+  else if config.max_ws_connections < 0
+  then Error "max_ws_connections must be >= 0 (0 disables upgrades)"
   else if config.max_upgraded_connections < 0
-  then Error "max_upgraded_connections must be >= 0"
+  then Error "max_upgraded_connections must be >= 0 (0 disables upgrades)"
   else Ok config
 ;;
 
@@ -65,60 +95,31 @@ type worker_conn =
   ; mutable reg_wr : bool
   }
 
-(* Tracks live protocol-upgrade (e.g. WebSocket) handler domains across
-   workers so [serve] can join them during shutdown. The gate enforces
-   [max_upgraded_connections]: [acquire] is called at dispatch time
-   (before the 101 is serialized), [release] exactly once per acquired
-   slot — by the upgrade domain's finalizer, or by [Connection.close]
+(* Admission gate for protocol upgrades (WebSocket etc.). The cap is
+   [max_ws_connections] across all workers; upgraded fds are multiplexed
+   on each worker's [Poller] by [Ws_reactor] — no per-socket Domain is
+   spawned. [acquire] runs at dispatch time (before the 101 is
+   serialized); the reactor calls [release] exactly once when the
+   upgraded connection finally closes, or [Connection.close] releases it
    if the connection dies before handoff. *)
-type upgrade_pool =
-  { gate : Connection.upgrade_gate
-  ; lock : Mutex.t
-  ; mutable domains : (int * unit Domain.t) list
-  ; mutable next_id : int
-  }
+type upgrade_pool = { gate : Connection.upgrade_gate }
 
-let make_upgrade_gate max_upgrades =
+let make_upgrade_gate max_upgrades : Connection.upgrade_gate =
   let lock = Mutex.create () in
   let count = ref 0 in
-  let g : Connection.upgrade_gate =
-    { acquire =
-        (fun () ->
-          Mutex.protect lock (fun () ->
-            if !count < max_upgrades
-            then (
-              incr count;
-              true)
-            else false))
-    ; release = (fun () -> Mutex.protect lock (fun () -> decr count))
-    }
-  in
-  g
-;;
-
-let make_upgrade_pool max_upgrades =
-  { gate = make_upgrade_gate max_upgrades
-  ; lock = Mutex.create ()
-  ; domains = []
-  ; next_id = 0
+  { acquire =
+      (fun () ->
+        Mutex.protect lock (fun () ->
+          if !count < max_upgrades
+          then (
+            incr count;
+            true)
+          else false))
+  ; release = (fun () -> Mutex.protect lock (fun () -> decr count))
   }
 ;;
 
-let pool_track pool d =
-  let id =
-    Mutex.protect pool.lock (fun () ->
-      pool.next_id <- pool.next_id + 1;
-      pool.next_id)
-  in
-  Mutex.protect pool.lock (fun () -> pool.domains <- (id, d) :: pool.domains);
-  id
-;;
-
-let pool_untrack pool id =
-  Mutex.protect pool.lock (fun () ->
-    pool.domains <- List.filter (fun (i, _) -> i <> id) pool.domains)
-;;
-
+let make_upgrade_pool max_upgrades = { gate = make_upgrade_gate max_upgrades }
 let io_error msg = Error (Ax_types.Error.Io { message = msg })
 
 let is_would_block = function
@@ -236,6 +237,43 @@ let close_conn poller conns kfd =
    responses per checkout; overflow falls back to [serialize]. *)
 let write_slab_size = 32 * 1024
 
+(* Socket refill for pull-based request bodies: reads [fd] into [rbuf] and
+   appends to the connection's input buffer. Non-blocking reads that hit
+   EAGAIN wait on [Unix.select] up to [timeout_ms]; a silent peer past the
+   deadline surfaces as [`Timeout] so the body pull fails cleanly. *)
+let body_source fd timeout_ms rbuf c touch =
+  fun () ->
+  let rec read_retry () =
+    try Ok (Unix.read fd rbuf 0 (Bytes.length rbuf)) with
+    | Unix.Unix_error (Unix.EINTR, _, _) -> read_retry ()
+    | e -> Error e
+  in
+  let rec attempt () =
+    match read_retry () with
+    | Ok 0 -> `Eof
+    | Ok n ->
+      (* [feed] during [Handling] only buffers: the pull loop drains
+           [inbuf] itself, so no re-entrant pump runs here. *)
+      touch ();
+      Connection.feed c rbuf ~off:0 ~len:n;
+      `Ok
+    | Error e when is_would_block e -> wait ()
+    | Error _ -> `Eof
+  and wait () =
+    match
+      try Ok (Unix.select [ fd ] [] [] (float_of_int timeout_ms /. 1000.)) with
+      | Unix.Unix_error (Unix.EINTR, _, _) -> Error `Intr
+      | Unix.Unix_error _ -> Error `Select
+      | _ -> Error `Select
+    with
+    | Ok ([], _, _) -> `Timeout
+    | Ok _ -> attempt ()
+    | Error `Intr -> attempt ()
+    | Error `Select -> `Error "socket wait failed"
+  in
+  attempt ()
+;;
+
 let rec accept_all poller listen_fd cfg app conns pool slab =
   match
     try Ok (Unix.accept listen_fd) with
@@ -253,16 +291,23 @@ let rec accept_all poller listen_fd cfg app conns pool slab =
       }
     in
     let now = Unix.gettimeofday () in
-    Hashtbl.replace
-      conns
-      (Poller.descr_of_fd fd)
-      { fd
-      ; c = Connection.create ~limits ~upgrade_gate:pool.gate ~write_slab:slab app
-      ; rbuf = Bytes.create 65536
-      ; last_read = now
-      ; last_write = now
-      ; reg_wr = false
-      };
+    let c =
+      Connection.create
+        ~limits
+        ~upgrade_gate:pool.gate
+        ~write_slab:slab
+        ~stream_bodies:cfg.stream_bodies
+        app
+    in
+    let rbuf = Bytes.create 65536 in
+    let kfd = { fd; c; rbuf; last_read = now; last_write = now; reg_wr = false } in
+    if cfg.stream_bodies
+    then
+      Connection.set_body_source
+        c
+        (body_source fd cfg.read_timeout_ms rbuf c (fun () ->
+           kfd.last_read <- Unix.gettimeofday ()));
+    Hashtbl.replace conns (Poller.descr_of_fd fd) kfd;
     Poller.add poller fd ~id:(Poller.descr_of_fd fd) ~read:true ~write:false;
     accept_all poller listen_fd cfg app conns pool slab
 ;;
@@ -331,19 +376,25 @@ let sweep_expired poller cfg conns =
 ;;
 
 (* Starts graceful drain: stop accepting on this worker's listener, close idle
-   connections, and arm the grace deadline for in-flight requests. *)
-let begin_drain cfg listen_fd drain_deadline poller conns =
-  drain_deadline := Unix.gettimeofday () +. (float_of_int cfg.shutdown_grace_ms /. 1000.);
+   connections, signal the upgrade reactor to send close frames, and arm the
+   drain deadline ([min shutdown_grace_ms shutdown_timeout_ms]) for in-flight
+   requests and upgraded sockets. *)
+let begin_drain ws cfg listen_fd drain_deadline poller conns =
+  let budget_ms = min cfg.shutdown_grace_ms cfg.shutdown_timeout_ms in
+  drain_deadline := Unix.gettimeofday () +. (float_of_int budget_ms /. 1000.);
   (try Unix.shutdown listen_fd Unix.SHUTDOWN_RECEIVE with
    | _ -> ());
-  close_idle poller conns
+  close_idle poller conns;
+  Ws_reactor.begin_close ws
 ;;
 
 (* One drain iteration: closes connections that went idle; returns [true] when
-   the worker may stop (nothing left, or the grace deadline has passed). *)
-let drain_step poller conns drain_deadline =
+   the worker may stop (nothing left — HTTP and upgraded — or the grace
+   deadline has passed). *)
+let drain_step ws poller conns drain_deadline =
   close_idle poller conns;
-  Hashtbl.length conns = 0 || Unix.gettimeofday () > !drain_deadline
+  (Hashtbl.length conns = 0 && Ws_reactor.length ws = 0)
+  || Unix.gettimeofday () > !drain_deadline
 ;;
 
 (* Keeps the poller write-interest in sync with pending output: a
@@ -358,100 +409,21 @@ let sync_write poller kfd =
     kfd.reg_wr <- want)
 ;;
 
-(* Blocking transport for an upgraded connection: the fd leaves the
-   Poller and runs inside a dedicated Domain, so reads may block. A
-   250 ms SO_RCVTIMEO tick lets [read] observe the server shutdown flag
-   between waits; it returns -1 then so the handler can close gracefully.
-   [leftover] carries bytes already buffered by the HTTP parser (e.g. a
-   pipelined first WebSocket frame) and is drained before the socket. *)
-let socket_transport shutdown fd leftover =
-  (try Unix.clear_nonblock fd with
-   | _ -> ());
-  (try
-     Unix.setsockopt_float fd Unix.SO_RCVTIMEO 0.25;
-     Unix.setsockopt_float fd Unix.SO_SNDTIMEO 0.25
-   with
-   | _ -> ());
-  let lbuf = ref leftover in
-  let loff = ref 0 in
-  let llen = ref (Bytes.length leftover) in
-  let closed = ref false in
-  let read buf off len =
-    if !llen > 0
-    then (
-      let n = min len !llen in
-      Bytes.blit !lbuf !loff buf off n;
-      loff := !loff + n;
-      llen := !llen - n;
-      n)
-    else (
-      let rec loop () =
-        (* The shutdown flag is checked before every blocking wait, not
-           just on timeout, so a busy upgraded connection still drains
-           promptly when [serve ~shutdown] flips. *)
-        if shutdown ()
-        then -1
-        else (
-          match
-            try Ok (Unix.read fd buf off len) with
-            | e when is_would_block e -> Error `Timeout
-            | _ -> Error `Eof
-          with
-          | Ok n -> n
-          | Error `Timeout -> loop ()
-          | Error `Eof -> 0)
-      in
-      loop ())
-  in
-  let write s =
-    let b = Bytes.unsafe_of_string s in
-    let rec go off len =
-      if len > 0
-      then (
-        let n = Unix.write fd b off len in
-        if n > 0 then go (off + n) (len - n))
-    in
-    go 0 (Bytes.length b)
-  in
-  let close () =
-    if not !closed
-    then (
-      closed := true;
-      try Unix.close fd with
-      | _ -> ())
-  in
-  ({ read; write; close } : Ax_types.Response.upgrade_transport)
-;;
-
-(* Hands an upgraded fd to a dedicated handler domain. Paired airlock:
-   [Poller.remove] + conns removal run BEFORE socket ownership transfers,
-   so the fd is never double-polled or closed by the HTTP path; the
-   domain's finalizer always closes the fd and releases the gate slot. *)
-let handoff_upgrade pool shutdown poller conns kfd fn =
+(* Hands an upgraded fd to the worker's [Ws_reactor]: the fd stays
+   registered on the Poller and its handler runs as an effect-suspended
+   computation on THIS domain — zero extra OS domains. Paired airlock:
+   the HTTP [Connection] is closed and removed BEFORE socket ownership
+   transfers (input leftovers are taken first), and the reactor calls
+   [release] exactly once when the entry finally closes. *)
+let handoff_upgrade ws pool poller conns kfd fn =
   let leftover = Connection.take_input kfd.c in
   Connection.close kfd.c;
-  Poller.remove poller kfd.fd;
   Hashtbl.remove conns (Poller.descr_of_fd kfd.fd);
-  let transport = socket_transport shutdown kfd.fd leftover in
-  let domain = ref None in
-  let d =
-    Domain.spawn (fun () ->
-      Fun.protect
-        ~finally:(fun () ->
-          transport.close ();
-          pool.gate.release ();
-          match !domain with
-          | None -> ()
-          | Some id -> pool_untrack pool id)
-        (fun () ->
-           try fn transport with
-           | _ -> ()))
-  in
-  domain := Some (pool_track pool d)
+  Ws_reactor.register ws ~fd:kfd.fd ~leftover fn ~release:(fun () -> pool.gate.release ())
 ;;
 
 (* Services one ready connection flagged by [Poller] event [flags]. *)
-let service_event pool shutdown poller conns kfd flags =
+let service_event ws pool poller conns kfd flags =
   let want_pump = Connection.want_pump kfd.c in
   if flags <> 0 || want_pump
   then (
@@ -460,13 +432,13 @@ let service_event pool shutdown poller conns kfd flags =
       (if flags land Poller.flag_read <> 0 then service_read kfd else true)
       && if flags land Poller.flag_write <> 0 || want_pump then drain_conn kfd else true
     in
-    (* A fully-flushed 101 hands the fd to a dedicated upgrade domain:
-       [handoff_upgrade] removes it from the Poller and conns BEFORE the
-       socket ownership transfers, so the fd is never double-polled. *)
+    (* A fully-flushed 101 hands the fd to the worker's upgrade reactor:
+       [handoff_upgrade] removes it from the HTTP table BEFORE socket
+       ownership transfers, so the fd is never double-serviced. *)
     if alive && Connection.state kfd.c = Connection.Upgraded
     then (
       match Connection.take_upgrade kfd.c with
-      | Some fn -> handoff_upgrade pool shutdown poller conns kfd fn
+      | Some fn -> handoff_upgrade ws pool poller conns kfd fn
       | None -> close_conn poller conns kfd)
     else if
       (hup && flags land Poller.flag_read = 0)
@@ -476,21 +448,23 @@ let service_event pool shutdown poller conns kfd flags =
     else sync_write poller kfd)
 ;;
 
-(* Services every connection reported ready by [Poller.wait]. *)
-let service_events pool shutdown poller conns nready =
+(* Services every connection reported ready by [Poller.wait]; descriptors
+   absent from the HTTP table belong to the upgrade reactor. *)
+let service_events ws pool shutdown poller conns nready =
   for i = 0 to nready - 1 do
     let id = Poller.event_id poller i in
     let flags = Poller.event_flags poller i in
     match Hashtbl.find_opt conns id with
-    | None -> ()
-    | Some kfd -> service_event pool shutdown poller conns kfd flags
+    | Some kfd -> service_event ws pool poller conns kfd flags
+    | None -> Ws_reactor.service ws id flags
   done
 ;;
 
-(* One poll-and-dispatch tick: computes the next deadline-bounded wait,
-   waits on the poller (listener + connections are pre-registered),
-   accepts (or discards while draining), and services ready connections. *)
-let step_once cfg listen_fd conns draining app poller pool shutdown slab =
+(* One poll-and-dispatch tick: computes the next deadline-bounded wait
+   (including the reactor's heartbeat deadlines), waits on the poller
+   (listener + connections are pre-registered), accepts (or discards
+   while draining), and services ready connections. *)
+let step_once ws cfg listen_fd conns draining app poller pool shutdown slab =
   let now = Unix.gettimeofday () in
   (* While draining, re-check [shutdown]/connection state at least every
      50 ms so a worker that missed the monitor's one-shot wakeup still
@@ -506,6 +480,9 @@ let step_once cfg listen_fd conns draining app poller pool shutdown slab =
          next [read_out], so cap the idle wait at 25 ms. *)
        if Connection.want_pump kfd.c then pollto := min !pollto 25)
     conns;
+  (* Upgrade-reactor heartbeat deadlines bound the wait too. *)
+  pollto := min !pollto (Ws_reactor.time_to_next ws now);
+  Ws_reactor.sweep ws now;
   let nready = Poller.wait poller ~timeout_ms:!pollto in
   for i = 0 to nready - 1 do
     if
@@ -516,7 +493,7 @@ let step_once cfg listen_fd conns draining app poller pool shutdown slab =
       then discard_pending listen_fd
       else accept_all poller listen_fd cfg app conns pool slab
   done;
-  service_events pool shutdown poller conns nready
+  service_events ws pool shutdown poller conns nready
 ;;
 
 let worker_loop listen_fd cfg app shutdown register_poller pool =
@@ -524,6 +501,13 @@ let worker_loop listen_fd cfg app shutdown register_poller pool =
   let poller = Poller.create () ~max_events:1024 in
   register_poller poller;
   Poller.add poller listen_fd ~id:(Poller.descr_of_fd listen_fd) ~read:true ~write:false;
+  let ws =
+    Ws_reactor.create
+      poller
+      ~ping_interval_ms:cfg.ws_ping_interval_ms
+      ~pong_timeout_ms:cfg.ws_pong_timeout_ms
+      ~max_outq_bytes:(4 * 1024 * 1024)
+  in
   let stop = ref false in
   let draining = ref false in
   let drain_deadline = ref 0.0 in
@@ -532,20 +516,22 @@ let worker_loop listen_fd cfg app shutdown register_poller pool =
     if (not !draining) && shutdown ()
     then (
       draining := true;
-      begin_drain cfg listen_fd drain_deadline poller conns);
-    if !draining && Hashtbl.length conns = 0
+      begin_drain ws cfg listen_fd drain_deadline poller conns);
+    if !draining && Hashtbl.length conns = 0 && Ws_reactor.length ws = 0
     then stop := true
     else (
-      step_once cfg listen_fd conns draining app poller pool shutdown slab;
+      step_once ws cfg listen_fd conns draining app poller pool shutdown slab;
       sweep_expired poller cfg conns;
       (* graceful drain: close connections that went idle, and stop once
          nothing is in flight or the grace deadline has passed. *)
-      if !draining && drain_step poller conns drain_deadline
+      if !draining && drain_step ws poller conns drain_deadline
       then (
         close_all poller conns;
+        Ws_reactor.close_all ws;
         stop := true))
   done;
   close_all poller conns;
+  Ws_reactor.close_all ws;
   Poller.remove poller listen_fd;
   (try Unix.close listen_fd with
    | _ -> ());
@@ -605,9 +591,12 @@ let serve ?(shutdown = fun () -> false) config app =
           let register_poller p =
             Mutex.protect poller_lock (fun () -> pollers := p :: !pollers)
           in
-          (* Shared across workers: caps concurrent upgraded connections
-             and tracks their domains so [serve] joins them on shutdown. *)
-          let pool = make_upgrade_pool cfg.max_upgraded_connections in
+          (* Shared across workers: caps concurrent upgraded connections;
+             each worker multiplexes them on its own [Poller] via
+             [Ws_reactor] — no per-socket Domain is spawned. *)
+          let pool =
+            make_upgrade_pool (min cfg.max_ws_connections cfg.max_upgraded_connections)
+          in
           let domains =
             List.map
               (fun fd ->
@@ -618,13 +607,7 @@ let serve ?(shutdown = fun () -> false) config app =
           let monitor = spawn_monitor shutdown poller_lock pollers in
           List.iter Domain.join domains;
           Thread.join monitor;
-          (* Upgraded handlers observe [shutdown] through their transport
-             read tick and exit; join them so sockets close cleanly. *)
-          let upgrades = Mutex.protect pool.lock (fun () -> pool.domains) in
-          List.iter
-            (fun (_, d) ->
-               try Domain.join d with
-               | _ -> ())
-            upgrades;
           Ok ()))
 ;;
+
+let run_until ~stop config app = serve ~shutdown:(fun () -> Atomic.get stop) config app

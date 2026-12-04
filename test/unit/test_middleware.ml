@@ -456,10 +456,10 @@ let%expect_test "static serves mime types, etag, head, 304, traversal blocked" =
     HEAD /assets/app.js -> 200 ct=text/javascript; charset=utf-8 len=8 etag=true body=""
     POST /assets/app.js -> 405 ct=text/plain len=<none> etag=false body="405 Method Not Allowed"
     GET /other/app.js -> 200 ct=text/plain; charset=utf-8 len=<none> etag=false body="PASSTHROUGH"
-    GET /assets/../secret.txt -> 400 ct=text/plain len=<none> etag=false body="400 Bad Request"
-    GET /assets/%2e%2e/secret.txt -> 404 ct=text/plain len=<none> etag=false body="404 Not Found"
+    GET /assets/../secret.txt -> 403 ct=text/plain len=<none> etag=false body="403 Forbidden"
+    GET /assets/%2e%2e/secret.txt -> 403 ct=text/plain len=<none> etag=false body="403 Forbidden"
     GET /assets/escape -> 403 ct=text/plain len=<none> etag=false body="403 Forbidden"
-    GET /assets/a b -> 400 ct=text/plain len=<none> etag=false body="400 Bad Request"
+    GET /assets/a b -> 403 ct=text/plain len=<none> etag=false body="403 Forbidden"
     GET /assets/missing.txt -> 404 ct=text/plain len=<none> etag=false body="404 Not Found"
     |}]
 ;;
@@ -522,6 +522,152 @@ let%expect_test "static traversal never returns 200" =
             assert (status_code resp <> 304);
             true)));
   [%expect {| |}]
+;;
+
+let dir_ctx m path hdrs = mk_ctx m path "" (headers hdrs) Body.empty empty_params
+
+let%expect_test "static dir handler: index, mime, head, 405, 404" =
+  with_static_dir (fun dir ->
+    let h = MW.Static.dir ~prefix:"/assets" dir in
+    let show m path hdrs =
+      let resp = h (dir_ctx m path hdrs) in
+      Printf.printf
+        "%s %s -> %d ct=%s len=%s cr=%s body=%S\n"
+        (Method.to_string m)
+        path
+        (status_code resp)
+        (opt (rh resp "content-type"))
+        (opt (rh resp "content-length"))
+        (opt (rh resp "content-range"))
+        (resp_body resp)
+    in
+    show Method.Get "/assets/" [];
+    show Method.Get "/assets/app.js" [];
+    show Method.Head "/assets/app.js" [];
+    show Method.Post "/assets/app.js" [];
+    show Method.Get "/assets/missing.txt" [];
+    show Method.Get "/other/app.js" [];
+    show Method.Get "/assets/%ZZ" [];
+    show Method.Get "/assets/%2" []);
+  [%expect
+    {|
+    GET /assets/ -> 200 ct=text/html; charset=utf-8 len=11 cr=<none> body="<h1>hi</h1>"
+    GET /assets/app.js -> 200 ct=text/javascript; charset=utf-8 len=8 cr=<none> body="let x=1;"
+    HEAD /assets/app.js -> 200 ct=text/javascript; charset=utf-8 len=8 cr=<none> body=""
+    POST /assets/app.js -> 405 ct=text/plain len=<none> cr=<none> body="405 Method Not Allowed"
+    GET /assets/missing.txt -> 404 ct=text/plain len=<none> cr=<none> body="404 Not Found"
+    GET /other/app.js -> 404 ct=text/plain len=<none> cr=<none> body="404 Not Found"
+    GET /assets/%ZZ -> 400 ct=text/plain len=<none> cr=<none> body="400 Bad Request"
+    GET /assets/%2 -> 400 ct=text/plain len=<none> cr=<none> body="400 Bad Request"
+    |}]
+;;
+
+let%expect_test "static dir handler: traversal airlock, etag 304, ranges, 413" =
+  with_static_dir (fun dir ->
+    let h = MW.Static.dir ~prefix:"/assets" dir in
+    let get path hdrs = h (dir_ctx Method.Get path hdrs) in
+    List.iter
+      (fun p -> Printf.printf "%s -> %d\n" p (status_code (get p [])))
+      [ "/assets/../secret.txt"
+      ; "/assets/%2e%2e/secret.txt"
+      ; "/assets/%252e%252e/secret.txt"
+      ; "/assets/escape"
+      ; "/assets/a\\b"
+      ; "/assets/./app.js"
+      ];
+    let r1 = get "/assets/app.js" [] in
+    let etag = opt (rh r1 "etag") in
+    Printf.printf
+      "etag_len=%d strong=%b\n"
+      (String.length etag)
+      (String.length etag > 0 && etag.[0] = '"');
+    let r2 = get "/assets/app.js" [ "if-none-match", etag ] in
+    Printf.printf "if-none-match -> %d body=%S\n" (status_code r2) (resp_body r2);
+    let r3 = get "/assets/app.js" [ "range", "bytes=0-4" ] in
+    Printf.printf
+      "range 0-4 -> %d cr=%s body=%S\n"
+      (status_code r3)
+      (opt (rh r3 "content-range"))
+      (resp_body r3);
+    let r4 = get "/assets/app.js" [ "range", "bytes=50-60" ] in
+    Printf.printf
+      "range 50-60 -> %d cr=%s\n"
+      (status_code r4)
+      (opt (rh r4 "content-range"));
+    let small = MW.Static.dir ~prefix:"/assets" ~max_file_bytes:4 dir in
+    let r5 = small (dir_ctx Method.Get "/assets/app.js" []) in
+    Printf.printf "max4 -> %d\n" (status_code r5));
+  [%expect
+    {|
+    /assets/../secret.txt -> 403
+    /assets/%2e%2e/secret.txt -> 403
+    /assets/%252e%252e/secret.txt -> 404
+    /assets/escape -> 403
+    /assets/a\b -> 403
+    /assets/./app.js -> 403
+    etag_len=22 strong=false
+    if-none-match -> 304 body=""
+    range 0-4 -> 206 cr=bytes 0-4/8 body="let x"
+    range 50-60 -> 416 cr=bytes */8
+    max4 -> 413
+    |}]
+;;
+
+let%expect_test "static dir: head+range, if-range, empty-file range, weak etag" =
+  with_static_dir (fun dir ->
+    let oc = open_out (Filename.concat dir "empty.txt") in
+    close_out oc;
+    let h = MW.Static.dir ~prefix:"/assets" dir in
+    let get m path hdrs = h (dir_ctx m path hdrs) in
+    let r1 = get Method.Get "/assets/app.js" [] in
+    let etag = opt (rh r1 "etag") in
+    let weak =
+      match rh r1 "etag" with
+      | Some e -> String.length e > 2 && String.sub e 0 2 = "W/"
+      | None -> false
+    in
+    Printf.printf "weak_etag=%b\n" weak;
+    let r2 = get Method.Head "/assets/app.js" [ "range", "bytes=0-4" ] in
+    Printf.printf
+      "head+range -> %d cr=%s len=%s body=%S\n"
+      (status_code r2)
+      (opt (rh r2 "content-range"))
+      (opt (rh r2 "content-length"))
+      (resp_body r2);
+    (* RFC 9110 §13.1.5: weak validators never satisfy If-Range — our
+       etag is weak, so even echoing it back disables Range (200). *)
+    let r3 = get Method.Get "/assets/app.js" [ "range", "bytes=0-4"; "if-range", etag ] in
+    Printf.printf
+      "if-range weak-etag -> %d cr=%s len=%s body=%S\n"
+      (status_code r3)
+      (opt (rh r3 "content-range"))
+      (opt (rh r3 "content-length"))
+      (resp_body r3);
+    let r4 =
+      get Method.Get "/assets/app.js" [ "range", "bytes=0-4"; "if-range", "W/\"stale\"" ]
+    in
+    Printf.printf
+      "if-range W/ literal -> %d cr=%s len=%s\n"
+      (status_code r4)
+      (opt (rh r4 "content-range"))
+      (opt (rh r4 "content-length"));
+    let r5 = get Method.Get "/assets/empty.txt" [ "range", "bytes=-5" ] in
+    Printf.printf
+      "empty suffix range -> %d cr=%s len=%s body=%S\n"
+      (status_code r5)
+      (opt (rh r5 "content-range"))
+      (opt (rh r5 "content-length"))
+      (resp_body r5);
+    try Unix.unlink (Filename.concat dir "empty.txt") with
+    | Unix.Unix_error _ -> ());
+  [%expect
+    {|
+    weak_etag=true
+    head+range -> 200 cr=<none> len=8 body=""
+    if-range weak-etag -> 200 cr=<none> len=8 body="let x=1;"
+    if-range W/ literal -> 200 cr=<none> len=8
+    empty suffix range -> 200 cr=<none> len=0 body=""
+    |}]
 ;;
 
 let gen_incoming_id =
@@ -813,7 +959,7 @@ let%expect_test "etag bypasses POST, streams, and non-2xx" =
       Ax_types.Request.Target.path (Ax_types.Request.target (Context.request ctx))
     in
     if path = "/stream"
-    then Response.make Status.ok Headers.empty (Body.of_stream (fun () -> Some "x"))
+    then Response.make Status.ok Headers.empty (Body.of_stream (fun () -> Ok (Some "x")))
     else if path = "/err"
     then Response.make Status.not_found Headers.empty (Body.of_string "no")
     else Response.text "ok"

@@ -816,7 +816,7 @@ let%expect_test "zero-alloc hot path" =
   [%expect
     {|
     buffers.write=0 buffers.read=0 buffers.consume=0
-    connection.feed=240 connection.read_out=0
+    connection.feed=218 connection.read_out=0
     |}]
 ;;
 
@@ -987,7 +987,7 @@ let%expect_test "connection.feed allocation with write slab" =
       ignore (Ax_io.Connection.read_out conn scratch ~off:0 ~len:4096))
   in
   Printf.printf "slab feed=%d read_out=%d\n" feed_words out_words;
-  [%expect {| slab feed=233 read_out=0 |}]
+  [%expect {| slab feed=211 read_out=0 |}]
 ;;
 
 let%expect_test "write slab: oversized response falls back to serialize" =
@@ -2134,7 +2134,7 @@ let%expect_test "connection.feed steady-state allocation" =
     out_words
     dispatched;
   assert (ctrl > 0 && feed_words > 0 && out_words = 0 && dispatched);
-  [%expect {| ctrl=14 steady feed=240 read_out=0 dispatched=true |}]
+  [%expect {| ctrl=14 steady feed=218 read_out=0 dispatched=true |}]
 ;;
 
 (* Attribution for the Audit Receipt: splits the steady-state feed cost
@@ -2177,5 +2177,507 @@ let%expect_test "connection.feed allocation attribution" =
     parse_words
     handle_words
     ser_words;
-  [%expect {| attribution: parse=148 handle=33 serialize=38 |}]
+  [%expect {| attribution: parse=141 handle=33 serialize=23 |}]
+;;
+
+let%expect_test "stream_bodies: pull-based request body over real socket" =
+  let app =
+    App.create ()
+    |> fun app ->
+    App.post
+      "/echo"
+      (fun ctx ->
+         let body =
+           Ax_types.Body.drain_to_string
+             ~max_bytes:50
+             (Ax_types.Request.body (Context.request ctx))
+         in
+         match body with
+         | Ok s -> Response.text s
+         | Error `Too_large ->
+           (match Status.of_int 413 with
+            | Some s413 -> Response.text ~status:s413 "too-large"
+            | None -> assert false)
+         | Error (`Stream_error m) -> Response.text m)
+      app
+  in
+  let port =
+    match Ax_io.Listener.create ~host:"127.0.0.1" ~port:0 with
+    | Ok l ->
+      let p = Ax_io.Listener.port l in
+      Ax_io.Listener.close l;
+      p
+    | Error _ -> failwith "listener probe failed"
+  in
+  let stop = Atomic.make false in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; stream_bodies = true
+    }
+  in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg app))
+      ()
+  in
+  let rec try_connect retry =
+    let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    match
+      try
+        Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+        true
+      with
+      | _ -> false
+    with
+    | true -> Some fd
+    | false ->
+      Unix.close fd;
+      if retry <= 0
+      then None
+      else (
+        Unix.sleepf 0.02;
+        try_connect (retry - 1))
+  in
+  (* Fragmented writes exercise the incremental body decoder: small
+     pieces force the parser to resume mid-line across feeds. *)
+  let send_frag ?(frag = true) fd s =
+    Unix.setsockopt fd Unix.TCP_NODELAY true;
+    let n = String.length s in
+    let rec write_all off len =
+      if len > 0
+      then (
+        let k = Unix.write_substring fd s off len in
+        write_all (off + k) (len - k))
+    in
+    let rec go off =
+      if off < n
+      then
+        if frag
+        then (
+          let k = min 7 (n - off) in
+          write_all off k;
+          Unix.sleepf 0.002;
+          go (off + k))
+        else write_all off (n - off)
+    in
+    go 0
+  in
+  let send_recv ?frag req =
+    match try_connect 250 with
+    | None -> "CONNECT-FAIL"
+    | Some fd ->
+      (try
+         send_frag ?frag fd req;
+         let resp = read_response fd in
+         Unix.close fd;
+         resp
+       with
+       | _ ->
+         (try Unix.close fd with
+          | _ -> ());
+         "IO-FAIL")
+  in
+  let body_of resp =
+    let he = find_sub resp "\r\n\r\n" in
+    if he >= 0 then String.sub resp (he + 4) (String.length resp - he - 4) else resp
+  in
+  (* Fixed-length body, then a second keep-alive request proving the
+     drained stream leaves the socket reusable. *)
+  let fd =
+    match try_connect 250 with
+    | Some fd -> fd
+    | None -> failwith "connect failed"
+  in
+  let req1 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world" in
+  send_frag fd req1;
+  let r1 = read_response fd in
+  let req2 = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nchunk" in
+  send_frag fd req2;
+  let r2 = read_response fd in
+  Unix.close fd;
+  (* Chunked body with extension + trailer over a fresh connection. *)
+  let r3 =
+    send_recv
+      ("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+       ^ "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: v\r\n\r\n")
+  in
+  (* Oversized declared body is rejected by the decoder mid-pull; sent
+     unfragmented so the 413 cannot race a still-open upload. *)
+  let r4 =
+    send_recv
+      ~frag:false
+      ("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"
+       ^ String.make 100 'x')
+  in
+  Printf.printf
+    "r1-body=%S\nr2-body=%S\nr3-body=%S\nr4-status=%S\n"
+    (body_of r1)
+    (body_of r2)
+    (body_of r3)
+    (String.sub r4 0 (min 30 (String.length r4)));
+  Atomic.set stop true;
+  Thread.join server;
+  [%expect
+    {|
+    r1-body="hello world"
+    r2-body="chunk"
+    r3-body="hello world"
+    r4-status="HTTP/1.1 413 Payload Too Large"
+    |}]
+;;
+
+(* ---------- Poller-multiplexed WebSocket reactor ---------- *)
+
+let ws_req =
+  "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+  ^ "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+  ^ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+;;
+
+let ws_masked op fin payload =
+  Ax.Ws.Frame.encode_masked_client_frame ~opcode:op ~fin ~payload ()
+;;
+
+let ws_read_head fd =
+  let b = Buffer.create 256 in
+  let rec go () =
+    let c = Bytes.create 1 in
+    (match Unix.read fd c 0 1 with
+     | 0 -> raise End_of_file
+     | _ -> Buffer.add_char b (Bytes.get c 0));
+    if
+      Buffer.length b < 4
+      || not
+           (Buffer.nth b (Buffer.length b - 4) = '\r'
+            && Buffer.nth b (Buffer.length b - 3) = '\n'
+            && Buffer.nth b (Buffer.length b - 2) = '\r'
+            && Buffer.nth b (Buffer.length b - 1) = '\n')
+    then go ()
+  in
+  go ();
+  Buffer.contents b
+;;
+
+let ws_read_exact fd n =
+  let buf = Bytes.create n in
+  let rec go off =
+    if off >= n
+    then Bytes.to_string buf
+    else (
+      match Unix.read fd buf off (n - off) with
+      | 0 -> Bytes.sub_string buf 0 off
+      | k -> go (off + k))
+  in
+  go 0
+;;
+
+(* Parses one server frame; returns (opcode, payload). *)
+let ws_read_frame fd =
+  let h = ws_read_exact fd 2 in
+  let b0 = Char.code h.[0]
+  and b1 = Char.code h.[1] in
+  let op = b0 land 0x0F in
+  let len = ref (b1 land 0x7F) in
+  if !len = 126
+  then (
+    let e = ws_read_exact fd 2 in
+    len := (Char.code e.[0] lsl 8) lor Char.code e.[1])
+  else if !len = 127
+  then (
+    let e = ws_read_exact fd 8 in
+    len := 0;
+    for i = 0 to 7 do
+      len := (!len lsl 8) lor Char.code e.[i]
+    done);
+  let payload = ws_read_exact fd !len in
+  op, payload
+;;
+
+let ws_connect port =
+  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt_float fd Unix.SO_RCVTIMEO 15.0;
+  Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+  ignore (Unix.write fd (Bytes.of_string ws_req) 0 (String.length ws_req));
+  let head = ws_read_head fd in
+  fd, String.sub head 0 12
+;;
+
+let ws_send fd s = ignore (Unix.write fd (Bytes.of_string s) 0 (String.length s))
+
+let ws_app () =
+  App.create ()
+  |> App.get "/ws" (fun ctx ->
+    Ax.Ws.upgrade
+      (fun ws ->
+         let rec loop () =
+           match Ax.Ws.recv ws with
+           | Some (Ax.Ws.Message (Ax.Ws.Text m)) ->
+             ignore (Ax.Ws.send_text ("echo:" ^ m) ws);
+             loop ()
+           | Some _ -> loop ()
+           | None -> ()
+         in
+         loop ())
+      (Context.request ctx))
+;;
+
+let%expect_test "ws reactor multiplexes 512 connections on one worker" =
+  let stop = Atomic.make false in
+  let port = probe_port () in
+  let cfg = { Ax_io.Server.default with host = "127.0.0.1"; port; workers = 1 } in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg (ws_app ())))
+      ()
+  in
+  Unix.sleepf 0.05;
+  (* Upgrade all 512 clients first: they then sit idle, fully multiplexed. *)
+  let conns = Array.init 512 (fun _ -> ws_connect port) in
+  let fds = Array.map fst conns in
+  let heads = Array.map snd conns in
+  let n101 =
+    Array.fold_left (fun n h -> if h = "HTTP/1.1 101" then n + 1 else n) 0 heads
+  in
+  (* Every connection is live simultaneously: fan out one text frame to
+     all of them, then collect every echo — proves the single worker
+     domain services hundreds of sockets without per-socket Domains. *)
+  Array.iteri (fun i fd -> ws_send fd (ws_masked 0x1 true (Printf.sprintf "m%d" i))) fds;
+  let bad = ref 0 in
+  Array.iteri
+    (fun i fd ->
+       let op, pay = ws_read_frame fd in
+       if op <> 0x1 || pay <> Printf.sprintf "echo:m%d" i then incr bad)
+    fds;
+  Printf.printf "upgraded=%d bad=%d\n" n101 !bad;
+  Array.iter Unix.close fds;
+  Atomic.set stop true;
+  Thread.join server;
+  [%expect {| upgraded=512 bad=0 |}]
+;;
+
+let%expect_test "ws reactor ping/pong heartbeat evicts silent peer" =
+  let stop = Atomic.make false in
+  let port = probe_port () in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; ws_ping_interval_ms = 80
+    ; ws_pong_timeout_ms = 400
+    }
+  in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg (ws_app ())))
+      ()
+  in
+  Unix.sleepf 0.05;
+  (* Responsive client: answers every Ping with a masked Pong. *)
+  let live, live_head = ws_connect port in
+  Unix.setsockopt_float live Unix.SO_RCVTIMEO 0.25;
+  let pings = ref 0 in
+  let deadline = Unix.gettimeofday () +. 1.0 in
+  while Unix.gettimeofday () < deadline do
+    match
+      try Ok (ws_read_frame live) with
+      | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
+        Error ()
+    with
+    | Error () -> ()
+    | Ok (0x9, p) ->
+      incr pings;
+      ws_send live (ws_masked 0xA true p)
+    | Ok _ -> ()
+  done;
+  (* Still alive after several heartbeat cycles: echo must work. Read
+     until the text frame arrives, answering any interleaved Ping. *)
+  ws_send live (ws_masked 0x1 true "still");
+  let rec await_echo () =
+    let op, pay = ws_read_frame live in
+    if op = 0x9
+    then (
+      ws_send live (ws_masked 0xA true pay);
+      await_echo ())
+    else op, pay
+  in
+  let live_op, live_pay = await_echo () in
+  (* Several heartbeat cycles must have fired during the pump window. *)
+  let pings_ok = !pings >= 3 in
+  (* Silent client: upgrades then never sends another byte. *)
+  let dead, _dead_head = ws_connect port in
+  Unix.setsockopt_float dead Unix.SO_RCVTIMEO 3.0;
+  Unix.sleepf 1.2;
+  (* The reactor evicts the peer: expect the queued Ping, then a Close
+     frame (1001), then EOF. *)
+  let rec dead_ops acc =
+    match
+      try Ok (ws_read_frame dead) with
+      | _ -> Error ()
+    with
+    | Ok (0x8, _) -> `Closed (List.rev acc)
+    | Ok (op, _) -> dead_ops (op :: acc)
+    | Error () -> `Eof (List.rev acc)
+  in
+  let dead_eof =
+    match dead_ops [] with
+    | `Closed ops ->
+      let s = ws_read_exact dead 1 in
+      Printf.sprintf
+        "close ops=%s then-%s"
+        (String.concat "," (List.map string_of_int ops))
+        (if String.length s = 0 then "eof" else "data")
+    | `Eof ops ->
+      Printf.sprintf
+        "eof-before-close ops=%s"
+        (String.concat "," (List.map string_of_int ops))
+  in
+  Printf.printf
+    "live-head=%S pings_ok=%b live=%d/%S dead=%s\n"
+    live_head
+    pings_ok
+    live_op
+    live_pay
+    dead_eof;
+  Unix.close live;
+  Unix.close dead;
+  Atomic.set stop true;
+  Thread.join server;
+  [%expect
+    {| live-head="HTTP/1.1 101" pings_ok=true live=1/"echo:still" dead=close ops=9 then-eof |}]
+;;
+
+let%expect_test "ws reactor max_ws_connections rejects excess with 503" =
+  let stop = Atomic.make false in
+  let port = probe_port () in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; max_ws_connections = 2
+    }
+  in
+  let server =
+    Thread.create
+      (fun () ->
+         ignore (Ax_io.Server.serve ~shutdown:(fun () -> Atomic.get stop) cfg (ws_app ())))
+      ()
+  in
+  Unix.sleepf 0.05;
+  let a, _ = ws_connect port in
+  let b, _ = ws_connect port in
+  (* Third upgrade exceeds the cap: refused with 503 before any 101. *)
+  let c = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.connect c (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+  ignore (Unix.write c (Bytes.of_string ws_req) 0 (String.length ws_req));
+  let c_head = ws_read_head c in
+  (* Existing sessions are unaffected: both still echo. *)
+  ws_send a (ws_masked 0x1 true "one");
+  let _, pa = ws_read_frame a in
+  ws_send b (ws_masked 0x1 true "two");
+  let _, pb = ws_read_frame b in
+  Printf.printf "c-status=%S a=%S b=%S\n" (String.sub c_head 0 12) pa pb;
+  Unix.close a;
+  Unix.close b;
+  Unix.close c;
+  Atomic.set stop true;
+  Thread.join server;
+  [%expect {| c-status="HTTP/1.1 503" a="echo:one" b="echo:two" |}]
+;;
+
+let%expect_test "graceful shutdown drains ws 1001 and idle http via run_until" =
+  let stop = Atomic.make false in
+  let port = probe_port () in
+  let cfg =
+    { Ax_io.Server.default with
+      host = "127.0.0.1"
+    ; port
+    ; workers = 1
+    ; shutdown_timeout_ms = 3000
+    }
+  in
+  let app =
+    App.create ()
+    |> App.get "/ping" (fun _ -> Response.text "pong")
+    |> App.get "/ws" (fun ctx ->
+      Ax.Ws.upgrade
+        (fun ws ->
+           let rec loop () =
+             match Ax.Ws.recv ws with
+             | Some _ -> loop ()
+             | None -> ()
+           in
+           loop ())
+        (Context.request ctx))
+  in
+  let serve_result = ref "pending" in
+  let server =
+    Thread.create
+      (fun () ->
+         serve_result
+         := match Ax_io.Server.run_until ~stop cfg app with
+            | Ok () -> "Ok"
+            | Error _ -> "Err")
+      ()
+  in
+  Unix.sleepf 0.05;
+  (* Idle keep-alive HTTP client + live WebSocket client. *)
+  let http = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt_float http Unix.SO_RCVTIMEO 3.0;
+  Unix.connect http (Unix.ADDR_INET (Unix.inet_addr_of_string "127.0.0.1", port));
+  let req = "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n" in
+  ignore (Unix.write http (Bytes.of_string req) 0 (String.length req));
+  let http_head = ws_read_head http in
+  let http_body4 = ws_read_exact http 4 in
+  let resp1 = http_head ^ http_body4 in
+  let pong = String.length resp1 >= 12 && String.sub resp1 0 12 = "HTTP/1.1 200" in
+  let ws, ws_head = ws_connect port in
+  Unix.setsockopt_float ws Unix.SO_RCVTIMEO 3.0;
+  (* Flip the cooperative stop: drain must send the WS close frame and
+     close the idle HTTP connection, then run_until returns. *)
+  Atomic.set stop true;
+  let rec ws_close_code acc =
+    match
+      try Ok (ws_read_frame ws) with
+      | _ -> Error ()
+    with
+    | Ok (0x8, pay) ->
+      let code =
+        if String.length pay >= 2
+        then (Char.code pay.[0] lsl 8) lor Char.code pay.[1]
+        else -1
+      in
+      `Close code
+    | Ok (_, _) -> ws_close_code (acc + 1)
+    | Error () -> `Eof acc
+  in
+  let ws_result = ws_close_code 0 in
+  let http_eof =
+    try
+      let s = ws_read_exact http 1 in
+      if String.length s = 0 then "eof" else "data"
+    with
+    | Unix.Unix_error _ -> "timeout"
+    | _ -> "error"
+  in
+  Thread.join server;
+  Printf.printf
+    "pong=%b ws-head=%S ws=%s http=%s serve=%s\n"
+    pong
+    ws_head
+    (match ws_result with
+     | `Close c -> Printf.sprintf "close:%d" c
+     | `Eof n -> Printf.sprintf "eof-after-%d-frames" n)
+    http_eof
+    !serve_result;
+  Unix.close http;
+  Unix.close ws;
+  [%expect {| pong=true ws-head="HTTP/1.1 101" ws=close:1001 http=eof serve=Ok |}]
 ;;
