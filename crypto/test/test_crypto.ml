@@ -413,3 +413,75 @@ let%expect_test "session codec: commit/read round-trip and tamper" =
               Ax_crypto.Session.read ~secret:session_secret req = Ax_crypto.Session.empty)));
   [%expect {||}]
 ;;
+
+(* ---------- Csrf form helpers (F1/F8) ---------- *)
+
+let form_ctx m cookie_value body_str =
+  let pairs =
+    [ "content-type", "application/x-www-form-urlencoded" ]
+    @
+    match cookie_value with
+    | Some v -> [ "cookie", "ax_session=" ^ v ]
+    | None -> []
+  in
+  let hdrs = Headers.of_list_exn pairs in
+  let req =
+    Request.make m (Request.Target.make "/") Version.Http11 hdrs (Body.of_string body_str)
+  in
+  Context.create req Ax_router.Params.empty
+;;
+
+let%expect_test "csrf form: session token, tamper, missing -> 403" =
+  let mw = Ax_crypto.Csrf.make_form ~secret:session_secret () in
+  let inner _ctx = Response.text "form-ok" in
+  let tok, sess1 = Ax_crypto.Csrf.session_token Ax_crypto.Session.empty in
+  let seed_resp =
+    Ax_crypto.Session.commit ~secret:session_secret sess1 (Response.text "seed")
+  in
+  let cookie =
+    match session_cookie_pair seed_resp with
+    | Some v -> v
+    | None -> failwith "seed commit emitted no cookie"
+  in
+  let get_resp = mw inner (form_ctx Method.Get (Some cookie) "") in
+  let ok_resp = mw inner (form_ctx Method.Post (Some cookie) ("_csrf=" ^ tok)) in
+  let bad_resp = mw inner (form_ctx Method.Post (Some cookie) "_csrf=deadbeef") in
+  let miss_resp = mw inner (form_ctx Method.Post (Some cookie) "other=1") in
+  let fresh_resp = mw inner (form_ctx Method.Get None "") in
+  Printf.printf
+    "get=%d get_set_cookie=%b ok=%d bad=%d miss=%d fresh_set_cookie=%b\n"
+    (Status.code (Response.status get_resp))
+    (session_cookie_pair get_resp <> None)
+    (Status.code (Response.status ok_resp))
+    (Status.code (Response.status bad_resp))
+    (Status.code (Response.status miss_resp))
+    (session_cookie_pair fresh_resp <> None);
+  [%expect
+    {| get=200 get_set_cookie=false ok=200 bad=403 miss=403 fresh_set_cookie=true |}]
+;;
+
+let%expect_test "csrf token/equal helpers" =
+  let t1 = Ax_crypto.Csrf.token () in
+  let t2 = Ax_crypto.Csrf.token () in
+  Printf.printf
+    "len=%d hex=%b uniq=%b eq_self=%b eq_other=%b empty=%b\n"
+    (String.length t1)
+    (String.for_all (fun c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) t1)
+    (t1 <> t2)
+    (Ax_crypto.Csrf.equal t1 t1)
+    (Ax_crypto.Csrf.equal t1 t2)
+    (Ax_crypto.Csrf.equal "" "");
+  [%expect {| len=48 hex=true uniq=true eq_self=true eq_other=false empty=true |}]
+;;
+
+let check_csrf_equal (a, b) = Ax_crypto.Csrf.equal a b = (a = b)
+
+let%expect_test "csrf equal agrees with structural equality" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"csrf equal"
+       ~count:500
+       (QCheck.pair QCheck.string QCheck.string)
+       check_csrf_equal);
+  [%expect {||}]
+;;

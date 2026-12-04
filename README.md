@@ -211,6 +211,11 @@ let () =
   assert (List.length (Ax.Test.cookies client) = 1)
 ```
 
+`Ax.Test.ws_connect app ~path:"/ws"` performs an in-memory RFC 6455
+handshake against an upgrade route and returns a client handle
+(`ws_send_text`, `ws_ping`, `ws_recv`, `ws_close`) for hub/room tests
+without real sockets.
+
 ### Serving, Static Files, and Graceful Shutdown
 
 `Ax.Server.run_until` takes a cooperative `Atomic.t` stop flag: flipping it

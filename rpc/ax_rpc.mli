@@ -153,7 +153,13 @@ end
     - [mutation] expects [POST] with request body up to [?max_body_bytes]
       (default [1_048_576]).
     - Decode failures return [400 Bad Request]; unknown procedures under
-      [prefix] return [404 Not Found]; wrong HTTP methods return.
+      [prefix] (including nested paths and the bare prefix) return
+      [404 Not Found] with a JSON error body; wrong HTTP methods return
+      [405] with an [Allow] header.
+    Procedures dispatch through real wildcard router entries, so
+    [App.use] middleware runs before every RPC handler and
+    [App.merge]/[App.scope] preserve the routes (unlike [App.not_found],
+    which bypasses route middleware composition).
     @param content_type Response [Content-Type] header value (default
       ["application/json; charset=utf-8"]).
     @param encode_error Custom error formatter (default formats a clean JSON

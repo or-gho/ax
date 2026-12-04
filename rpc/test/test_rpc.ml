@@ -561,3 +561,59 @@ let%expect_test "client string round-trips query and mutation over HTTP" =
        true));
   [%expect {| |}]
 ;;
+
+(* ---------- F11: mount dispatches through real routes ---------- *)
+
+let%expect_test "mount runs App.use middleware before RPC handlers" =
+  let svc_key = Ax_core.Context.create_key "svc" in
+  let get_svc =
+    RPC.query "get_svc" ~input:RPC.unit ~output:RPC.string (fun ctx () ->
+      Ok
+        (match Ax_core.Context.get ctx svc_key with
+         | Some s -> s
+         | None -> "missing"))
+  in
+  let inject : Ax_core.Middleware.t =
+    fun h ctx -> h (Ax_core.Context.set ctx svc_key "injected")
+  in
+  let app =
+    Ax.App.create ()
+    |> fun a -> RPC.mount (RPC.add get_svc RPC.empty) a |> Ax.App.use inject
+  in
+  let resp = Ax.App.handle app (Request.get "/rpc/get_svc" ~headers:(headers [])) in
+  Printf.printf "status=%d body=%S\n" (status_code resp) (resp_body resp);
+  [%expect {| status=200 body="injected" |}]
+;;
+
+let%expect_test "mount survives App.merge with base app" =
+  let base = Ax.App.create () |> Ax.App.get "/hello" (fun _ -> Response.text "hi") in
+  let rpc_app = RPC.mount (RPC.add ping RPC.empty) (Ax.App.create ()) in
+  let merged = Ax.App.merge rpc_app base in
+  let show method_ path =
+    let resp =
+      Ax.App.handle
+        merged
+        (Request.make
+           method_
+           (Request.Target.make path)
+           Version.Http11
+           (headers [])
+           Body.empty)
+    in
+    Printf.printf
+      "%s %s -> %d %S\n"
+      (Method.to_string method_)
+      path
+      (status_code resp)
+      (resp_body resp)
+  in
+  show Method.Get "/rpc/ping";
+  show Method.Get "/hello";
+  show Method.Get "/rpc/nope";
+  [%expect
+    {|
+    GET /rpc/ping -> 200 "pong"
+    GET /hello -> 200 "hi"
+    GET /rpc/nope -> 404 "{\"error\":{\"code\":\"not_found\",\"message\":\"unknown procedure: nope\"}}"
+    |}]
+;;

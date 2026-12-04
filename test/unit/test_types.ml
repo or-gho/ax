@@ -705,3 +705,130 @@ let%expect_test "fresh empty response bodies are independent" =
   Printf.printf "first=%s second=%s third=%s\n" (show first) (show second) (show third);
   [%expect {| first="" second="" third="" |}]
 ;;
+
+(* ---------- Sse.Parser ---------- *)
+
+let%expect_test "Sse.Parser handles fields, comments, and line endings" =
+  let p = Sse.Parser.create () in
+  let stream =
+    ": comment\n\
+     event: tick\n\
+     data: one\n\
+     data: two\n\
+     id: 42\n\
+     retry: 1500\n\n\
+     : another\n\
+     data: only\r\n\
+     \r\n\
+     data: cr-only\revent: e2\r\r"
+  in
+  let evs = Sse.Parser.feed p stream in
+  let flush_evs = Sse.Parser.flush p in
+  List.iter (fun ev -> Printf.printf "%s\n" (Sse.to_debug_string ev)) (evs @ flush_evs);
+  [%expect
+    {|
+    Sse.event ~data:"one\ntwo" ~event:Some "tick" ~id:Some "42" ~retry_ms:1500
+    Sse.event ~data:"only" ~event:None ~id:None ~retry_ms:None
+    Sse.event ~data:"cr-only" ~event:Some "e2" ~id:None ~retry_ms:None
+    |}]
+;;
+
+let%expect_test "Sse.Parser carries partial frames across feeds" =
+  let p = Sse.Parser.create () in
+  let s = "event: split\ndata: par" in
+  let a = Sse.Parser.feed p (String.sub s 0 10) in
+  let b = Sse.Parser.feed p (String.sub s 10 (String.length s - 10) ^ "tial\n\nda") in
+  let c = Sse.Parser.feed p "ta: done\n\n" in
+  let d = Sse.Parser.flush p in
+  Printf.printf
+    "a=%d b=%d c=%d d=%d\n"
+    (List.length a)
+    (List.length b)
+    (List.length c)
+    (List.length d);
+  List.iter (fun ev -> print_endline (Sse.to_debug_string ev)) (a @ b @ c @ d);
+  [%expect
+    {|
+    a=0 b=1 c=1 d=0
+    Sse.event ~data:"partial" ~event:Some "split" ~id:None ~retry_ms:None
+    Sse.event ~data:"done" ~event:None ~id:None ~retry_ms:None
+    |}]
+;;
+
+let%expect_test "Sse.Parser ignores empty blocks, bad retry, NUL id, unknown fields" =
+  let p = Sse.Parser.create () in
+  let stream =
+    "event: orphan\n\n\
+     retry: abc\n\
+     data: x\n\n\
+     retry: -5\n\
+     data: y\n\n\
+     id: bad\x00id\n\
+     data: z\n\n\
+     foo: bar\n\
+     data: w\n\n"
+  in
+  let evs = Sse.Parser.feed p stream @ Sse.Parser.flush p in
+  List.iter (fun ev -> print_endline (Sse.to_debug_string ev)) evs;
+  [%expect
+    {|
+    Sse.event ~data:"x" ~event:None ~id:None ~retry_ms:None
+    Sse.event ~data:"y" ~event:None ~id:None ~retry_ms:None
+    Sse.event ~data:"z" ~event:None ~id:None ~retry_ms:None
+    Sse.event ~data:"w" ~event:None ~id:None ~retry_ms:None
+    |}]
+;;
+
+(* ---------- QCheck: Sse.Parser round-trip ---------- *)
+
+let gen_sse_text =
+  QCheck.map
+    (fun cs -> String.init (List.length cs) (fun i -> Char.chr (List.nth cs i)))
+    (QCheck.list_size (QCheck.Gen.int_range 0 8) (QCheck.int_range 32 126))
+;;
+
+let gen_sse_event =
+  QCheck.map
+    (fun ((data, ev), (id, rt)) -> Sse.event ?event:ev ?id ?retry_ms:rt data)
+    (QCheck.pair
+       (QCheck.pair gen_sse_text (QCheck.option gen_sse_text))
+       (QCheck.pair
+          (QCheck.option gen_sse_text)
+          (QCheck.option (QCheck.int_range 0 60_000))))
+;;
+
+let gen_sse_events = QCheck.list_size (QCheck.Gen.int_range 0 6) gen_sse_event
+
+let split_wire wire sizes =
+  let rec go off acc = function
+    | [] -> List.rev (String.sub wire off (String.length wire - off) :: acc)
+    | n :: tl ->
+      let take = min n (String.length wire - off) in
+      if take <= 0
+      then go off acc tl
+      else go (off + take) (String.sub wire off take :: acc) tl
+  in
+  go 0 [] sizes
+;;
+
+let gen_sse_split = QCheck.list_size (QCheck.Gen.int_range 0 12) (QCheck.int_range 1 9)
+
+let check_sse_parse_roundtrip (events, sizes) =
+  let wire = String.concat "" (List.map Sse.format events) in
+  let p = Sse.Parser.create () in
+  let chunks = split_wire wire sizes in
+  let parsed =
+    List.fold_left (fun acc c -> acc @ Sse.Parser.feed p c) [] chunks @ Sse.Parser.flush p
+  in
+  parsed = events
+;;
+
+let%expect_test "Sse.Parser format->feed round-trips arbitrary events" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"sse parser round-trip"
+       ~count:300
+       (QCheck.pair gen_sse_events gen_sse_split)
+       check_sse_parse_roundtrip);
+  [%expect {| |}]
+;;

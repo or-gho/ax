@@ -36,6 +36,11 @@ val text : ?status:Status.t -> ?headers:Headers.t -> string -> t
 (** Like [text] with [text/html; charset=utf-8]. *)
 val html : ?status:Status.t -> ?headers:Headers.t -> string -> t
 
+(** Like [html] but prepends ["<!DOCTYPE html>\n"] when the body does not
+    already start with a doctype declaration (case-insensitive
+    [<!DOCTYPE html>] / [<!doctype html>]). *)
+val html_document : ?status:Status.t -> ?headers:Headers.t -> string -> t
+
 (** Like [text] with [application/json; charset=utf-8]. *)
 val json : ?status:Status.t -> ?headers:Headers.t -> string -> t
 

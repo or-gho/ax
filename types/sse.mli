@@ -21,3 +21,30 @@ val format : event -> string
 val to_debug_string : event -> string
 
 val pp : Format.formatter -> event -> unit
+
+module Parser : sig
+  type t
+
+  (** Incremental WHATWG Server-Sent Events parser.
+      [feed t s] appends [s] to the pending buffer, extracts every
+      complete line (terminated by ['\n'], ['\r\n'], or a lone ['\r'] —
+      a trailing ['\r'] is held until the next feed disambiguates CRLF),
+      and returns the events completed by blank-line dispatch, in wire
+      order. Field semantics: an optional single space after [':'] is
+      stripped, consecutive [data:] lines join with ['\n'], lines
+      starting with [':'] are comments, unknown fields are ignored,
+      [id] values containing [NUL] are ignored, and [retry] is accepted
+      only when all digits. A block with no [data:] field dispatches
+      nothing. [event]/[id]/[retry_ms] are scoped to their block (the
+      spec's persistent last-event-ID buffer is not modeled).
+      [flush t] treats the remaining buffer as a final line and
+      dispatches a trailing block that never saw its blank line. *)
+  val create : unit -> t
+
+  (** Feed a chunk of the event stream; returns newly dispatched events. *)
+  val feed : t -> string -> event list
+
+  (** End-of-stream: process the final partial line and dispatch any
+      pending block. Subsequent feeds see an empty stream. *)
+  val flush : t -> event list
+end

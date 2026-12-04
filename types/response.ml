@@ -60,6 +60,17 @@ let respond ?status ?headers content_type body =
 let text ?status ?headers body = respond ?status ?headers "text/plain; charset=utf-8" body
 let html ?status ?headers body = respond ?status ?headers "text/html; charset=utf-8" body
 
+let html_document ?status ?headers body =
+  let doc =
+    if
+      (String.length body >= 15 && String.sub body 0 15 = "<!DOCTYPE html>")
+      || (String.length body >= 14 && String.sub body 0 14 = "<!doctype html>")
+    then body
+    else "<!DOCTYPE html>\n" ^ body
+  in
+  html ?status ?headers doc
+;;
+
 let json ?status ?headers body =
   respond ?status ?headers "application/json; charset=utf-8" body
 ;;

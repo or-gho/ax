@@ -7,15 +7,19 @@ stays free of third-party runtime dependencies.
 - `Ax_crypto.Signed_cookie` — HMAC-SHA256 signed cookies
   (`secret_of_string` requires >= 32 bytes, `sign`/`verify` use constant-time
   `Digestif.SHA256.equal`, `extract` reads + verifies a cookie).
-- `Ax_crypto.Csrf` — double-submit CSRF middleware: safe methods pass through
-  (issuing a fresh 24-byte token cookie when absent); state-changing methods
-  require cookie == `X-CSRF-Token` header or get `403` without calling inner.
+- `Ax_crypto.Csrf` — double-submit CSRF: `make` middleware (safe methods pass
+  through, issuing a fresh 24-byte token cookie when absent; state-changing
+  methods require cookie == `X-CSRF-Token` header or get `403`), plus
+  form-friendly helpers — `token`/`equal` (RNG-safe CSPRNG token +
+  constant-time compare), `session_token`/`verify_form` (session-bound
+  token for no-JS `<form>` posts), and `make_form` middleware.
 - `Ax_crypto.Session` — stateless HMAC-signed key-value session cookies:
   hex-framed payload (RFC 6265-safe for arbitrary bytes), `load`/`commit`/
   `clear` pure-response pipes, and an `Atomic.t`-backed dirty-checked
   middleware that only emits `Set-Cookie` when the session changed.
 
-**Depends on:** `ax`, `digestif`, `mirage-crypto-rng`.
+**Depends on:** `ax`, `digestif`, `mirage-crypto-rng` (+ its `unix`
+sub-library for RNG auto-initialization).
 
 **Usage:**
 
