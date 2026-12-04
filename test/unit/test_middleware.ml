@@ -175,6 +175,78 @@ let%expect_test "logger emits method target status line" =
   [%expect {| "POST /items?a=1 -> 200" |}]
 ;;
 
+let%expect_test "logger structured entry telemetry" =
+  let entries = ref [] in
+  let mw = MW.Logger.structured ~on_entry:(fun e -> entries := e :: !entries) in
+  (* Request-header request id; fixed body -> Some bytes. *)
+  let inner1 _ = Response.text "hello" in
+  let ctx1 =
+    mk_ctx
+      Method.Get
+      "/users/42"
+      ""
+      (headers [ "x-request-id", "req-1" ])
+      Body.empty
+      empty_params
+  in
+  ignore (mw inner1 ctx1);
+  (* Response-header request id wins; stream body -> None bytes. *)
+  let inner2 _ =
+    Response.stream
+      ~headers:(headers [ "x-request-id", "resp-2" ])
+      ~content_type:"text/plain"
+      (fun () -> Some "chunk")
+  in
+  let ctx2 =
+    mk_ctx
+      Method.Post
+      "/upload"
+      ""
+      (headers [ "x-request-id", "req-2" ])
+      (Body.of_string "data")
+      empty_params
+  in
+  ignore (mw inner2 ctx2);
+  List.iter
+    (fun e ->
+       Printf.printf
+         "m=%s p=%s s=%d rid=%s bytes=%s dur_ok=%b\n"
+         (Method.to_string e.MW.Logger.method_)
+         e.MW.Logger.path
+         e.MW.Logger.status
+         (opt e.MW.Logger.request_id)
+         (match e.MW.Logger.response_bytes with
+          | Some n -> string_of_int n
+          | None -> "none")
+         (e.MW.Logger.duration_us >= 0))
+    (List.rev !entries);
+  [%expect
+    {|
+    m=GET p=/users/42 s=200 rid=req-1 bytes=5 dur_ok=true
+    m=POST p=/upload s=200 rid=resp-2 bytes=none dur_ok=true
+    |}]
+;;
+
+let%expect_test "logger format_entry escapes log injection" =
+  let e : MW.Logger.entry =
+    { method_ = Method.Get
+    ; path = "/a b\r\nX-Injected: 1"
+    ; status = 200
+    ; duration_us = 42
+    ; request_id = Some "id\"with\\esc\n"
+    ; response_bytes = None
+    }
+  in
+  Printf.printf "%s\n" (MW.Logger.format_entry e);
+  let e2 = { e with path = "/plain"; request_id = None; response_bytes = Some 7 } in
+  Printf.printf "%s\n" (MW.Logger.format_entry e2);
+  [%expect
+    {|
+    method=GET path="/a b\r\nX-Injected: 1" status=200 duration_us=42 request_id="id\"with\\esc\n" bytes=-
+    method=GET path=/plain status=200 duration_us=42 request_id=- bytes=7
+    |}]
+;;
+
 (* ---------- QCheck properties ---------- *)
 
 let gen_natural = QCheck.map (fun i -> i land max_int) QCheck.int
@@ -498,6 +570,30 @@ let gen_bytes =
   QCheck.map
     (fun cs -> String.concat "" (List.map (fun c -> String.make 1 c) cs))
     (QCheck.list_size (QCheck.Gen.int_range 0 60) gen_char)
+;;
+
+let%expect_test "format_entry never emits raw control bytes" =
+  QCheck.Test.check_exn
+    (QCheck.Test.make
+       ~name:"format_entry sanitizes control chars"
+       ~count:500
+       (QCheck.pair gen_bytes gen_bytes)
+       (fun (path, rid) ->
+          let e : MW.Logger.entry =
+            { method_ = Method.Get
+            ; path
+            ; status = 200
+            ; duration_us = 0
+            ; request_id = (if rid = "" then None else Some rid)
+            ; response_bytes = None
+            }
+          in
+          let s = MW.Logger.format_entry e in
+          assert (not (String.contains s '\n'));
+          assert (not (String.contains s '\r'));
+          assert (not (String.contains s '\000'));
+          true));
+  [%expect {| |}]
 ;;
 
 let gen_bad_path =

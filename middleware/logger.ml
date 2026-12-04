@@ -91,3 +91,93 @@ let make ?(sink : string -> unit = print_endline) () =
    | _ -> ());
   resp
 ;;
+
+type entry =
+  { method_ : Ax_types.Method.t
+  ; path : string
+  ; status : int
+  ; duration_us : int
+  ; request_id : string option
+  ; response_bytes : int option
+  }
+
+(* Escapes logfmt-unsafe characters in an untrusted value: backslash and
+   quote get backslash escapes, CR/LF/NUL and other C0/DEL bytes become
+   visible escapes or [?], so a forged value cannot inject a newline. *)
+let escape_value s =
+  let b = Buffer.create (String.length s) in
+  String.iter
+    (fun c ->
+       match c with
+       | '\\' -> Buffer.add_string b "\\\\"
+       | '"' -> Buffer.add_string b "\\\""
+       | '\n' -> Buffer.add_string b "\\n"
+       | '\r' -> Buffer.add_string b "\\r"
+       | '\000' -> Buffer.add_string b "\\0"
+       | c when Char.code c < 0x20 || Char.code c = 0x7F -> Buffer.add_char b '?'
+       | c -> Buffer.add_char b c)
+    s;
+  Buffer.contents b
+;;
+
+(* logfmt quoting: bare values stay bare; values needing escapes or
+   containing whitespace are wrapped in double quotes. *)
+let fmt_value v =
+  let e = escape_value v in
+  if e = "" || String.contains e ' ' || String.contains e '"' then "\"" ^ e ^ "\"" else e
+;;
+
+let format_entry e =
+  let request_id =
+    match e.request_id with
+    | Some v -> fmt_value v
+    | None -> "-"
+  in
+  let bytes =
+    match e.response_bytes with
+    | Some n -> string_of_int n
+    | None -> "-"
+  in
+  "method="
+  ^ Ax_types.Method.to_string e.method_
+  ^ " path="
+  ^ fmt_value e.path
+  ^ " status="
+  ^ string_of_int e.status
+  ^ " duration_us="
+  ^ string_of_int e.duration_us
+  ^ " request_id="
+  ^ request_id
+  ^ " bytes="
+  ^ bytes
+;;
+
+let structured ~on_entry inner ctx =
+  let req = Ax_core.Context.request ctx in
+  let t0 = Unix.gettimeofday () in
+  let resp = inner ctx in
+  (* Wall clock can step backwards; clamp so [duration_us] never goes
+     negative (postcondition: >= 0). *)
+  let duration_us = max 0 (int_of_float (((Unix.gettimeofday () -. t0) *. 1e6) +. 0.5)) in
+  let request_id =
+    match Ax_types.Headers.get (Ax_types.Response.headers resp) "x-request-id" with
+    | Some _ as v -> v
+    | None -> Ax_types.Headers.get (Ax_types.Request.headers req) "x-request-id"
+  in
+  let response_bytes =
+    let body = Ax_types.Response.body resp in
+    if Ax_types.Body.is_stream body then None else Some (Ax_types.Body.length body)
+  in
+  let entry =
+    { method_ = Ax_types.Request.method_ req
+    ; path = Ax_types.Request.Target.path (Ax_types.Request.target req)
+    ; status = Ax_types.Status.code (Ax_types.Response.status resp)
+    ; duration_us
+    ; request_id
+    ; response_bytes
+    }
+  in
+  (try on_entry entry with
+   | _ -> ());
+  resp
+;;
