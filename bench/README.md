@@ -201,9 +201,8 @@ main-process RSS (MB). `--skip-build` reuses previous binaries.
 
 With the OxCaml opam switch (`~/.opam/5.4.0-ox9`) prepended to `PATH`
 inside `nix develop`, the same harness measures ax on OxCaml
-(`ocamlfind ocamlopt -version` = `5.4.0+ox`; the script's target label
-still prints the hardcoded `ax (OCaml 5.5, 4 workers)` string — the
-binary is OxCaml):
+(`ocamlfind ocamlopt -version` = `5.4.0+ox`; the target label is detected
+dynamically, so the row prints `ax (OCaml 5.4.0+ox, 4 workers)`):
 
 | Endpoint | req/sec (oxcaml) | p50 (ms) | p99 (ms) | RSS (MB) |
 |---|---:|---:|---:|---:|
@@ -214,3 +213,40 @@ binary is OxCaml):
 The same harness on stock OCaml 5.5 measured ~122–144K req/sec across
 the three endpoints (run-to-run variance ~±8%); OxCaml is in the same
 throughput band with higher RSS.
+
+### Full Cross-Framework Comparison (64 connections, 10s, 4 workers)
+
+Recorded on `main` (`aee9eb39`+), OCaml 5.5.0 vs OxCaml 5.4.0+ox, with
+`nix develop ./bench/compare -c ./bench/compare/run_compare.sh --duration 10s --connections 64 --threads 4` (oha 1.17, warmup 2s per target).
+Hardware: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, AMD Ryzen 5
+PRO 4650G (4 cores/threads visible to the guest).
+
+| Target | Endpoint | req/sec | p50 (ms) | p99 (ms) | RSS (MB) |
+|---|---|---:|---:|---:|---:|
+| ax (OCaml 5.5.0, 4 workers) | `/plaintext` | 135641.3 | 0.239 | 2.944 | 21.4 |
+| ax (OCaml 5.5.0, 4 workers) | `/json` | 130735.7 | 0.244 | 3.077 | 21.4 |
+| ax (OCaml 5.5.0, 4 workers) | `/users/42` | 126376.3 | 0.252 | 3.255 | 21.4 |
+| rust (axum + tokio, 4 workers) | `/plaintext` | 109384.6 | 0.430 | 2.385 | 5.5 |
+| rust (axum + tokio, 4 workers) | `/json` | 102900.2 | 0.469 | 2.486 | 5.5 |
+| rust (axum + tokio, 4 workers) | `/users/42` | 101062.0 | 0.475 | 2.556 | 5.5 |
+| go (gin, GOMAXPROCS=4) | `/plaintext` | 80668.1 | 0.394 | 5.382 | 18.4 |
+| go (gin, GOMAXPROCS=4) | `/json` | 64683.6 | 0.429 | 6.675 | 18.4 |
+| go (gin, GOMAXPROCS=4) | `/users/42` | 71059.6 | 0.392 | 6.293 | 18.4 |
+| ts (hono on bun) | `/plaintext` | 47760.1 | 1.280 | 2.770 | 43.4 |
+| ts (hono on bun) | `/json` | 41672.2 | 1.453 | 3.022 | 43.4 |
+| ts (hono on bun) | `/users/42` | 38052.9 | 1.604 | 3.321 | 43.4 |
+
+ax on OxCaml (`./bench/compare/run_oxcaml.sh`, same harness, switch
+`5.4.0-ox9` — the target label auto-detects `5.4.0+ox`):
+
+| Target | Endpoint | req/sec | p50 (ms) | p99 (ms) | RSS (MB) |
+|---|---|---:|---:|---:|---:|
+| ax (OCaml 5.4.0+ox, 4 workers) | `/plaintext` | 114812.0 | 0.441 | 2.569 | 45.0 |
+| ax (OCaml 5.4.0+ox, 4 workers) | `/json` | 111358.9 | 0.399 | 2.978 | 45.0 |
+| ax (OCaml 5.4.0+ox, 4 workers) | `/users/42` | 105109.9 | 0.420 | 3.246 | 45.0 |
+
+Notes: run-to-run variance on this WSL2 guest is ~±8%; ax on OCaml 5.5 led
+all four frameworks on req/sec and p50 across all three endpoints, while
+OxCaml ax traded ~10–20% throughput for ~2× RSS. `run_oxcaml.sh` is a thin
+wrapper that `eval`s `opam env --switch=5.4.0-ox9` before delegating to
+`run_compare.sh --targets ax`.

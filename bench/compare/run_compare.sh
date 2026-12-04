@@ -194,7 +194,9 @@ run_target() {
 echo "| Target | Endpoint | req/sec | p50 (ms) | p99 (ms) | RSS (MB) |"
 echo "|---|---|---:|---:|---:|---:|"
 
-case ",$TARGETS," in *,ax,*)    build_ax    && run_target ax    "ax (OCaml 5.5, 4 workers)" ;; esac
+OCAML_VERSION="$(ocamlfind ocamlopt -version 2>/dev/null || ocamlopt -version 2>/dev/null || echo unknown)"
+
+case ",$TARGETS," in *,ax,*)    build_ax    && run_target ax    "ax (OCaml ${OCAML_VERSION}, 4 workers)" ;; esac
 case ",$TARGETS," in *,rust,*) build_rust  && run_target rust  "rust (axum + tokio, 4 workers)" ;; esac
 case ",$TARGETS," in *,go,*)   build_go    && run_target go    "go (gin, GOMAXPROCS=4)" ;; esac
 case ",$TARGETS," in *,ts,*)   build_ts    && run_target ts    "ts (hono on bun)" ;; esac

@@ -98,7 +98,7 @@ A box has "descended" once its Children section is filled in. Each child then ge
 | `bench/` | ✅ Complete | Dependency-free harness (`Unix.gettimeofday` + `Gc.quick_stat`): router/http1/pipeline/TCP benchmarks with ops/sec, ns/op, and words/op for OxCaml comparison — `dune build @bench` |
 | `ax-rpc` (optional) | ✅ Complete | Typed, codec-agnostic RPC: `Ax_rpc.query`/`mutation` procedures with pluggable codecs, `mount` onto any `App.t` under a prefix, and an isomorphic `Ax_rpc.Client` wire encoder/decoder — no JSON dependency in core |
 | `TLA+` spec | ✅ Complete | `spec/connection.tla` models `Ax_io.Connection` states, keep-alive pipelining, buffer bounds, timeouts, and shutdown; TLC-verified invariants + `EventuallyCloses` liveness — 203 distinct states, 0 errors (`spec/connection.cfg`) |
-| OxCaml branch | ✅ Complete | Zero-allocation HTTP/1.1 path on `5.4.0-ox9`: `int16#` span-backed `Request`/`Headers` fields over the caller's buffer, `while`-loop byte scanners, `[@zero_alloc]` + `-zero-alloc-check default` in `types/`/`http1/`, direct-to-buffer serializer. words/op: parse.get 319.81→131.00, parse.post 884.72→279.00, serialize_into 159.90→42.00 (see `bench/README.md`) |
+| OxCaml branch | ✅ Complete | Zero-allocation HTTP/1.1 path on `5.4.0-ox9`: `int16#` span-backed `Request`/`Headers` fields over the caller's buffer, `while`-loop byte scanners, `[@zero_alloc]` + `-zero-alloc-check default` in `types/`/`http1/`, direct-to-buffer serializer. Verified words/op: parse_get 191.36→106.00, parse_post 542.63→257.00, serialize_into 44.56→29.00 (see `bench/README.md`) |
 
 ## Feature Completeness: `ax` vs Axum, Hono, Dream, and FastAPI
 
@@ -120,7 +120,8 @@ A box has "descended" once its Children section is filled in. Each child then ge
 - Core ergonomics for composition: `App.scope`/`App.merge` route grouping with scoped middleware ordering, `App.not_found` custom 404 handlers inside the middleware pipeline, and automatic `HEAD`→`GET` fallback that preserves status/headers while stripping the body.
 - Strict box-level dependency isolation enforced by the build (`io` never sees routing, `core` never sees wire formats).
 - Zero third-party runtime dependencies in core `ax`, with optional capabilities (`compress`, `yojson`, `crypto`, `tls`) quarantined into separate opam packages — a direct path to an OxCaml zero-allocation build.
-- A fixed N-domain `SO_REUSEPORT` + `poll(2)` worker pool (no per-connection `Domain.spawn`, no `select` FD ceiling) with a reproducible benchmark suite (`dune build @bench`) recording ops/sec, ns/op, and words/op — Radix routing 25–80× over `Simple`, ~940K parses/sec, and recorded multicore baselines for the OxCaml branch to beat.
+- A fixed N-domain `SO_REUSEPORT` + `poll(2)` worker pool (no per-connection `Domain.spawn`, no `select` FD ceiling) with a reproducible benchmark suite (`dune build @bench`) recording ops/sec, ns/op, and words/op — Radix routing 25–80× over `Simple`, ~1.5M parses/sec, and recorded multicore baselines for the OxCaml branch to beat.
+- Verified benchmark highlights (full tables in [`bench/README.md`](bench/README.md)): **2.24M HTTP/1.1 parses/sec** on OxCaml (`http1.parse_get`, vs 1.51M on OCaml 5.5), **141K req/sec at 64 connections with 0.21 ms p50** for the OxCaml ax server in the Nix `oha` cross-framework harness, and **38.7K ops/sec** on the 4-domain `tcp.concurrent_4w` TCP loopback.
 - A verification story none of the compared frameworks ship: paired `assert` airlocks, executable `mdx` docs, and property-based tests.
 
 **Shipped since the last milestone:**
