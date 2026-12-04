@@ -634,19 +634,23 @@ let%expect_test "static dir: head+range, if-range, empty-file range, weak etag" 
       (opt (rh r2 "content-range"))
       (opt (rh r2 "content-length"))
       (resp_body r2);
+    (* RFC 9110 §13.1.5: weak validators never satisfy If-Range — our
+       etag is weak, so even echoing it back disables Range (200). *)
     let r3 =
       get Method.Get "/assets/app.js" [ "range", "bytes=0-4"; "if-range", etag ]
     in
     Printf.printf
-      "if-range match -> %d cr=%s\n"
+      "if-range weak-etag -> %d cr=%s len=%s body=%S\n"
       (status_code r3)
-      (opt (rh r3 "content-range"));
+      (opt (rh r3 "content-range"))
+      (opt (rh r3 "content-length"))
+      (resp_body r3);
     let r4 =
       get Method.Get "/assets/app.js"
-        [ "range", "bytes=0-4"; "if-range", "\"stale-tag\"" ]
+        [ "range", "bytes=0-4"; "if-range", "W/\"stale\"" ]
     in
     Printf.printf
-      "if-range mismatch -> %d cr=%s len=%s\n"
+      "if-range W/ literal -> %d cr=%s len=%s\n"
       (status_code r4)
       (opt (rh r4 "content-range"))
       (opt (rh r4 "content-length"));
@@ -663,8 +667,8 @@ let%expect_test "static dir: head+range, if-range, empty-file range, weak etag" 
     {|
     weak_etag=true
     head+range -> 200 cr=<none> len=8 body=""
-    if-range match -> 206 cr=bytes 0-4/8
-    if-range mismatch -> 200 cr=<none> len=8
+    if-range weak-etag -> 200 cr=<none> len=8 body="let x=1;"
+    if-range W/ literal -> 200 cr=<none> len=8
     empty suffix range -> 200 cr=<none> len=0 body=""
     |}]
 ;;

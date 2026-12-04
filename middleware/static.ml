@@ -358,6 +358,19 @@ let full_response version http_method path (st : Unix.stats) etag cache_control 
         (Ax_types.Body.of_string contents))
 ;;
 
+(* RFC 9110 §13.1.5: [If-Range] uses strong comparison — a weak validator
+   ([W/"..."]) on either side can never match, so Range processing is
+   skipped and the full representation is served. *)
+let if_range_matches if_range etag =
+  let weak s =
+    let s = String.trim s in
+    String.length s >= 2 && String.sub s 0 2 = "W/"
+  in
+  (not (weak if_range))
+  && (not (weak etag))
+  && String.trim if_range = etag
+;;
+
 let entity_response
       version
       http_method
@@ -381,11 +394,11 @@ let entity_response
     else if http_method = Ax_types.Method.Head
     then full_response version http_method path st etag cache_control
     else (
-      (* [If-Range]: a present validator that does not match the current
-         entity disables Range processing (RFC 9110 §13.1.5). *)
+      (* [If-Range]: a present validator that does not strongly match the
+         current entity disables Range processing (RFC 9110 §13.1.5). *)
       let range_allowed =
         match Ax_types.Headers.get req_headers "if-range" with
-        | Some v -> String.trim v = etag
+        | Some v -> if_range_matches v etag
         | None -> true
       in
       if not range_allowed

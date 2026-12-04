@@ -31,7 +31,8 @@ val default_config : prefix:string -> root:string -> config
       partial entity). For [GET], a single [Range: bytes=start-end]
       yields [206 Partial Content] or [416 Range Not Satisfiable];
       [If-Range] disables range processing when its validator does not
-      match the current entity. *)
+      strongly match the current entity (weak validators never match per
+      RFC 9110 §13.1.5). *)
 val layer : config -> Ax_core.Middleware.t
 
 (** Convenience shorthand for [layer (default_config ~prefix ~root)]. *)
