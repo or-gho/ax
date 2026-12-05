@@ -523,7 +523,7 @@ let%expect_test "zero-alloc hot path" =
      Printf.printf "serialize_into.minor_words=%d wrote=%d\n" ser_words n
    | Error _ -> print_endline "serialize_into error");
   [%expect {|
-    feed.minor_words=95
+    feed.minor_words=93
     headers.mem_hit.minor_words=0 headers.mem_miss.minor_words=0
     target.path.minor_words=3 path=/users/42
     serialize_into.minor_words=4 wrote=78
@@ -775,7 +775,7 @@ let%expect_test "serialize_into undersized buffer does not consume body" =
     | Error _ -> print_endline "serialize_into error");
    [%expect
      {|
-     feed.minor_words=95
+     feed.minor_words=93
      headers.mem_hit.minor_words=0 headers.mem_miss.minor_words=0
      target.path.minor_words=3 path=/users/42
      serialize_into.minor_words=4 wrote=78

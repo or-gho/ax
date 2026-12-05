@@ -223,7 +223,8 @@ let feed st ~buf ~off ~len =
     (Error (Ax_types.Error.Internal { message = "header parser already complete" }), 0)
   else begin
     let stop = off + len in
-    match st.buf with
+    let pair =
+      (match st.buf with
     | Some _ -> buffered_feed st ~buf ~off ~len
     | None ->
       (* Fast path: the whole header block may already sit inside this slice.
@@ -257,4 +258,9 @@ let feed st ~buf ~off ~len =
            | Ok headers ->
              st.finished <- true;
              (Headers (headers, st), hlen + 4))
+      )
+    in
+    let _, consumed = pair in
+    assert (consumed >= 0 && consumed <= len);
+    pair
   end

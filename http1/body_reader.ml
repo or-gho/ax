@@ -110,7 +110,8 @@ let feed st ~buf ~off ~len =
     (Error (Ax_types.Error.Internal { message = "body reader already complete" }), 0)
   else begin
     let prev = match st.raw with Some b -> Buffer.length b | None -> 0 in
-    (match st.framing with
+    let pair =
+      (match st.framing with
      | None ->
        st.finished <- true;
        (Body (Ax_types.Body.empty, st), 0)
@@ -155,4 +156,8 @@ let feed st ~buf ~off ~len =
             copy_spans out bytes spans;
             st.finished <- true;
             (Body (Ax_types.Body.of_bytes (Buffer.contents out), st), max 0 (endpos - prev))))
+    in
+    let _, consumed = pair in
+    assert (consumed >= 0 && consumed <= len);
+    pair
   end

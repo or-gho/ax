@@ -62,6 +62,9 @@ val field_value : field -> string
     span-backed fields. Internal airlock for [Http1]. *)
 val field_value_has_token : field -> string -> bool
 
+(** [add name value t] appends [name: value] after the existing fields,
+    preserving order and duplicates. Paired airlock: callee validates the
+    pair and returns [Error] without modifying [t] when either is invalid. *)
 val add : string -> string -> t -> (t, string) result
 
 (** [append t1 t2] concatenates the fields of [t1] and [t2] in order:
@@ -77,8 +80,14 @@ val append : t -> t -> t
     case-insensitively, or [None]. *)
 val get : t -> string -> string option
 
+(** [get_all h name] returns every value for [name] in field order,
+    compared case-insensitively. *)
 val get_all : t -> string -> string list
+
+(** [mem h name] is [get h name <> None]; the comparison is
+    case-insensitive and allocation-free. *)
 val mem : t -> string -> bool
+
 val iter : (string -> string -> unit) -> t -> unit
 val fold : ('acc -> string -> string -> 'acc) -> 'acc -> t -> 'acc
 

@@ -16,16 +16,15 @@ let status_allows_body resp =
   not ((code >= 100 && code < 200) || code = 204 || code = 304)
 ;;
 
-(* Top-level tail-recursive header emitter: no per-call closure
-   allocation on the serialization hot path. *)
+(* Top-level tail-recursive header emitter: no per-call closure or
+   intermediate [name ^ ": " ^ value ^ "\r\n"] allocation. *)
 let rec add_header_lines buf = function
   | [] -> ()
   | f :: rest ->
-    Buffer.add_string buf
-      (Ax_types.Headers.field_name f
-      ^ ": "
-      ^ Ax_types.Headers.field_value f
-      ^ "\r\n");
+    Buffer.add_string buf (Ax_types.Headers.field_name f);
+    Buffer.add_string buf ": ";
+    Buffer.add_string buf (Ax_types.Headers.field_value f);
+    Buffer.add_string buf "\r\n";
     add_header_lines buf rest
 ;;
 
@@ -36,8 +35,13 @@ let head_string resp headers =
   let buf = Buffer.create 256 in
   let version = Ax_types.Version.to_string (Ax_types.Response.version resp) in
   let reason = Ax_types.Status.reason status in
-  Buffer.add_string buf (version ^ " " ^ string_of_int code);
-  if reason <> "" then Buffer.add_string buf (" " ^ reason);
+  Buffer.add_string buf version;
+  Buffer.add_char buf ' ';
+  Buffer.add_string buf (string_of_int code);
+  if reason <> ""
+  then (
+    Buffer.add_char buf ' ';
+    Buffer.add_string buf reason);
   Buffer.add_string buf "\r\n";
   add_header_lines buf (Ax_types.Headers.fields headers);
   Buffer.add_string buf "\r\n";
@@ -50,9 +54,9 @@ let head_string resp headers =
   Buffer.contents buf
 ;;
 
-let rec uint_len n = if n < 10 then 1 else 1 + uint_len (n / 10)
+let[@inline] [@zero_alloc] rec uint_len n = if n < 10 then 1 else 1 + uint_len (n / 10)
 
-let rec write_uint buf pos n =
+let[@inline] [@zero_alloc] rec write_uint buf pos n =
   if n < 10
   then (
     Bytes.unsafe_set buf pos (Char.unsafe_chr (48 + n));
@@ -62,12 +66,26 @@ let rec write_uint buf pos n =
     Bytes.unsafe_set buf p (Char.unsafe_chr (48 + n mod 10));
     p + 1)
 
-let blit_str buf pos s =
+(* Lowercase hexadecimal digits; used by the chunked framing writer. *)
+let[@inline] [@zero_alloc] hex_digit n = if n < 10 then Char.unsafe_chr (48 + n) else Char.unsafe_chr (87 + n)
+
+let[@inline] [@zero_alloc] rec write_hex buf pos n =
+  if n < 16
+  then (
+    Bytes.unsafe_set buf pos (hex_digit n);
+    pos + 1)
+  else (
+    let p = write_hex buf pos (n lsr 4) in
+    Bytes.unsafe_set buf p (hex_digit (n land 15));
+    p + 1)
+;;
+
+let[@inline] [@zero_alloc] blit_str buf pos s =
   let l = String.length s in
   Bytes.blit_string s 0 buf pos l;
   pos + l
 
-let set2 buf pos a b =
+let[@inline] [@zero_alloc] set2 buf pos a b =
   Bytes.unsafe_set buf pos a;
   Bytes.unsafe_set buf (pos + 1) b;
   pos + 2
@@ -135,7 +153,7 @@ let chunked_te headers =
   te_has_chunked (Ax_types.Headers.fields headers)
 ;;
 
-let rec hex_len n = if n < 16 then 1 else 1 + hex_len (n lsr 4)
+let[@inline] [@zero_alloc] rec hex_len n = if n < 16 then 1 else 1 + hex_len (n lsr 4)
 
 (* [plan resp] computes the full framing decision WITHOUT consuming the
    body and WITHOUT heap-allocating: the result is an unboxed record.
@@ -227,12 +245,23 @@ let emit_planned resp p ~buf ~off =
   | None ->
     Error (Ax_types.Error.Internal { message = "response body already consumed" })
   | Some body ->
-    let wire = if p.#chunked then encode_chunk body ^ final_chunk else body in
-    (* [total - head_len] is the precomputed wire length. *)
-    assert (String.length wire = p.#total - p.#head_len);
     let pos = emit_head buf off resp p in
     assert (pos = off + p.#head_len);
-    Bytes.blit_string wire 0 buf pos (String.length wire);
+    (* Chunked framing is written straight into [buf]: no intermediate
+       [encode_chunk] string, concatenation, or sized [Bytes.t]. *)
+    let pos =
+      if not p.#chunked
+      then blit_str buf pos body
+      else if p.#body_len = 0
+      then blit_str buf pos final_chunk
+      else
+        let pos = write_hex buf pos p.#body_len in
+        let pos = set2 buf pos '\r' '\n' in
+        let pos = blit_str buf pos body in
+        let pos = set2 buf pos '\r' '\n' in
+        blit_str buf pos final_chunk
+    in
+    assert (pos = off + p.#total);
     Ok p.#total
 ;;
 

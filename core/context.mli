@@ -5,7 +5,10 @@ type t
 
 type 'a key
 
+(** [create request params] starts with the shared empty state: no witness
+    map or association list is allocated until middleware first calls [set]. *)
 val create : Ax_types.Request.t -> Ax_router.Params.t -> t
+
 val create_key : string -> 'a key
 val request : t -> Ax_types.Request.t
 

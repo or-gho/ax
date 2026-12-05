@@ -817,7 +817,7 @@ let%expect_test "zero-alloc hot path" =
   [%expect
     {|
     buffers.write=0 buffers.read=0 buffers.consume=0
-    connection.feed=138 connection.read_out=0
+    connection.feed=136 connection.read_out=0
     |}]
 ;;
 
@@ -988,7 +988,7 @@ let%expect_test "connection.feed allocation with write slab" =
       ignore (Ax_io.Connection.read_out conn scratch ~off:0 ~len:4096))
   in
   Printf.printf "slab feed=%d read_out=%d\n" feed_words out_words;
-  [%expect {| slab feed=129 read_out=0 |}]
+  [%expect {| slab feed=127 read_out=0 |}]
 ;;
 
 let%expect_test "write slab: oversized response falls back to serialize" =
@@ -2135,7 +2135,7 @@ let%expect_test "connection.feed steady-state allocation" =
     out_words
     dispatched;
   assert (ctrl > 0 && feed_words > 0 && out_words = 0 && dispatched);
-  [%expect {| ctrl=14 steady feed=138 read_out=0 dispatched=true |}]
+  [%expect {| ctrl=14 steady feed=136 read_out=0 dispatched=true |}]
 ;;
 
 (* Attribution for the Audit Receipt: splits the steady-state feed cost
@@ -2178,7 +2178,7 @@ let%expect_test "connection.feed allocation attribution" =
     parse_words
     handle_words
     ser_words;
-  [%expect {| attribution: parse=78 handle=35 serialize=13 |}]
+  [%expect {| attribution: parse=76 handle=35 serialize=13 |}]
 ;;
 
 let%expect_test "stream_bodies: pull-based request body over real socket" =

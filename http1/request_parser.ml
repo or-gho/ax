@@ -346,7 +346,12 @@ let feed st ~buf ~off ~len =
   assert (off >= 0 && len >= 0 && off + len <= Bytes.length buf);
   if st.finished then
     (Error (Ax_types.Error.Internal { message = "request parser already complete" }), 0)
-  else feed_loop st buf off (off + len) (ref off)
+  else begin
+    let pair = feed_loop st buf off (off + len) (ref off) in
+    let _, consumed = pair in
+    assert (consumed >= 0 && consumed <= len);
+    pair
+  end
 ;;
 
 (* ================= streaming request bodies ================= *)
@@ -445,7 +450,9 @@ let parse_headers_only ?(limits = Limits.default) buf ~off ~len =
                    | Body_reader.Content_length n -> Fixed_length n
                    | Body_reader.Chunked -> Chunked
                  in
-                 `Headers (req, framing, h + 4 - off))))))
+                 let body_off = h + 4 - off in
+                 assert (body_off >= 0 && body_off <= len);
+                 `Headers (req, framing, body_off))))))
 ;;
 
 let create_body_decoder ~max_bytes framing =
